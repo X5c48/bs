@@ -261,9 +261,51 @@
     items.replaceChildren(...list);$('workspaceEmpty').hidden=!!list.length;syncSelection();
   }
 
+  let pendingCanvas = canvasFromLocation();
+  const wbCanvasSelect = $('wbCanvasAspect');
+  if (wbCanvasSelect) {
+    if (pendingCanvas) {
+      if (pendingCanvas.aspect !== 'custom' && [...wbCanvasSelect.options].some(o => o.value === pendingCanvas.aspect)) {
+        wbCanvasSelect.value = pendingCanvas.aspect;
+      } else {
+        const opt = new Option('自定义（' + pendingCanvas.width + '×' + pendingCanvas.height + '）', 'custom');
+        opt.dataset.temp = 'true';
+        wbCanvasSelect.add(opt);
+        wbCanvasSelect.value = 'custom';
+      }
+    }
+    wbCanvasSelect.onchange = () => {
+      pendingCanvas = null;
+      wbCanvasSelect.querySelector('option[data-temp="true"]')?.remove();
+    };
+  }
+  function creationSize() {
+    if (pendingCanvas) return { width: pendingCanvas.width, height: pendingCanvas.height };
+    const aspect = wbCanvasSelect?.value;
+    if (aspect && aspect !== 'custom' && projects.resolveCanvasSize) {
+      return projects.resolveCanvasSize({ aspect });
+    }
+    return { width: 1024, height: 768 };
+  }
+  function consumeCreationParams({ brief = false, canvas = false } = {}) {
+    const sp = new URLSearchParams(location.search);
+    let changed = false;
+    if (brief && sp.has('brief')) { sp.delete('brief'); changed = true; }
+    if (canvas && sp.has('canvas')) { sp.delete('canvas'); changed = true; }
+    if (changed) {
+      const next = sp.toString();
+      history.replaceState(null, '', location.pathname + (next ? '?' + next : ''));
+    }
+    if (canvas) {
+      pendingCanvas = null;
+      wbCanvasSelect?.querySelector('option[data-temp="true"]')?.remove();
+      if (wbCanvasSelect) wbCanvasSelect.value = '4:3';
+    }
+  }
   async function addDraft(source){
     closeMenus();
     const id=uid(),time=Date.now(),position=vacant(source?{x:source.x+320,y:source.y}:startAt());
+    const size=source?{width:source.width||1024,height:source.height||768}:creationSize();
     try{
       let reference;
       const blobs=[];
@@ -275,21 +317,23 @@
       await save(current=>{
         if(source&&!current.assets[source.id]) throw new Error('原草图已被移除。');
         current.assets[id]={id,name:source?source.name+' · 部件草稿':'部件草稿',...position,
-          width:source?.width||1024,height:source?.height||768,createdAt:time,updatedAt:time,layers:[],
+          width:size.width,height:size.height,createdAt:time,updatedAt:time,layers:[],
           draft:{revision:uid(),parts:[],...(reference?{reference}:{})}};
       },blobs);
+      if(!source) consumeCreationParams({canvas:true});
       location.assign(shapeLink(id));
     }catch(error){say(error.message,true);}
   }
   async function addSketch(){
     closeMenus();const id=uid(),time=Date.now(),at=vacant(startAt());
+    const size=creationSize(), brief=briefFromLocation();
     try{
-      await save(current=>{current.assets[id]={id,name:'草图 '+(Object.keys(current.assets).length+1),...at,width:1024,height:768,createdAt:time,updatedAt:time,
+      await save(current=>{current.assets[id]={id,name:'草图 '+(Object.keys(current.assets).length+1),...at,width:size.width,height:size.height,createdAt:time,updatedAt:time,
         // 首页「新建文件」填写的产品方向一次性继承给第一张画布。
-        ...(briefFromLocation()?{flow:{brief:briefFromLocation()}}:{}),
+        ...(brief?{flow:{brief}}:{}),
         layers:[{id:uid(),name:'草图',kind:'ink',strokes:[],visible:true,opacity:1}]};});
-      // 用掉一次性 brief，避免之后新建的画布误继承。
-      if(briefFromLocation()) history.replaceState(null,'',location.pathname+query);
+      // 用掉一次性 brief 与 canvas，避免之后新建的画布误继承。
+      consumeCreationParams({brief:!!brief,canvas:true});
       location.assign(studioLink(id));
     }catch{}
   }
@@ -297,19 +341,25 @@
   async function quickSketch(){
     const pad=window.WuyingSketchPad;
     if(!pad){say('草图画布未加载，请刷新页面。',true);return;}
-    const strokes=await pad.open({width:1024,height:768,title:'快速草图'});
+    const size=creationSize();
+    const strokes=await pad.open({width:size.width,height:size.height,title:'快速草图'});
     if(!strokes||!strokes.length)return;
-    const id=uid(),time=Date.now(),at=vacant(startAt());
+    const id=uid(),time=Date.now(),at=vacant(startAt()),brief=briefFromLocation();
     try{
       await save(current=>{
         current.assets[id]={id,name:'草图 '+(Object.keys(current.assets).length+1),...at,
-          width:1024,height:768,createdAt:time,updatedAt:time,
+          width:size.width,height:size.height,createdAt:time,updatedAt:time,
+          ...(brief?{flow:{brief}}:{}),
           layers:[{id:uid(),name:'草图',kind:'ink',strokes,visible:true,opacity:1}]};
       });
+      consumeCreationParams({brief:!!brief,canvas:true});
       await refresh(false);
       pickAsset(id,false,true);
       say('草图已加入画布。选中它就能造型发散或造型裂变。');
     }catch(error){say(error.message||'草图保存失败。',true);}
+  }
+  function canvasFromLocation(){
+    return projects.canvasFromLocation ? projects.canvasFromLocation(location) : null;
   }
   function briefFromLocation(){
     try{

@@ -192,8 +192,125 @@
     };
   }
 
-  // 推荐目标形 + 匹配度；自由形给 null，避免把花瓶强行掰成圆
-  function suggestShape(m){
+  // 复合矩形（阶梯/L形/T形等正交折线轮廓）拟合：
+  // 基于用户手绘轮廓优化线条，而不是强行压成单一矩形框：
+  // 1) 合并手抖产生的共线碎点；2) ±20° 内的近水平/近竖直边吸附正交，斜边保留；
+  // 3) 接近共线的同向边对齐同一坐标；4) 精确求相邻直线交点得到利落可编辑节点。
+  function simplifyClosedPoly(points,minLen,angleDeg=14){
+    let pts=points.map(p=>({x:p.x,y:p.y}));
+    const cosLimit=Math.cos(angleDeg*Math.PI/180);
+    for(let pass=0;pass<4;pass++){
+      let changed=false;
+      for(let i=0;i<pts.length&&pts.length>4;i++){
+        const a=pts[(i-1+pts.length)%pts.length],b=pts[i],c=pts[(i+1)%pts.length];
+        const v1x=b.x-a.x,v1y=b.y-a.y,v2x=c.x-b.x,v2y=c.y-b.y;
+        const l1=Math.hypot(v1x,v1y),l2=Math.hypot(v2x,v2y);
+        if(l1<minLen||l2<minLen){ pts.splice(i,1); changed=true; break; }
+        const dot=(v1x*v2x+v1y*v2y)/(l1*l2);
+        if(dot>=cosLimit){ pts.splice(i,1); changed=true; break; }
+      }
+      if(!changed) break;
+    }
+    return pts;
+  }
+
+  function rectilinearScore(points,m){
+    const minSide=Math.max(1,Math.min(m.width,m.height));
+    const pts=simplifyClosedPoly(points,Math.max(2,minSide*.035),14);
+    if(pts.length<5) return {axisRatio:0,edges:pts.length};
+    let total=0,axis=0;
+    for(let i=0;i<pts.length;i++){
+      const a=pts[i],b=pts[(i+1)%pts.length];
+      const dx=Math.abs(b.x-a.x),dy=Math.abs(b.y-a.y),len=Math.hypot(dx,dy);
+      total+=len;
+      const deg=Math.atan2(dy,dx)*180/Math.PI;
+      if(deg<=20||deg>=70) axis+=len;
+    }
+    return {axisRatio:total>0?axis/total:0,edges:pts.length};
+  }
+
+  function compoundRectPoints(points,m){
+    const minSide=Math.max(1,Math.min(m.width,m.height));
+    const pts=simplifyClosedPoly(points,Math.max(2.5,minSide*.04),15);
+    if(pts.length<4) return null;
+    // 为每条边分类：H（水平）/ V（竖直）/ D（斜边保留）
+    let edges=[];
+    for(let i=0;i<pts.length;i++){
+      const a=pts[i],b=pts[(i+1)%pts.length];
+      const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);
+      if(len<1e-3) continue;
+      const deg=Math.atan2(Math.abs(dy),Math.abs(dx))*180/Math.PI;
+      if(deg<=20) edges.push({type:'H',val:(a.y+b.y)/2,a,b,len});
+      else if(deg>=70) edges.push({type:'V',val:(a.x+b.x)/2,a,b,len});
+      else edges.push({type:'D',a,b,len});
+    }
+    if(edges.length<4) return null;
+    // 合并相邻同向 H+H 或 V+V 边（消除手绘直边上的小折弯）
+    let merged=true;
+    while(merged&&edges.length>4){
+      merged=false;
+      for(let i=0;i<edges.length;i++){
+        const cur=edges[i],nxt=edges[(i+1)%edges.length];
+        if((cur.type==='H'&&nxt.type==='H')||(cur.type==='V'&&nxt.type==='V')){
+          const totalLen=cur.len+nxt.len;
+          const val=(cur.val*cur.len+nxt.val*nxt.len)/totalLen;
+          edges[i]={type:cur.type,val,a:cur.a,b:nxt.b,len:totalLen};
+          edges.splice((i+1)%edges.length,1);
+          merged=true;
+          break;
+        }
+      }
+    }
+    // 同向近似共线坐标聚类（误差在宽/高 4.5% 内对齐同一轴线）
+    const clusterAxis=(type,tol)=>{
+      const group=edges.filter(e=>e.type===type).sort((u,v)=>u.val-v.val);
+      let start=0;
+      while(start<group.length){
+        let end=start+1;
+        while(end<group.length&&group[end].val-group[start].val<=tol) end++;
+        const slice=group.slice(start,end);
+        const wSum=slice.reduce((s,e)=>s+e.len,0);
+        const avg=slice.reduce((s,e)=>s+e.val*e.len,0)/Math.max(1e-6,wSum);
+        for(const e of slice) e.val=avg;
+        start=end;
+      }
+    };
+    clusterAxis('H',Math.max(3,m.height*.045));
+    clusterAxis('V',Math.max(3,m.width*.045));
+
+    // 求相邻两条边的交点
+    const lineOf=e=>{
+      if(e.type==='H') return {a:0,b:1,c:e.val};
+      if(e.type==='V') return {a:1,b:0,c:e.val};
+      const a=e.b.y-e.a.y,b=e.a.x-e.b.x;
+      return {a,b,c:a*e.a.x+b*e.a.y};
+    };
+    const out=[];
+    for(let i=0;i<edges.length;i++){
+      const prev=edges[(i-1+edges.length)%edges.length],cur=edges[i];
+      let pt;
+      if(prev.type==='H'&&cur.type==='V') pt={x:cur.val,y:prev.val};
+      else if(prev.type==='V'&&cur.type==='H') pt={x:prev.val,y:cur.val};
+      else{
+        const L1=lineOf(prev),L2=lineOf(cur);
+        const det=L1.a*L2.b-L2.a*L1.b;
+        const fallback=cur.a;
+        if(Math.abs(det)>1e-3){
+          const ix=(L1.c*L2.b-L2.c*L1.b)/det,iy=(L1.a*L2.c-L2.a*L1.c)/det;
+          pt=Math.hypot(ix-fallback.x,iy-fallback.y)<=minSide*.45?{x:ix,y:iy}:{x:fallback.x,y:fallback.y};
+        }else pt={x:fallback.x,y:fallback.y};
+      }
+      if(!out.length||Math.hypot(pt.x-out.at(-1).x,pt.y-out.at(-1).y)>1.5) out.push(pt);
+    }
+    if(out.length>1&&Math.hypot(out[0].x-out.at(-1).x,out[0].y-out.at(-1).y)<=1.5) out.pop();
+    if(out.length<4) return null;
+    // 校验不自交：若偶发自交则安全退回 null
+    if(!rules.inspect(localOutline(out)).ok) return null;
+    return out;
+  }
+
+  // 推荐目标形 + 匹配度；支持正交阶梯/L形等「复合矩形」，真正自由形仍给 null，避免把花瓶/星形强行掰坏
+  function suggestShape(m,points){
     const nearSquare=Math.abs(m.aspect-1)<=.18;
     // 手绘圆的抖动通常在 ±8%，阈值太紧会把「画得不圆」误判成自由形
     const elliptic=m.normalizedCv<=.115;
@@ -203,12 +320,67 @@
     if(elliptic&&nearSquare) return {target:'circle',score:Math.max(0,1-m.normalizedCv*4)};
     if(elliptic) return {target:'ellipse',score:Math.max(0,1-m.normalizedCv*4)};
     if(m.rectFill>=.8) return {target:'rounded',score:Math.min(1,m.rectFill*.95)};
+    if(Array.isArray(points)&&points.length>=5){
+      const rectInfo=rectilinearScore(points,m);
+      if(rectInfo.axisRatio>=.62&&rectInfo.edges>=5&&compoundRectPoints(points,m)){
+        return {target:'compound',score:Math.min(.96,.55+rectInfo.axisRatio*.4)};
+      }
+    }
     return {target:null,score:0};
   }
 
-  // 生成标准形轮廓点（世界坐标）。圆/椭圆 16 点、矩形 4 点、圆角矩形 12 点，都够拖也够顺。
-  function standardPoints(target,m,corner=.16){
+  // 平滑完整曲线拟合：保留明显结构尖角，对其余节点做轻度位置松弛并生成 C1 连续的 Catmull-Rom 贝塞尔手柄
+  function smoothCurvePoints(points,m){
+    const minSide=Math.max(1,Math.min(m.width,m.height));
+    let pts=simplifyClosedPoly(points,Math.max(4,minSide*.045),10);
+    if(pts.length<3) return null;
+    // 节点过多时按弧长均匀抽稀到最多 20 个，保证每个锚点都清晰可拖
+    if(pts.length>20){
+      const step=pts.length/20;
+      pts=Array.from({length:20},(_,i)=>pts[Math.floor(i*step)%pts.length]);
+    }
+    const n=pts.length;
+    const isCorner=new Array(n).fill(false);
+    for(let i=0;i<n;i++){
+      const a=pts[(i-1+n)%n],b=pts[i],c=pts[(i+1)%n];
+      const v1x=b.x-a.x,v1y=b.y-a.y,v2x=c.x-b.x,v2y=c.y-b.y;
+      const l1=Math.hypot(v1x,v1y),l2=Math.hypot(v2x,v2y);
+      if(l1<1e-3||l2<1e-3) continue;
+      const cos=Math.max(-1,Math.min(1,(v1x*v2x+v1y*v2y)/(l1*l2)));
+      const turnDeg=Math.acos(cos)*180/Math.PI;
+      if(turnDeg>=62) isCorner[i]=true;
+    }
+    // 仅对非尖角平滑节点做一轮轻度拉普拉斯去锯齿
+    const relaxed=pts.map((p,i)=>{
+      if(isCorner[i]) return {x:p.x,y:p.y};
+      const prev=pts[(i-1+n)%n],next=pts[(i+1)%n];
+      return {x:prev.x*.2+p.x*.6+next.x*.2,y:prev.y*.2+p.y*.6+next.y*.2};
+    });
+    // 计算平滑贝塞尔手柄（世界坐标），限制手柄长度不超过邻边 36%，防止自交成环
+    const curved=relaxed.map((p,i)=>{
+      if(isCorner[i]) return {x:p.x,y:p.y,in:{x:p.x,y:p.y},out:{x:p.x,y:p.y}};
+      const prev=relaxed[(i-1+n)%n],next=relaxed[(i+1)%n];
+      const tx=(next.x-prev.x)*.5,ty=(next.y-prev.y)*.5;
+      const tLen=Math.hypot(tx,ty);
+      if(tLen<1e-3) return {x:p.x,y:p.y,in:{x:p.x,y:p.y},out:{x:p.x,y:p.y}};
+      const ux=tx/tLen,uy=ty/tLen;
+      const dPrev=Math.hypot(p.x-prev.x,p.y-prev.y),dNext=Math.hypot(next.x-p.x,next.y-p.y);
+      const hIn=Math.min(tLen*.34,dPrev*.36),hOut=Math.min(tLen*.34,dNext*.36);
+      return {
+        x:p.x,y:p.y,
+        in:{x:p.x-ux*hIn,y:p.y-uy*hIn},
+        out:{x:p.x+ux*hOut,y:p.y+uy*hOut}
+      };
+    });
+    if(!rules.inspect(localOutline(curved)).ok) return null;
+    return curved;
+  }
+
+  // 生成标准形轮廓点（世界坐标）。圆/椭圆 16 点、矩形 4 点、圆角矩形 12 点、复合矩形/平滑曲线按手绘特征保留节点。
+  function standardPoints(target,m,corner=.16,sourcePoints=null){
     const {cx,cy,width,height,minX,minY,maxX,maxY}=m;
+    if(target==='compound'&&Array.isArray(sourcePoints)) return compoundRectPoints(sourcePoints,m);
+    if(target==='curve'&&Array.isArray(sourcePoints)) return smoothCurvePoints(sourcePoints,m);
     if(target==='circle'){
       const radius=(width+height)/4;
       return Array.from({length:16},(_,i)=>{const t=i/16*TAU;return {x:cx+radius*Math.cos(t),y:cy+radius*Math.sin(t)};});
@@ -238,10 +410,10 @@
     const points=polygon(part);
     if(points.length<3) throw new Error('这个部件没有可规整的轮廓。');
     const metrics=measureOutline(points);
-    const suggestion=suggestShape(metrics);
+    const suggestion=suggestShape(metrics,points);
     const target=options.target||suggestion.target;
     if(!target) return {ok:false,reason:'freeform',metrics,suggestion,message:'这个轮廓更像自由造型，规整会丢掉特征。需要的话可以手动选一个标准形。'};
-    const standard=standardPoints(target,metrics,options.corner);
+    const standard=standardPoints(target,metrics,options.corner,points);
     if(!standard||standard.length<3) return {ok:false,reason:'unsupported',metrics,suggestion,message:'暂不支持这种标准形。'};
     let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
     for(const point of standard){
@@ -257,10 +429,12 @@
       y:minY+height/2,
       width,
       height,
-      points:standard.map(point=>({
-        x:round((point.x-minX)/width-.5),
-        y:round((point.y-minY)/height-.5)
-      }))
+      points:standard.map(point=>{
+        const norm=p=>({x:round((p.x-minX)/width-.5),y:round((p.y-minY)/height-.5)});
+        const base=norm(point);
+        if(point.in&&point.out) return {...base,in:norm(point.in),out:norm(point.out)};
+        return base;
+      })
     };
     if(target==='circle'||target==='ellipse'){
       const step=2*Math.PI/next.points.length;
@@ -293,7 +467,7 @@
     const points=polygon(part);
     if(points.length<3) return null;
     const metrics=measureOutline(points);
-    return {metrics,suggestion:suggestShape(metrics)};
+    return {metrics,suggestion:suggestShape(metrics,points)};
   }
 
   function updatePart(parts,id,patch,size){

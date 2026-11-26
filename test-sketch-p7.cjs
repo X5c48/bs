@@ -207,3 +207,41 @@ test('草图均衡实时直接在采样尺寸对齐输入，其余实时任务�
   assert.deepEqual([canvases[0].width,canvases[0].height],[1280,1024]);
   assert.equal(live[1].sketchPreview,false);
 });
+
+test('草图实时造型请求使用纯线稿语义与轮廓倾向', async () => {
+  const {render,live,png}=renderHarness();
+  await render.generate({...base(),kind:'render',source:png(),live:true,explore:{tier:'balanced',lineOnly:true,tendency:{form:'geometric'}}});
+  assert.match(live[0].prompt,/black and white industrial design line drawing/i);
+  assert.match(live[0].prompt,/geometric form/i);
+  assert.match(live[0].negative,/surface finish/i);
+  assert.doesNotMatch(live[0].prompt,/marker planes/i);
+});
+
+test('Qwen Krea 式实时渲染：统一档位表、中文导演指令与参考图软化预处理', async () => {
+  const { render, qwen, png } = renderHarness();
+  assert.deepEqual({ ...render.qwenLiveConfig('speed') }, { resolution: 768, steps: 8 });
+  assert.deepEqual({ ...render.qwenLiveConfig('balanced') }, { resolution: 896, steps: 10 });
+  assert.deepEqual({ ...render.qwenLiveConfig('quality') }, { resolution: 1024, steps: 12 });
+  assert.deepEqual({ ...render.qwenLiveConfig('quality', true) }, { resolution: 640, steps: 8 });
+  const studioPrompt = render.buildQwenLivePrompt({
+    tier: 'balanced', style: 'studio', tendency: { form: 'organic' }, brief: '出行 · 拖拉机', theme: '哑光军绿'
+  });
+  assert.match(studioPrompt, /图1/);
+  assert.match(studioPrompt, /出行 · 拖拉机/);
+  assert.match(studioPrompt, /有机曲面/);
+  assert.match(studioPrompt, /哑光军绿/);
+  assert.match(studioPrompt, /KeyShot/);
+  const clayPrompt = render.buildQwenLivePrompt({ tier: 'loose', style: 'clay', brief: '灯具 · 台灯' });
+  assert.match(clayPrompt, /油泥白模/);
+  assert.match(clayPrompt, /造型发散/);
+  await render.generate({
+    ...base(), kind: 'render', source: png(), live: true, liveTier: 'balanced',
+    checkpoint: 'qwen_image_2.1_turbo_int8_convrot.safetensors',
+    qwenPrompt: studioPrompt,
+    explore: { tier: 'balanced', style: 'studio' }
+  });
+  assert.equal(qwen.length, 1);
+  assert.equal(qwen[0].resolution, 896);
+  assert.equal(qwen[0].steps, 10);
+  assert.equal(qwen[0].prompt, studioPrompt);
+});

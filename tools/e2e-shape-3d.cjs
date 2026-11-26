@@ -110,7 +110,7 @@ async function main() {
     const unlockAfter = await page.evaluate(async ({ projectId, assetId }) => {
       const doc = await window.WuyingWorkspace.open(projectId).read();
       const asset = doc.assets[assetId];
-      return { locks: asset.design.locks,
+      return { locks: asset.design.locks, revision: asset.design.revision,
         partLocked: asset.draft.parts.find(p => p.id === 'shade').locked };
     }, ids);
     check('解锁 → design.locks 移除且部件同步', !unlockAfter.locks.shade && unlockAfter.partLocked === false,
@@ -123,7 +123,7 @@ async function main() {
       const doc = await window.WuyingWorkspace.open(projectId).read();
       return { revision: doc.assets[assetId].design.revision, hasDraft: !!doc.assets[assetId].draft };
     }, ids);
-    check('刷新后 design 保留、不重复迁移', designStill.hasDraft && designStill.revision === designState.revision,
+    check('刷新后 design 保留、不重复迁移', designStill.hasDraft && designStill.revision === unlockAfter.revision,
       designStill.revision);
 
     check('体块预览窗可见', await page.locator('#shapePeek').isVisible());
@@ -223,6 +223,10 @@ async function main() {
     const formDepth = (await readParts(page, ids)).find(p => p.id === 'stem').depth;
     check('表单提交厚度生效', formDepth === 120, String(formDepth));
     check('变体维度含厚度', await page.locator('#variantField option[value="depth"]').count() === 1);
+    const moreDrawer = page.locator('#shapeMoreTools');
+    if (await moreDrawer.count() && !(await moreDrawer.evaluate(el => el.open))) {
+      await page.locator('#shapeMoreTools > summary').click();
+    }
     await page.locator('#variantField').selectOption('depth');
     await page.locator('#variantAmount').fill('20');
     await page.locator('#generateVariants').click();

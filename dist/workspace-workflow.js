@@ -1,6 +1,7 @@
 (() => {
   'use strict';
 
+  const g = typeof window !== 'undefined' ? window : globalThis;
   const uid=()=>crypto.randomUUID();
   const prefsKey='wuying-workspace-model-v1';
   const names={instant:'快速渲染',render:'提示渲染',explore:'方案发散',scene:'情境渲染',studio:'高品质呈现',modify:'修改',color:'配色',form:'造型',view:'新视角',cutout:'去除背景',upscale:'放大 2×',outpaint:'扩展画布'};
@@ -140,7 +141,7 @@
     for(const key of ['endpoint','checkpoint','controlnet','provider','cloudModel','apiProfileId','apiProfileName']) if(typeof settings[key]==='string') saved[key]=settings[key];
     try{localStorage.setItem(prefsKey,JSON.stringify(saved));}catch{}
   }
-  function checkModel(endpoint,options) {return window.WuyingComfy.testConnection(endpoint,options);}
+  function checkModel(endpoint,options) {return g.WuyingComfy.testConnection(endpoint,options);}
   async function checkCloud({signal}={}) {
     let response;
     try{response=await fetch('http://127.0.0.1:8882/api/runninghub/test',{method:'POST',cache:'no-store',signal,
@@ -294,7 +295,7 @@
     if (!points?.length) return [];
     if (!Array.isArray(points)||points.length>1200||!points.every(point=>
       Number.isFinite(point?.x)&&point.x>=0&&point.x<=1&&Number.isFinite(point.y)&&point.y>=0&&point.y<=1)
-      ||!window.WuyingImageSelection.enough(points)) throw new Error('请选择一块有效区域。');
+      ||!g.WuyingImageSelection.enough(points)) throw new Error('请选择一块有效区域。');
     return points.map(({x,y})=>({x,y}));
   }
 
@@ -366,7 +367,7 @@
     if(!prior&&options.partId){
       if(kind!=='modify'||!asset.draft||asset.draft.revision!==options.draftRevision)
         throw new Error('部件草稿已更新，请重新读取后再生成。');
-      partRegion=window.WuyingShapeModel.editRegion(asset.draft.parts,options.partId,asset);
+      partRegion=g.WuyingShapeModel.editRegion(asset.draft.parts,options.partId,asset);
     }
     if(!prior&&!partRegion&&asset.draft?.parts.some(part=>part.locked)&&(kind==='modify'||kind==='form')){
       throw new Error('该草稿有锁定部件，请进入部件编辑器选择要改的部件。');
@@ -386,7 +387,8 @@
       id:options.partId,name:asset.draft.parts.find(part=>part.id===options.partId).name,revision:asset.draft.revision
     }:null);
     if(blockId&&!doc.blocks[blockId]) throw new Error('找不到出图节点。');
-    if(!prior&&!asset.draft?.parts.length&&!asset.layers?.some(layer=>layer.visible!==false&&(layer.blobId||layer.strokes?.length))) throw new Error('先画几笔，或导入一张图再生成。');
+    const hasSketchLayer=!!asset.layers?.some(layer=>layer.visible!==false&&(layer.blobId||layer.strokes?.length));
+    if(!prior&&(options.referenceOnly?!hasSketchLayer:(!asset.draft?.parts.length&&!hasSketchLayer))) throw new Error('先画几笔，或导入一张图再生成。');
 
     const roles=options.roles&&typeof options.roles==='object'?options.roles:{};
     const refs=prior?[]:inputs
@@ -435,15 +437,18 @@
       if(kind==='view') throw new Error('请选择视角，或描述想要的角度。');
       throw new Error(kind==='form'?'请选择造型方向，或补充想要的变化。':kind==='color'?'请添加目标色、配色参考或文字说明。':'请描述你想改的内容。');
     }
-    const ortho=prior ? prior.ortho : options.orthographic && kind==='view' && asset.draft?.parts?.length
-      ? window.WuyingWorkspaceRender.orthoSnapshot(asset) : null;
+    const referenceOnly=prior?!!prior.referenceOnly:!!options.referenceOnly;
+    const ortho=prior ? prior.ortho : !referenceOnly && options.orthographic && kind==='view' && asset.draft?.parts?.length
+      ? g.WuyingWorkspaceRender.orthoSnapshot(asset) : null;
     if(ortho && (!views.length||views.some(view=>!['front','left','top'].includes(view))))
       throw new Error('标准投影仅支持正视、左视和俯视。');
     const defaults=modelPrefs();
-    const chosen=options.provider||priorSettings.provider||defaults.provider;
+    const apilioDelivery=kind==='render'&&(prior?priorSettings.delivery==='apilio':options.delivery==='apilio');
+    const chosen=apilioDelivery?'imageapi':options.provider||priorSettings.provider||defaults.provider;
     const provider=ortho?'projection':!partSource&&!imageTool&&!expanding&&(chosen==='runninghub'||chosen==='imageapi')?chosen:'comfy';
+    const profileId=apilioDelivery&&prior?priorSettings.apiProfileId:options.apiProfileId||priorSettings.apiProfileId||defaults.apiProfileId;
     const apiProfile=provider==='imageapi'
-      ? await window.WuyingPlatformApi.getProfile(options.apiProfileId||priorSettings.apiProfileId||defaults.apiProfileId,{signal})
+      ? await (apilioDelivery?g.WuyingPlatformApi.getApilioProfile(profileId,{signal}):g.WuyingPlatformApi.getProfile(profileId,{signal}))
       : null;
     const imageCount=(prior?priorRefs.length:refs.length)+1;
     const cloudModel=resolveCloudModel(mode,options.cloudModel||defaults.cloudModel,imageCount);
@@ -458,9 +463,16 @@
     ]));
     const shotPrompts=Object.fromEntries(shots.map(shot=>[shot,priorSettings.shotPrompts?.[shot]||studioPrompt(shot,material,prompt)]));
     const shotSizes=Object.fromEntries(shots.map(shot=>[shot,priorSettings.shotSizes?.[shot]||shotSize(shot,asset)]));
-    const viewPrompts=Object.fromEntries(views.map(view=>[
-      view,priorSettings.viewPrompts?.[view]||('Target camera angle: '+viewPresets[view].prompt+' '+renderPrompt).trim().slice(0,5000)
-    ]));
+    const viewPrompts=Object.fromEntries(views.map(view=>{
+      if(priorSettings.viewPrompts?.[view]) return [view,priorSettings.viewPrompts[view]];
+      const customAngle=(prior?priorSettings.viewAngles:options.viewAngles)?.[view];
+      const exactAngle=g.WuyingWorkspaceRender?.resolveViewAngle
+        ? g.WuyingWorkspaceRender.resolveViewAngle(view,customAngle) : customAngle;
+      const camPrompt=exactAngle&&g.WuyingWorkspaceRender?.cameraAnglePrompt
+        ? g.WuyingWorkspaceRender.cameraAnglePrompt(exactAngle,{lang:'en'})
+        : 'Target camera angle: '+viewPresets[view].prompt;
+      return [view,(camPrompt+' '+renderPrompt).trim().slice(0,5000)];
+    }));
     const endpoint=imageTool?(priorSettings.endpoint||options.toolEndpoint||imageToolEndpoint()):
       provider==='comfy'?String(options.endpoint||defaults.endpoint||'').trim():'';
     const checkpoint=provider==='comfy'&&!imageTool?String(options.checkpoint||defaults.checkpoint||'').trim():'';
@@ -498,23 +510,23 @@
         return {id,role,blobId,blob,reused:true};
       }));
     }else{
-      source=await window.WuyingWorkspaceComposite.toPng(asset,store);
+      source=await g.WuyingWorkspaceComposite.toPng(asset,store);
       if(scene){
         // 照片底图（不含笔触）作为重绘底与合成底；草图单独成图作为 ControlNet 控形。
         const only=keep=>({...asset,draft:undefined,transparent:false,layers:(asset.layers||[]).filter(keep)});
         sceneImages={
-          photo:await window.WuyingWorkspaceComposite.toPng(only(layer=>layer.kind!=='ink'),store),
-          sketch:await window.WuyingWorkspaceComposite.toPng(only(layer=>layer.kind==='ink'),store)
+          photo:await g.WuyingWorkspaceComposite.toPng(only(layer=>layer.kind!=='ink'),store),
+          sketch:await g.WuyingWorkspaceComposite.toPng(only(layer=>layer.kind==='ink'),store)
         };
       }
       references=await Promise.all(refs.map(async({id,role,outputJobId})=>{
         const ref=role.startsWith('ortho-')?doc.jobs[outputJobId].outputs.find(o=>o.id===id):null;
-        const blob=ref?await store.getBlob(ref.blobId):await window.WuyingWorkspaceComposite.toPng(doc.assets[id],store);
+        const blob=ref?await store.getBlob(ref.blobId):await g.WuyingWorkspaceComposite.toPng(doc.assets[id],store);
         if(!blob) throw new Error('缺少参考图像文件。');
         return {id,role,blobId:uid(),blob};
       }));
     }
-    if(instant){
+    if(instant&&typeof createImageBitmap==='function'){
       const bitmap=await createImageBitmap(source);
       size={width:bitmap.width,height:bitmap.height};
       bitmap.close();
@@ -532,6 +544,8 @@
         strength,quantity,seed,aspect,customW,customH,mode,resolution,style,width:size.width,height:size.height,
         ...(influenceKind?{influence}:{})}};
     if(ortho){job.ortho=ortho;job.settings.provider='projection';}
+    if(referenceOnly) job.referenceOnly=true;
+    if(apilioDelivery)job.settings.delivery='apilio';
     if(outpaint)job.settings.outpaint=outpaint;
     if(partSource) Object.assign(job,{partSource,protectedAreas});
     if(scene) job.scene=sceneIds;
@@ -544,7 +558,7 @@
     if(views.length&&options.viewAngles) job.settings.viewAngles=options.viewAngles;
     if(directions.length) Object.assign(job.settings,{directions,directionPrompts,renderPrompt});
     if(studio) Object.assign(job.settings,{shots,material,shotPrompts,shotSizes});
-    const transparent=kind==='cutout'||(kind==='upscale'&&(prior?priorSettings.transparent:window.WuyingWorkspaceComposite.isTransparent?.(asset)));
+    const transparent=kind==='cutout'||(kind==='upscale'&&(prior?priorSettings.transparent:g.WuyingWorkspaceComposite.isTransparent?.(asset)));
     if(transparent) job.settings.transparent=true;
     if(!prior) delete job.rerunOf;
     const frozen=prior?[]:[{id:inputBlobId,blob:source},...references.map(({blobId,blob})=>({id:blobId,blob})),
@@ -562,28 +576,52 @@
         onStatus('生成 '+progress+'…',{jobId:id,count:i});
         const slot='workspace-'+id+'-'+i;
         const onProgress=message=>onStatus(progress+' · '+message,{jobId:id,count:i});
-        // 生成视角（本机）：有部件数据时先按该视角的方位/俯仰把造型投影成结构线稿，
-        // 作为 ControlNet 条件图——输出几何严格来自现有造型数据，不允许自由发挥
-        let structureImage;
-        if(!ortho&&kind==='view'&&view&&asset.draft?.parts?.length){
-          const angle=window.WuyingWorkspaceRender.resolveViewAngle(view,(prior?priorSettings.viewAngles:options.viewAngles)?.[view]);
-          structureImage=await window.WuyingWorkspaceRender.structureSketchBlob(asset.draft.parts,size.width,size.height,angle.azimuth,angle.elevation);
-          if(structureImage) onProgress('已按部件结构生成 '+viewPresets[view].label+'投影线稿');
+        // 生成视角：有部件数据时先按该视角的精确球面方位/俯仰把造型投影成结构线稿与深度图（P5），
+        // 同时编译方案级锁定部件材质冻结指令并随请求下发。
+        let structureImage, depthImage, viewAngle;
+        const lockedDirectiveZh = g.WuyingBlockRender?.lockedMaterialDirective
+          ? g.WuyingBlockRender.lockedMaterialDirective(asset, { lang: 'zh' }) : '';
+        const lockedDirectiveEn = g.WuyingBlockRender?.lockedMaterialDirective
+          ? g.WuyingBlockRender.lockedMaterialDirective(asset, { lang: 'en' }) : '';
+        if(!ortho&&kind==='view'&&view){
+          const customAngle=(prior?priorSettings.viewAngles:options.viewAngles)?.[view];
+          const resolved=g.WuyingWorkspaceRender?.resolveViewAngle
+            ? g.WuyingWorkspaceRender.resolveViewAngle(view,customAngle) : customAngle;
+          if(resolved) viewAngle={...resolved,view};
+          if(!referenceOnly&&asset.draft?.parts?.length&&resolved&&g.WuyingWorkspaceRender?.structureSketchBlob){
+            structureImage=await g.WuyingWorkspaceRender.structureSketchBlob(asset.draft.parts,size.width,size.height,resolved.azimuth,resolved.elevation);
+            if(g.WuyingBlockRender?.renderDepthBlob){
+              depthImage=await g.WuyingBlockRender.renderDepthBlob(asset.draft.parts,size.width,size.height,resolved.azimuth,resolved.elevation).catch(()=>null);
+            }
+            if(structureImage) onProgress('已按角度球 ('+Math.round(resolved.azimuth)+'°/'+Math.round(resolved.elevation)+'°) 生成三维结构与深度引导');
+          }
         }
-        const blob=ortho?await window.WuyingWorkspaceRender.orthographicDrawing(ortho,view,size):imageTool
-          ? (await window.WuyingComfy.runImageTool({kind,endpoint,sourceImage:source,size,slot,signal,onStatus:onProgress})).blob
-          : await window.WuyingWorkspaceRender.generate({
+        const blob=ortho?await g.WuyingWorkspaceRender.orthographicDrawing(ortho,view,size):imageTool
+          ? (await g.WuyingComfy.runImageTool({kind,endpoint,sourceImage:source,size,slot,signal,onStatus:onProgress})).blob
+          : await g.WuyingWorkspaceRender.generate({
           kind:kind==='explore'?'render':kind,source,selection,protectedAreas,outpaint,prompt:view?viewPrompts[view]:heading?directionPrompts[heading]:shot?shotPrompts[shot]:renderPrompt,references,provider,cloudModel,apiProfile,endpoint,checkpoint,controlnet,strength,
+          ...(provider==='runninghub'||provider==='imageapi'?{fallbackEndpoint:defaults.endpoint,fallbackCheckpoint:defaults.checkpoint}:{}),
           ...(influenceKind?{influence}:{}),...(scene?{scene:sceneImages}:{}),...(shot?{shot}:{}),
           ...(structureImage?{structureImage}:{}),
+          ...(depthImage?{depthImage}:{}),
+          ...(viewAngle?{viewAngle}:{}),
+          ...(lockedDirectiveZh?{lockedDirectiveZh}:{}),
+          ...(lockedDirectiveEn?{lockedDirectiveEn}:{}),
+          ...(options.isMold?{isMold:true}:{}),
           size:shot?shotSizes[shot]:size,mode,resolution:cloudResolution(size,resolution),
           seed:(seed+i)>>>0,slot,signal,onStatus:onProgress
         });
         signal?.throwIfAborted();
-        const bitmap=await createImageBitmap(blob);
+        let outW=size.width, outH=size.height;
+        if(typeof createImageBitmap==='function'){
+          const bitmap=await createImageBitmap(blob);
+          outW=bitmap.width; outH=bitmap.height;
+          bitmap.close();
+        }else if(Number(blob?.width)>0&&Number(blob?.height)>0){
+          outW=Number(blob.width); outH=Number(blob.height);
+        }
         const output={id:uid(),blobId:uid(),name:partSource?'部件精修 · '+partSource.name:(instant?fidelityStages[targetFidelity].label:names[kind])+(label?' · '+label:' '+(i+1)),
-          width:bitmap.width,height:bitmap.height,...(view?{view}:{}),...(heading?{direction:heading}:{}),...(shot?{shot}:{}),...(transparent?{transparent:true}:{})};
-        bitmap.close();
+          width:outW,height:outH,...(view?{view}:{}),...(heading?{direction:heading}:{}),...(shot?{shot}:{}),...(transparent?{transparent:true}:{})};
         await store.change(current=>{
           current.jobs[id].outputs.push(output);
           const block=current.blocks[blockId];
@@ -601,7 +639,22 @@
       throw error;
     }
   }
-  window.WuyingWorkflow={run,promoteOutput,modelPrefs,saveModel,checkModel,checkCloud,providerLabel,ready,cloudModels,names,
+  function shouldExcludeFromFinalViews(job) {
+    return !job || !!job.referenceOnly;
+  }
+  function isFinalViewCandidate(job, { sourceId, revision, hasParts, moldPrompt } = {}) {
+    if (!job || job.referenceOnly) return false;
+    if (sourceId !== undefined && job.sourceId !== sourceId) return false;
+    if (job.kind !== 'view') return false;
+    if (revision !== undefined && job.draftRevision !== revision) return false;
+    if (moldPrompt !== undefined && job.prompt === moldPrompt) return false;
+    if (hasParts && !job.ortho) return false;
+    return true;
+  }
+  const api={run,promoteOutput,modelPrefs,saveModel,checkModel,checkCloud,providerLabel,ready,cloudModels,names,
     migrateBlock,blockRequest,outputSize,aspects,blockDefaults,stylePresets,composePrompt,resolveCloudModel,runSummary,cloudNames,
-    fidelityStages,fidelityOptions,resolveFidelity,formPresets,directionPresets,normalizeDirections,directionLimit,shotPresets,materialPresets,normalizeShots,shotSize,sketchKinds,sketchBounds,normalizeForm,normalizePalette,quantityOptions,viewPresets,viewBatchLimit,normalizeViews,isImageTool,imageToolEndpoint};
+    fidelityStages,fidelityOptions,resolveFidelity,formPresets,directionPresets,normalizeDirections,directionLimit,shotPresets,materialPresets,normalizeShots,shotSize,sketchKinds,sketchBounds,normalizeForm,normalizePalette,quantityOptions,viewPresets,viewBatchLimit,normalizeViews,isImageTool,imageToolEndpoint,
+    shouldExcludeFromFinalViews,isFinalViewCandidate};
+  if(typeof window!=='undefined') window.WuyingWorkflow=api;
+  if(typeof module!=='undefined'&&module.exports) module.exports=api;
 })();

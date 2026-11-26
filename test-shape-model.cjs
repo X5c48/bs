@@ -292,3 +292,41 @@ test('规整化·保持可编辑：规整后拖节点仍生效',()=>{
   assert.equal(edited.ok,true,'规整后的节点必须能被拖动');
   assert.notEqual(edited.part.points[0].x,tidy.points[0].x);
 });
+
+test('规整化·复合矩形：手绘阶梯/L形轮廓自动拉直正交边，保留拐角特征而非压成单一矩形',()=>{
+  // 模拟手绘歪斜的 L 形车身（带中间抖动点与轻微倾斜）
+  const lShape=[
+    {x:-.49,y:-.48},{x:-.12,y:-.50},{x:-.10,y:-.04},{x:.18,y:-.02},
+    {x:.50,y:-.05},{x:.48,y:.49},{x:.02,y:.50},{x:-.50,y:.47}
+  ];
+  const part=polygonPart(lShape,'车身');
+  const info=parts.describeOutline(part);
+  assert.equal(info.suggestion.target,'compound','应识别为复合矩形');
+  assert.ok(info.suggestion.score>=.75,'复合矩形匹配度 '+info.suggestion.score);
+  const result=parts.regularize(part,canvas);
+  assert.equal(result.ok,true);
+  assert.equal(result.target,'compound');
+  assert.equal(result.part.points.length,6,'L 形复合矩形应精简为 6 个精准正交顶点');
+  const world=parts.polygon(result.part);
+  // 每条边都应是严格水平或竖直
+  for(let i=0;i<world.length;i++){
+    const a=world[i],b=world[(i+1)%world.length];
+    const horizontal=Math.abs(a.y-b.y)<1.5, vertical=Math.abs(a.x-b.x)<1.5;
+    assert.ok(horizontal||vertical,'边 '+i+' 应正交：'+JSON.stringify([a,b]));
+  }
+});
+
+test('规整化·平滑曲线：将手绘锯齿轮廓拟合为带可调贝塞尔手柄的完整平滑曲线',()=>{
+  const organic=Array.from({length:24},(_,i)=>{
+    const t=i/24*Math.PI*2;
+    const r=.42+.08*Math.cos(2*t)+(i%2?.015:-.015);
+    return {x:r*Math.cos(t),y:r*Math.sin(t)*.8};
+  });
+  const part=polygonPart(organic,'流线车身');
+  const res=parts.regularize(part,canvas,{target:'curve'});
+  assert.equal(res.ok,true);
+  assert.equal(res.target,'curve');
+  assert.ok(res.part.points.length>=6&&res.part.points.length<=20,'节点数应精简且完整：'+res.part.points.length);
+  const withHandles=res.part.points.filter(p=>p.in&&p.out&&(p.in.x!==p.x||p.in.y!==p.y||p.out.x!==p.x||p.out.y!==p.y));
+  assert.ok(withHandles.length>=4,'平滑节点必须生成可拖动的贝塞尔曲线手柄');
+});

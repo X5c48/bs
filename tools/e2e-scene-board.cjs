@@ -1,7 +1,7 @@
-// P8 场景板界面验收：
-// 1) 场景板只在产品渲染阶段出现，草图阶段自动收起
-// 2) 打开场景板后主画布让位，产品可放入、可点选场景/光照/材质
-// 3) 所有选择写进 asset.render.scene，刷新后保持
+// P8 实物实时辅助（Krea 场景板）界面验收：
+// 1) 已从 image-studio 移动替换到 shape-studio（精细微调）的实时辅助
+// 2) 打开实时预览后，精细微调主画布让位为 50/50 场景板 + 实时输出，产品可放入、可点选场景/光照/材质
+// 3) 所有选择写进 asset.render.scene，刷新后保持；image-studio 中不再重复出现 #sceneGroup
 // 运行：node tools/e2e-scene-board.cjs（需要 8881 服务）
 'use strict';
 const path = require('node:path');
@@ -54,16 +54,23 @@ function check(name, ok, detail = '') {
       await store.change(doc => {
         doc.assets[id] = {
           id, name: '场景板测试', x: 60, y: 60, width: 640, height: 480,
-          createdAt: now, updatedAt: now, layers: [], flow: { stage: 'render' },
+          createdAt: now, updatedAt: now, layers: [], flow: { stage: 'refine' },
+          draft: {
+            revision: 'r0',
+            parts: [{
+              id: 'body', shape: 'rectangle', name: '主体', locked: false,
+              x: 320, y: 240, width: 160, height: 220, angle: 0, depth: 80, z: 0
+            }]
+          },
           render: { mold: { assetId: 'mold-1', blobId, view: 'front', geometry: null, angles: { azimuth: 0, elevation: 0 }, confirmedAt: now, material: '' } }
         };
       }, [{ id: blobId, blob }]);
       return id;
     }, projectId);
 
-    const url = origin + '/image-studio.html?project=' + projectId + '&asset=' + assetId;
+    const url = origin + '/shape-studio.html?project=' + projectId + '&asset=' + assetId;
     await page.goto(url);
-    await page.waitForSelector('#studioStage', { timeout: 20000 });
+    await page.waitForSelector('#shapeShell:not([hidden])', { timeout: 20000 });
     await page.waitForFunction(() => window.WuyingSceneBoard && window.WuyingWorkflow, { timeout: 15000 });
 
     const panel = await page.evaluate(() => ({
@@ -73,36 +80,35 @@ function check(name, ok, detail = '') {
       materials: document.querySelectorAll('#sceneMaterials [data-material]').length,
       boardHidden: document.querySelector('#studioSceneBoard')?.hidden
     }));
-    check('渲染阶段出现场景板分组', panel.groupHidden === false);
+    check('精细微调出现实物实时辅助分组', panel.groupHidden === false);
     check('场景/光照/材质三组按钮就位', panel.presets === 4 && panel.lightings === 4 && panel.materials === 6,
       JSON.stringify(panel));
     check('场景板默认收起', panel.boardHidden === true);
 
     await page.click('#sceneToggle');
+    await page.waitForFunction(() => {
+      const img = document.querySelector('#sceneProduct');
+      return !!(img && img.naturalWidth > 0 && img.getBoundingClientRect().width > 40);
+    }, { timeout: 8000 });
     const opened = await page.evaluate(() => ({
       boardHidden: document.querySelector('#studioSceneBoard')?.hidden,
-      canvasHidden: document.querySelector('#studioCanvasBox')?.hidden,
+      sheetHidden: document.querySelector('#shapeSheet')?.hidden,
       toggle: document.querySelector('#sceneToggle')?.textContent
     }));
-    check('打开场景板后主画布让位', opened.boardHidden === false && opened.canvasHidden === true, JSON.stringify(opened));
+    check('打开实时预览后微调画布让位', opened.boardHidden === false && opened.sheetHidden === true, JSON.stringify(opened));
 
-    await page.click('#sceneUseMoldInPanel');
-    await page.waitForFunction(() => !!document.querySelector('#sceneProduct'), { timeout: 8000 });
     const placed = await page.evaluate(() => {
       const img = document.querySelector('#sceneProduct');
       const rect = img.getBoundingClientRect();
       const board = document.querySelector('#studioSceneBoard');
-      const box = document.querySelector('#studioCanvasBox');
       return {
         width: Math.round(rect.width), height: Math.round(rect.height),
         empty: document.querySelector('#sceneEmpty').hidden,
         natural: [img.naturalWidth, img.naturalHeight],
-        inline: [img.style.width, img.style.height],
-        board: [board.style.width, board.style.height],
-        canvasBox: [box.style.width, box.style.height]
+        board: [board.style.width, board.style.height]
       };
     });
-    check('白模放入场景并显示为可拖动对象', placed.width > 40 && placed.height > 40 && placed.empty === true, JSON.stringify(placed));
+    check('当前造型自动放入场景并显示为可拖动对象', placed.width > 40 && placed.height > 40 && placed.empty === true, JSON.stringify(placed));
 
     await page.click('#scenePresets [data-preset="desk"]');
     await page.click('#sceneLightings [data-lighting="night"]');
@@ -117,7 +123,8 @@ function check(name, ok, detail = '') {
       JSON.stringify({ scene: stored?.scene, blocks: stored?.blocks?.length }));
     check('光照与材质写进 render.scene', stored?.lighting === 'night' && stored?.material === 'glass',
       JSON.stringify({ lighting: stored?.lighting, material: stored?.material }));
-    check('产品记录来源为白模', stored?.product?.source === 'mold' && !!stored?.product?.blobId);
+    check('产品记录来源为体块或白模', (stored?.product?.source === 'block' || stored?.product?.source === 'mold') && !!stored?.product?.blobId,
+      JSON.stringify(stored?.product?.source));
 
     // 再点一次材质即取消。
     await page.click('#sceneMaterials [data-material="glass"]');
@@ -132,7 +139,7 @@ function check(name, ok, detail = '') {
 
     // 刷新后状态保持。
     await page.reload();
-    await page.waitForSelector('#studioStage', { timeout: 20000 });
+    await page.waitForSelector('#shapeShell:not([hidden])', { timeout: 20000 });
     await page.waitForFunction(() => window.WuyingSceneBoard, { timeout: 15000 });
     const afterReload = await page.evaluate(() => ({
       pressed: document.querySelector('#scenePresets [data-preset="desk"]')?.getAttribute('aria-pressed'),
@@ -141,19 +148,15 @@ function check(name, ok, detail = '') {
     }));
     check('刷新后场景选择保持', afterReload.pressed === 'true' && afterReload.lighting === 'true', JSON.stringify(afterReload));
 
-    // 回到草图阶段，场景板要收起。
-    await page.evaluate(async ({ pid, id }) => {
-      const store = window.WuyingWorkspace.open(pid);
-      await store.change(doc => { doc.assets[id].flow = { ...(doc.assets[id].flow || {}), stage: 'sketch' }; });
-    }, { pid: projectId, id: assetId });
-    await page.reload();
+    // 校验 image-studio 渲染阶段不再重复包含实物实时辅助。
+    await page.goto(origin + '/image-studio.html?project=' + projectId + '&asset=' + assetId + '&stage=render');
     await page.waitForSelector('#studioStage', { timeout: 20000 });
-    await page.waitForTimeout(900);
-    const inSketch = await page.evaluate(() => ({
-      groupHidden: document.querySelector('#sceneGroup')?.hidden,
-      boardHidden: document.querySelector('#studioSceneBoard')?.hidden
+    await page.waitForTimeout(600);
+    const inRender = await page.evaluate(() => ({
+      hasSceneGroup: !!document.querySelector('#sceneGroup'),
+      hasSceneBoard: !!document.querySelector('#studioSceneBoard')
     }));
-    check('草图阶段收起场景板', inSketch.groupHidden === true && inSketch.boardHidden === true, JSON.stringify(inSketch));
+    check('产品渲染页已移除重复的场景板入口', inRender.hasSceneGroup === false && inRender.hasSceneBoard === false, JSON.stringify(inRender));
 
     check('页面无脚本错误', errors.length === 0, errors.slice(0, 2).join(' | '));
   } finally {

@@ -164,4 +164,38 @@ test('新建对象带默认值，可直接落进 render.scene', () => {
   assert.equal(block.y, .62);
   const prop = api.newProp({ blobId: 'p1' });
   assert.match(prop.id, /^prop-/);
+  const stroke = api.newStroke({ color: '#d64538', size: .05, opacity: .9, layer: 'back', points: [{ x: .2, y: .8 }, { x: .6, y: .82 }] });
+  assert.match(stroke.id, /^stroke-/);
+  assert.equal(stroke.layer, 'back');
+  assert.equal(stroke.points.length, 2);
+});
+
+test('Krea 手绘笔迹与强度归一化、Qwen 实景提示词编译', () => {
+  const api = board();
+  const normalized = api.normalizeScene({
+    prompt: '户外环境，草地背景',
+    lighting: 'daylight',
+    material: 'fabric',
+    strength: 1.5,
+    product: { blobId: 'p1' },
+    strokes: [
+      { color: '#d64538', size: .06, opacity: .9, layer: 'back', points: [{ x: .2, y: .7 }, { x: .8, y: .75 }] },
+      { color: '#4e5058', points: [] }
+    ]
+  });
+  assert.equal(normalized.strength, .92, 'AI 强度应钳在安全上限');
+  assert.equal(normalized.strokes.length, 1, '空笔迹会被过滤');
+  assert.equal(normalized.strokes[0].layer, 'back');
+  const qwenPrompt = api.sceneQwenPrompt(normalized);
+  assert.match(qwenPrompt, /户外环境，草地背景/);
+  assert.match(qwenPrompt, /手绘/);
+  assert.match(qwenPrompt, /软织物/);
+  assert.match(qwenPrompt, /日光/);
+  assert.match(qwenPrompt, /精确位置、尺寸比例、旋转朝向/);
+
+  const sig1 = api.sceneSignature(normalized, { width: 640, height: 480 }, 'brief');
+  const sig2 = api.sceneSignature({ ...normalized }, { width: 640, height: 480 }, 'brief');
+  const sigMoved = api.sceneSignature({ ...normalized, product: { blobId: 'p1', x: .62, y: .78, scale: .55 } }, { width: 640, height: 480 }, 'brief');
+  assert.equal(sig1, sig2, '相同场景状态应产生一致签名用于去重');
+  assert.notEqual(sig1, sigMoved, '产品位置变化后签名必须变化');
 });

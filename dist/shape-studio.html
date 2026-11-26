@@ -19,6 +19,10 @@
   <script src="workspace-render.js" defer></script>
   <script src="workspace-workflow.js" defer></script>
   <script src="flow-stages.js" defer></script>
+  <script src="angle-sphere.js" defer></script>
+  <script src="block-render.js" defer></script>
+  <script src="scene-board.js" defer></script>
+  <script src="platform-api.js" defer></script>
   <script src="vectorize.js" defer></script>
   <script src="shape-studio.js" defer></script>
 </head>
@@ -50,18 +54,103 @@
     <section class="shape-workspace" aria-label="部件草稿画布">
       <div class="shape-stage-tools">
         <span id="shapeDimensions"></span>
+        <button type="button" id="undoDraft" title="撤回 (Ctrl+Z)" disabled>撤回</button>
+        <button type="button" id="redoDraft" title="重做 (Ctrl+Y)" disabled>重做</button>
+        <button type="button" id="marqueeTool" aria-pressed="false" title="在画布上拖出选框批量选中部件（也可直接在空白处拖动框选）">框选</button>
+        <button type="button" id="selectAllParts" title="全选所有部件 (Ctrl+A)">全选</button>
         <label id="triToggleWrap" hidden><input id="triToggle" type="checkbox"> 三视图</label>
         <label id="referenceToggle" hidden><input id="showReference" type="checkbox" checked> 底图</label>
         <button type="button" id="loadExample" hidden>载入台灯示例</button>
-        <button type="button" id="vectorize" hidden title="识别闭合轮廓并规整为可编辑的几何节点">矢量化并规整底图</button>
+        <select id="splitGranularity" hidden aria-label="轮廓拆分粒度" title="调整轮廓线分件灵敏度：粗分聚焦大部件，精细保留车窗/细节">
+          <option value="coarse">粗分部件</option>
+          <option value="standard" selected>标准拆分</option>
+          <option value="fine">精细拆分</option>
+        </select>
+        <button type="button" id="vectorize" hidden title="识别底图轮廓线与分件接缝，自动拆分为可独立编辑的部件">识别轮廓拆分部件</button>
       </div>
-      <small>正视图：双击轮廓加点，选中节点后按 Delete 删除。拖橙色手柄调曲率，Alt 单独调整一侧。拖任一角缩放，Shift 保持比例。</small>
-      <div class="shape-stage">
+      <small>正视图：空白处拖动画框可框选，Ctrl+A 全选，Ctrl+Z 撤回；双击轮廓加点，Delete 删除选中节点或部件。拖橙色手柄调曲率，Shift+点选增减多选。</small>
+      <div class="shape-stage" id="shapeStage">
         <div class="shape-sheet" id="shapeSheet">
           <img id="shapeReference" alt="" hidden draggable="false">
           <svg id="shapeCanvas" tabindex="0" aria-label="部件轮廓" role="img"></svg>
         </div>
-
+        <!-- 场景板（P8 · Krea 式 50/50 实时交互场景编辑）：左画布拼贴/手绘，右实时实景，底部悬浮命令坞 -->
+        <div class="scene-board" id="studioSceneBoard" hidden aria-label="场景板" data-scene-tool="select">
+          <canvas id="sceneBackdrop" aria-label="场景背景"></canvas>
+          <canvas id="scenePaintBack" class="scene-paint" aria-label="场景背景手绘层"></canvas>
+          <div class="scene-layer" id="sceneLayer"></div>
+          <canvas id="scenePaintFront" class="scene-paint" aria-label="场景前景手绘层"></canvas>
+          <div class="scene-brush-cursor" id="sceneBrushCursor" hidden aria-hidden="true"></div>
+          <div class="scene-empty" id="sceneEmpty">
+            <p>拖入素材、用画笔涂色块，或放入当前造型开始实时场景编辑</p>
+            <div class="scene-empty-actions">
+              <button type="button" class="shape-primary" id="sceneUseMold">放入当前造型</button>
+              <button type="button" id="sceneEmptyProp">导入素材图</button>
+              <button type="button" id="sceneEmptyBrush">直接画笔绘制</button>
+            </div>
+          </div>
+          <p class="scene-tip" id="sceneTip">选择模式拖动/拉角缩放 · 切画笔直接涂色块或画人物</p>
+        </div>
+        <figure class="scene-preview" id="scenePreview" hidden aria-label="实时场景输出">
+          <div class="scene-preview-frame" id="scenePreviewFrame">
+            <img id="scenePreviewImage" alt="场景出图结果" hidden>
+            <img id="sceneSamplingImage" alt="实时采样预览" hidden>
+            <div class="scene-preview-progress" id="scenePreviewProgress" hidden aria-hidden="true"></div>
+            <span class="scene-preview-empty" id="scenePreviewEmpty">在左侧画笔涂色、移动产品或输入场景词，右侧实时生成实景</span>
+          </div>
+          <figcaption>
+            <span class="live-dot" id="scenePreviewDot" data-state="idle"></span>
+            <span id="scenePreviewState">等待场景输入</span>
+            <span class="live-time" id="scenePreviewTime"></span>
+            <button type="button" id="scenePreviewRetry" hidden>重试</button>
+            <button type="button" class="shape-primary" id="sceneAdopt" disabled>采用为版本</button>
+            <button type="button" id="sceneToRender" disabled title="把当前实时辅助生成的实景图带入「产品渲染」阶段">以此图进渲染</button>
+          </figcaption>
+        </figure>
+        <div class="scene-dock" id="sceneDock" hidden aria-label="Krea 实时场景工具坞">
+          <div class="scene-brush-pop" id="sceneBrushPop" hidden role="dialog" aria-label="画笔颜色与参数">
+            <div class="scene-swatches" id="sceneSwatches" aria-label="常用场景色板"></div>
+            <div class="scene-pop-row">
+              <span>自定义颜色</span>
+              <input type="color" id="sceneBrushColor" value="#d64538" aria-label="自定义画笔颜色">
+              <div class="segmented" role="group" aria-label="绘制层级">
+                <button type="button" data-paint-layer="back" aria-pressed="false" title="画在产品和素材后面（适合地面、地毯、草地）">背景层</button>
+                <button type="button" data-paint-layer="front" aria-pressed="true" title="画在产品和素材前面（适合人物、前景物体）">前景层</button>
+              </div>
+            </div>
+            <label class="scene-pop-slider">不透明度 <input type="range" id="sceneBrushOpacity" min="15" max="100" value="95"><output id="sceneBrushOpacityVal">95%</output></label>
+            <label class="scene-pop-slider">笔刷大小 <input type="range" id="sceneBrushSize" min="6" max="140" value="38"><output id="sceneBrushSizeVal">38 px</output></label>
+          </div>
+          <div class="scene-dock-tools" role="toolbar" aria-label="画布工具">
+            <button type="button" class="scene-tool-btn" data-scene-tool="select" aria-pressed="true" title="选择、移动、拉角缩放或删除物体 (V)">选择</button>
+            <button type="button" class="scene-tool-btn" data-scene-tool="brush" aria-pressed="false" title="手绘彩色色块、线条或人物剪影 (B)">画笔</button>
+            <button type="button" class="scene-tool-btn" data-scene-tool="erase" aria-pressed="false" title="擦除手绘笔迹 (E)">橡皮</button>
+            <button type="button" class="scene-color-btn" id="sceneBrushPopBtn" aria-expanded="false" title="画笔颜色、不透明度与大小"><span class="scene-color-dot" id="sceneColorDot"></span><span id="sceneBrushSummary">38px</span></button>
+            <span class="scene-dock-sep" aria-hidden="true"></span>
+            <button type="button" id="sceneDockBlock" title="添加一块可调地面/背景色块">加色块</button>
+            <button type="button" id="sceneDockPropBtn" title="导入家具、植物、人物等素材图片（自动去白底）">导入素材</button>
+            <input type="file" id="scenePropFile" accept="image/png,image/jpeg,image/webp" hidden>
+            <button type="button" id="sceneDockProduct" title="把当前体块造型或底图产品放入场景">放入造型</button>
+            <span class="scene-dock-sep" aria-hidden="true"></span>
+            <button type="button" id="sceneDockUndo" title="撤销上一笔手绘 (Ctrl+Z)">撤销</button>
+            <button type="button" id="sceneDockClear" title="清空所有手绘笔迹">清笔迹</button>
+          </div>
+          <div class="scene-dock-card">
+            <textarea id="sceneDockPrompt" rows="1" maxlength="300" placeholder="描述实景环境，例如：户外环境，草地背景，柔和自然阳光…"></textarea>
+            <div class="scene-dock-bar">
+              <label class="scene-dock-live"><input type="checkbox" id="sceneDockLive" checked> 实时编辑</label>
+              <label class="scene-dock-strength">AI 强度 <input type="range" id="sceneStrength" min="35" max="90" value="68"><output id="sceneStrengthVal">68%</output></label>
+              <div class="segmented" id="sceneTier" role="group" aria-label="实时画质">
+                <button type="button" data-scene-tier="speed" aria-pressed="true">极速</button>
+                <button type="button" data-scene-tier="balanced" aria-pressed="false">均衡</button>
+                <button type="button" data-scene-tier="quality" aria-pressed="false">精细</button>
+              </div>
+              <button type="button" id="sceneDockSeed" title="切换随机种子">换种子</button>
+              <button type="button" id="sceneDockShot" title="高分辨率完整生成">高清出图</button>
+              <button type="button" class="shape-primary" id="sceneDockAdopt" disabled>采用</button>
+            </div>
+          </div>
+        </div>
       </div>
       <p id="shapeHint" class="shape-hint"></p>
     </section>
@@ -70,29 +159,43 @@
           <header><b>体块预览</b><small>与画布同步 · 拖拽旋转</small></header>
           <svg id="peekSvg" role="img" aria-label="三维体块预览"></svg>
         </aside>
-        <section class="shape-controls" aria-labelledby="liveTitle">
-          <h2 id="liveTitle">实时辅助</h2>
-          <p class="shape-muted" id="liveHint">拖动时先看轮廓，出图后看材质与光影。</p>
-          <label for="liveMode" class="shape-muted">模式
-            <select id="liveMode">
-              <option value="render">结构渲染 · 跟随轮廓出效果图</option>
-              <option value="region">局部重绘 · 只改选中部件</option>
-            </select>
-          </label>
-          <div class="shape-tools">
-            <button type="button" id="liveToggle" aria-pressed="false">开启实时辅助</button>
-            <button type="button" id="liveRetry" hidden>重试</button>
-          </div>
-          <figure id="livePane" hidden>
-            <button id="liveAdopt" type="button" disabled>采用局部帧为版本</button>
-            <div class="live-frame"><img id="liveImage" alt="实时辅助预览" hidden><svg id="liveOutline" aria-hidden="true"></svg></div>
-            <figcaption><span id="liveState" role="status">等待调整</span></figcaption>
-          </figure>
-          <label for="liveTier" class="shape-muted">结构渲染画质
-            <select id="liveTier"><option value="speed">快速预览</option><option value="balanced" selected>均衡</option><option value="quality">细节确认</option></select>
-          </label>
-          <label for="liveStrength" class="shape-muted">重绘强度 <output id="liveStrengthValue">60%</output></label>
-          <input id="liveStrength" type="range" min="30" max="90" value="60">
+        <section class="shape-controls scene-group" id="sceneGroup" aria-labelledby="sceneHeading">
+          <header class="scene-group-head">
+            <div><h2 id="sceneHeading">实物实时辅助</h2><p class="shape-muted">Krea 式拼贴手绘，实时生成实景</p></div>
+            <button type="button" id="sceneToggle" aria-pressed="false">开启实时预览</button>
+          </header>
+          <details class="shape-more" id="sceneMore">
+            <summary>场景、光照与材质设置</summary>
+            <div class="scene-more-body">
+              <div class="scene-row">
+                <span class="scene-label">场景</span>
+                <div class="scene-chips" id="scenePresets" role="group" aria-label="示例场景"></div>
+              </div>
+              <div class="scene-row">
+                <span class="scene-label">光照</span>
+                <div class="scene-chips" id="sceneLightings" role="group" aria-label="光照预设"></div>
+              </div>
+              <div class="scene-row">
+                <span class="scene-label">材质</span>
+                <div class="scene-chips" id="sceneMaterials" role="group" aria-label="材质标签"></div>
+              </div>
+              <div class="scene-row">
+                <span class="scene-label">背景</span>
+                <input type="color" id="sceneBackdropInput" value="#f0eeea" aria-label="背景色">
+                <button type="button" id="sceneAddBlock">加一块地面</button>
+                <button type="button" id="sceneUseMoldInPanel">用白模放入</button>
+              </div>
+              <label for="scenePrompt" class="scene-field-block">环境描述
+                <textarea id="scenePrompt" rows="2" maxlength="300" placeholder="例如：户外草地，黄昏侧光，远处有树影"></textarea>
+              </label>
+              <div class="scene-actions">
+                <label class="live-toggle"><input type="checkbox" id="sceneLive" checked> 自动更新</label>
+                <button type="button" id="sceneSeed">换种子</button>
+                <button type="button" class="shape-primary" id="sceneShot">生成完整预览</button>
+              </div>
+              <p class="scene-status" id="sceneStatus" role="status" aria-live="polite"></p>
+            </div>
+          </details>
         </section>
       <header class="shape-section-head"><h2 id="partTitle">部件参数</h2><button type="button" id="toggleLock" hidden></button><button type="button" id="lockOthers" hidden title="锁定除当前部件以外的全部部件">锁定其余</button></header>
       <p id="choosePart" class="shape-muted">添加或选中一个部件，查看它的位置、尺寸和角度。</p>
@@ -108,6 +211,8 @@
             <button type="button" data-tidy="ellipse">椭圆</button>
             <button type="button" data-tidy="rectangle">矩形</button>
             <button type="button" data-tidy="rounded">圆角矩形</button>
+            <button type="button" data-tidy="compound" title="基于手绘阶梯/L形轮廓自动拉直正交边，保留全部拐角特征">复合矩形</button>
+            <button type="button" data-tidy="curve" title="自动平滑轮廓线并生成完整可调的贝塞尔曲线（保留尖角，可拖橙色手柄微调）">平滑曲线</button>
           </div>
         </section>
         <form id="partForm">

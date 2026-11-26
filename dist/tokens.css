@@ -25,3 +25,9 @@
   --header-h:54px;
   --rail-w:44px;
 }
+html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+*{scrollbar-width:thin;scrollbar-color:#454354 transparent}
+*::-webkit-scrollbar{width:6px;height:6px}
+*::-webkit-scrollbar-track{background:transparent}
+*::-webkit-scrollbar-thumb{background:#454354;border-radius:999px}
+*::-webkit-scrollbar-thumb:hover{background:#5d5a72}

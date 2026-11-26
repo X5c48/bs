@@ -117,3 +117,19 @@ test('方向表：六种方向带可用于出图的英文提示词', () => {
   assert.equal(explore.chooseDirections(9).length, 6, '超出上限时截到 6');
   assert.equal(explore.chooseDirections(0).length, 6, '非法数量回落到全部');
 });
+
+
+test('主体衍生忽略远处擦除笔迹，并让上部前倾而底部保留落点', () => {
+  const layers=[{kind:'ink',strokes:[
+    stroke([{x:.25,y:.2},{x:.7,y:.2},{x:.7,y:.8},{x:.25,y:.8}]),
+    stroke([{x:1,y:0}],{erase:true})
+  ]}];
+  const frame=explore.frameOf(layers);
+  assert.equal(frame.count,4);
+  const [variant]=explore.fission({layers},{ids:['lean']});
+  const points=variant.layers[0].strokes[0].points;
+  assert.ok(points[0].x>.25 && points[1].x>.7);
+  assert.equal(points[2].x,.7);
+  assert.equal(points[3].x,.25);
+  assert.equal(layers[0].strokes[0].points[0].x,.25);
+});

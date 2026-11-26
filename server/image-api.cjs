@@ -180,7 +180,9 @@ async function readModels(response,limit=1024*1024){
 async function render(profile,key,data,signal){
   const prompt=typeof data.prompt==='string'?data.prompt.trim():'';
   if(!prompt||prompt.length>4000)throw new ApiError(400,'请输入 1–4000 字的出图提示。');
+  const apilio=['apilio.ai','api.apilio.ai','apicn.apilio.ai'].includes(new URL(profile.baseUrl).hostname);
   const fields={model:profile.model,prompt};
+  if(apilio) fields.response_format='b64_json';
   if(profile.size)fields.size=profile.size;
   let body=JSON.stringify(fields), route='/images/generations';
   const images=data.images??(data.image?[data.image]:[]);
@@ -200,8 +202,14 @@ async function render(profile,key,data,signal){
   const payload=await readBytes(response.body,Math.ceil(imageLimit/3)*4+65536);
   let first;
   try{ first=JSON.parse(payload.toString()).data?.[0]; }catch{}
-  const bytes=first?.b64_json?decodeBase64(first.b64_json,imageLimit,502):
-    first?.url?await downloadImage(first.url,signal):null;
+  const inline=typeof first?.url==='string'&&/^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(first.url);
+  // Apilio may label an image URL as HTTP. Try the equivalent secure URL;
+  // downloadImage still rejects credentials, private addresses and redirects.
+  const resultUrl=apilio&&typeof first?.url==='string'?first.url.replace(/^http:\/\//i,'https://'):first?.url;
+  const bytes=payload.length<=imageLimit&&imageType(payload)?payload:
+    first?.b64_json?decodeBase64(first.b64_json,imageLimit,502):
+    inline?decodeBase64(inline[1],imageLimit,502):
+    resultUrl?await downloadImage(resultUrl,signal):null;
   const type=bytes&&imageType(bytes);
   if(!type)throw new ApiError(502,'接口没有返回可读取的图片，请检查是否支持兼容的图片接口。');
   return {bytes,type};

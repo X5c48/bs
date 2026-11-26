@@ -15,6 +15,64 @@
   const normalizeId = id => typeof id === 'string' && uuid.test(id) ? id.toLowerCase() : null;
   const nameOf = name => (typeof name === 'string' ? name.trim().slice(0, 80) : '') || '未命名项目';
 
+  const CANVAS_PRESETS = {
+    '4:3': { aspect: '4:3', width: 1024, height: 768, label: '4:3 横屏（1024×768 · 默认）' },
+    '1:1': { aspect: '1:1', width: 1024, height: 1024, label: '1:1 方形（1024×1024）' },
+    '16:9': { aspect: '16:9', width: 1024, height: 576, label: '16:9 宽屏（1024×576）' },
+    '3:4': { aspect: '3:4', width: 768, height: 1024, label: '3:4 竖屏（768×1024）' },
+    '9:16': { aspect: '9:16', width: 576, height: 1024, label: '9:16 竖屏（576×1024）' }
+  };
+
+  function resolveCanvasSize(spec) {
+    if (spec == null) return { aspect: '4:3', width: 1024, height: 768 };
+    if (typeof spec === 'string') {
+      if (Object.hasOwn(CANVAS_PRESETS, spec)) {
+        const p = CANVAS_PRESETS[spec];
+        return { aspect: p.aspect, width: p.width, height: p.height };
+      }
+      throw new Error('请选择有效的画布比例。');
+    }
+    if (typeof spec === 'object') {
+      if (Object.hasOwn(CANVAS_PRESETS, spec.aspect)) {
+        const p = CANVAS_PRESETS[spec.aspect];
+        return { aspect: p.aspect, width: p.width, height: p.height };
+      }
+      if (spec.aspect === 'custom') {
+        const parseDim = v => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v.trim()) : NaN);
+        const w = parseDim(spec.width), h = parseDim(spec.height);
+        if (!Number.isInteger(w) || w < 64 || w > 4096 || !Number.isInteger(h) || h < 64 || h > 4096) {
+          throw new Error('自定义画布宽高须为 64 到 4096 之间的整数。');
+        }
+        if (w > h * 4 || h > w * 4) {
+          throw new Error('自定义画布宽高比不能超过 4:1。');
+        }
+        return { aspect: 'custom', width: w, height: h };
+      }
+    }
+    throw new Error('请选择有效的画布比例。');
+  }
+
+  function canvasFromLocation(location = root.location) {
+    const search = typeof location === 'string'
+      ? new URL(location, 'https://wuying.invalid/').search
+      : location?.search;
+    const raw = new URLSearchParams(search || '').get('canvas');
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return { aspect: '4:3', width: 1024, height: 768 };
+      if (Object.hasOwn(CANVAS_PRESETS, parsed.aspect)) {
+        const p = CANVAS_PRESETS[parsed.aspect];
+        if ((parsed.width == null || parsed.width === p.width) && (parsed.height == null || parsed.height === p.height)) {
+          return { aspect: p.aspect, width: p.width, height: p.height };
+        }
+      }
+      return resolveCanvasSize({ aspect: 'custom', width: parsed.width, height: parsed.height });
+    } catch {
+      return { aspect: '4:3', width: 1024, height: 768 };
+    }
+  }
+
   function idFromLocation(location = root.location) {
     const search = typeof location === 'string'
       ? new URL(location, 'https://wuying.invalid/').search
@@ -196,6 +254,7 @@
 
   return {
     exportLegacyMedia,
+    CANVAS_PRESETS, resolveCanvasSize, canvasFromLocation,
     list, get, create, rename, update, idFromLocation, suffix, listImageCards, saveImageCard,
     saveReference: (id, blob) => saveAsset(id, blob, 'reference'),
     getReference: id => getAsset(id, 'reference'),

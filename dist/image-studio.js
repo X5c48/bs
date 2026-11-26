@@ -24,7 +24,7 @@
   const maxHistory = 32;
 
   let store, doc, activeLayerId, tool = 'brush', selection = [], gesture, picked, showInput = false;
-  let pending = Promise.resolve(), saving = 0, displayToken = 0, running, connecting;
+  let pending = Promise.resolve(), saving = 0, displayToken = 0, running, connecting, lineartBusy = false, multiviewRunning = null;
   let settings = {}, retrySeed, retryRun, runningInfo;
   const undo = [], redo = [];
   const thumbnails = new Map();
@@ -154,9 +154,16 @@
         void editLayer(layer.id,current => { current.visible = current.visible === false; });
       });
       eye.append(icon(visible ? 'eye' : 'hidden'));
-      row.append(main,eye);
+      const del = control('删除' + layer.name, 'icon layer-delete', () => {
+        void removeLayer(layer.id);
+      });
+      del.title = '删除图层';
+      del.append(icon('close'));
+      row.append(main,eye,del);
       list.append(row);
     }
+    const clearAllBtn = $('#studioClearAllLayers');
+    if (clearAllBtn) clearAllBtn.disabled = !all.length;
     const selected = activeLayer();
     $('#studioLayerOptions').hidden = !selected;
     if (selected) {
@@ -166,9 +173,37 @@
       $('#studioBlendMode').value=compose.normalizeBlend(selected.blendMode);
       $('#studioLayerUp').disabled = selected.id === all.at(-1)?.id;
       $('#studioLayerDown').disabled = selected.id === all[0]?.id;
+      const clearBtn = $('#studioClearLayer');
+      if (clearBtn) clearBtn.disabled = selected.kind !== 'ink' || !selected.strokes?.length;
     }
     $('#studioUndo').disabled = !undo.length;
     $('#studioRedo').disabled = !redo.length;
+  }
+
+  function variantThumb(item) {
+    const blobLayer = (item.layers || []).find(l => l.visible !== false && l.blobId);
+    if (blobLayer) return thumb(blobLayer.blobId, '');
+    const preview = document.createElement('canvas');
+    const w = Math.max(160, Math.min(320, Number(item.width) || 320));
+    const h = Math.max(120, Math.min(240, Math.round(w * ((Number(item.height) || 240) / (Number(item.width) || 320)))));
+    preview.width = w; preview.height = h;
+    const ctx = preview.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+    for (const layer of item.layers || []) {
+      if (layer.visible === false || !layer.strokes?.length) continue;
+      compose.drawInk(ctx, layer.strokes, w, h);
+    }
+    return preview;
+  }
+
+  async function removeVariantResult(variantId) {
+    await pending;
+    doc = await store.change(current => {
+      const target = current.assets[variantId];
+      if (!target?.variant) return;
+      target.variant = { ...target.variant, removedFromResults: true };
+    });
+    syncResults();
   }
 
   function syncResults() {
@@ -180,10 +215,14 @@
     const currentMold=doc?.assets?.[assetId]?.render?.mold?.assetId;
     if(currentMold) molds.add(currentMold);
     const jobs = allJobs.filter(job =>
-      (job.sourceId === assetId || molds.has(job.sourceId)) && job.kind!=='video' && job.outputs?.length
+      (job.sourceId === assetId || molds.has(job.sourceId)) && job.kind!=='video' && !job.referenceOnly && job.outputs?.length
     ).map(job=>({...job,outputs:job.outputs.filter(out=>!out.removedFromResults)})).filter(job=>job.outputs.length).sort((a,b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const variants = Object.values(doc?.assets || {})
+      .filter(item => item.variant?.of === assetId && !item.variant.removedFromResults)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     area.replaceChildren();
-    $('#studioResultCount').textContent = jobs.reduce((count,job) => count + job.outputs.length,0);
+    const jobCount = jobs.reduce((count,job) => count + job.outputs.length,0);
+    $('#studioResultCount').textContent = jobCount + variants.length;
     if (runningInfo) {
       const waiting = Math.max(0,runningInfo.count - runningInfo.done);
       const group = element('section','run-group is-pending');
@@ -199,13 +238,36 @@
       group.append(heading,grid);
       area.append(group);
     }
-    if (!jobs.length && !runningInfo) area.append(element('p','run-hint','生成的候选会出现在这里。'));
+    if (!jobs.length && !variants.length && !runningInfo) area.append(element('p','run-hint','生成的候选会出现在这里。'));
+    for (const mode of ['diverge', 'fission']) {
+      const list = variants.filter(item => item.variant.mode === mode);
+      if (!list.length) continue;
+      const group = element('section', 'run-group');
+      const heading = element('div', 'run-heading');
+      const newest = list[0]?.createdAt ? new Date(list[0].createdAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
+      heading.append(element('strong', '', mode === 'diverge' ? '造型发散' : '造型裂变'), element('time', '', newest));
+      const grid = element('div', 'candidate-grid');
+      for (const item of list) {
+        const label = item.variant.label || item.name;
+        const url = 'image-studio.html?' + new URLSearchParams({project: projectId, asset: item.id, stage: 'sketch'});
+        const button = control(label, 'candidate', () => { location.assign(url); });
+        button.title = '打开「' + item.name + '」继续编辑';
+        button.append(variantThumb(item), element('span', '', label));
+        const card = element('div', 'result-card');
+        const remove = control('删除 ' + label, 'link result-delete', () => void removeVariantResult(item.id));
+        remove.textContent = '删除';
+        card.append(button, remove);
+        grid.append(card);
+      }
+      group.append(heading, grid);
+      area.append(group);
+    }
     for (const job of jobs) {
       const group = element('section','run-group');
       const heading = element('div','run-heading');
       const date = job.createdAt ? new Date(job.createdAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
       const finish = job.kind==='instant' ? ' · '+(flow.fidelityStages[job.settings?.targetFidelity]?.label||'自动推进') : '';
-      const title = (kinds[job.kind] || '生成') + finish + (job.rerunOf ? ' · 按原输入重跑' : '');
+      const title = (job.settings?.delivery==='apilio'?'Apilio 精细渲染':kinds[job.kind] || '生成') + finish + (job.rerunOf ? ' · 按原输入重跑' : '');
       heading.append(element('strong','',title),element('time','',date));
       if (job.outputs.length >= 2) {
         const compareButton = control('并排对比','link compare-open',() => openCompare(job.id));
@@ -256,6 +318,7 @@
     $('#studioPromoteResult').textContent = onBoard ? '已在工作台' : '放到工作台';
     $('#studioRerun').disabled = !!running || !doc?.jobs?.[picked?.jobId]?.inputBlobId;
     $('#studioCandidate3d').disabled = showInput || !pickedOutput()?.blobId;
+    syncSketchMultiview();
   }
 
   // 模块 2：并排对比。源图 + 本轮全部候选同屏，点选后可采用为图层或放到工作台。
@@ -432,9 +495,13 @@
     hint.textContent=[hints[kind],billing].filter(Boolean).join(' · ');
     hint.hidden=!hint.textContent;
     $('#studioClearSelection').hidden = !selectionValid();
-    $('#studioGenerate').disabled = !!running||(isExplore&&directionCount<2)||(isScene&&!sceneReady().ok)||(isStudio&&!shotCount);
+    $('#studioGenerate').disabled = !!running||lineartBusy||(isExplore&&directionCount<2)||(isScene&&!sceneReady().ok)||(isStudio&&!shotCount);
     $('#studioCancelRun').hidden = !running;
-    $('#studioModelSettings').disabled = !!running;
+    $('#studioModelSettings').disabled = !!running||lineartBusy;
+    const toLineartBtn = $('#studioToLineart');
+    if (toLineartBtn) toLineartBtn.disabled = !!running||lineartBusy;
+    const multiviewBtn = $('#studioSketchMultiview');
+    if (multiviewBtn) multiviewBtn.disabled = !!running||lineartBusy||moldRunning;
     $('#studioHint').textContent = selectionValid() ? '选区已就绪' : toolHints[tool];
     $('#studioStrengthValue').textContent = $('#studioStrength').value + '%';
     syncViewMode();
@@ -444,12 +511,13 @@
     const current = asset();
     if (!current) return;
     const mode = stage.dataset.live;
-    const stacked = mode === 'split' && getComputedStyle(stage).gridTemplateRows.trim().split(/\s+/).length > 1;
+    const stacked = mode === 'split' && getComputedStyle(stage).gridTemplateColumns.trim().split(/\s+/).length === 1;
     const columns = mode === 'split' && !stacked ? 2 : 1, rows = stacked ? 2 : 1;
-    const inset = mode ? 28 : Math.min(48,stage.clientWidth * .1);
-    const top = mode ? 52 : 0, caption = mode === 'split' ? 22 : 0;
-    const width = Math.max(1,(stage.clientWidth - inset - (columns - 1) * 14) / columns);
-    const height = Math.max(1,(stage.clientHeight - inset - top - (rows - 1) * 14) / rows - caption);
+    const inset = mode ? 24 : Math.min(48,stage.clientWidth * .1);
+    const bar = $('#studioLiveBar');
+    const top = mode && bar && !bar.hidden ? bar.offsetHeight + 10 : 0, caption = mode === 'split' ? 24 : 0;
+    const width = Math.max(1,(stage.clientWidth - inset - (columns - 1) * 12) / columns);
+    const height = Math.max(1,(stage.clientHeight - inset - top - (rows - 1) * 10) / rows - caption);
     const scale = Math.min(width / current.width,height / current.height);
     const w = Math.floor(current.width * scale) + 'px', h = Math.floor(current.height * scale) + 'px';
     $('#studioCanvasBox').style.width = w;
@@ -533,7 +601,8 @@
         const render=document.body.dataset.module==='render' && current.render;
         const display=[render?.final,render?.mold].find(item=>item && doc.assets[item.assetId] &&
           !Object.values(doc.jobs).some(job=>job.outputs?.some(out=>out.id===item.assetId && out.removedFromResults)));
-        await compose.draw(display?doc.assets[display.assetId]:current,store,frame);
+        const includeDraft = document.body.dataset.module !== 'sketch';
+        await compose.draw(display?doc.assets[display.assetId]:current,store,frame,{includeDraft});
       }
       if (token !== displayToken) return;
       $('#studioCanvasBox').dataset.transparent=String(transparent);
@@ -587,6 +656,7 @@
     $('#studioLiveApply').disabled=!liveBlob;
     $('#studioLive3d').disabled=!liveBlob;
     $('#studioLiveTrace').disabled=!liveBlob;
+    if($('#studioLiveToRefine')) $('#studioLiveToRefine').disabled=!liveBlob;
     $('#studioLiveHD').disabled=!liveBlob||!!hdBusy;
     syncThemeButton();
     renderTendencyGroups();
@@ -656,7 +726,7 @@
   // 探索幅度三档 + 造型倾向词，输出恒定在灰模 / 马克笔明暗。
   // 状态存在 asset.sketchExplore，刷新和回看都保持同一档。
   const sketchStage = () => (flowState().stage || 'sketch') === 'sketch';
-  let explore = { tier: 'balanced', tendency: {} };
+  let explore = { tier: 'balanced', style: 'studio', tendency: {} };
   let lastLiveRequest = null;
   let candidateFrames = [], candidateTimer = 0, candidateToken = 0, candidateAbort = null;
   function readExplore() {
@@ -664,6 +734,7 @@
     const style = window.WuyingWorkspaceRender;
     return {
       tier: style.exploreTier(saved?.tier).id,
+      style: style.normalizeExploreStyle(saved?.style),
       tendency: style.tendencySelection(saved?.tendency)
     };
   }
@@ -671,6 +742,8 @@
     const on = liveEnabled && sketchStage();
     const style = window.WuyingWorkspaceRender;
     $('#studioExploreTier').hidden = !on;
+    const styleGroup = $('#studioLiveStyle');
+    if (styleGroup) styleGroup.hidden = !on;
     $('#studioTendency').hidden = !on;
     // 草图阶段不再暴露裸「AI 强度」：三档已把条件强度和重画力度一起定好，再给滑块会互相打架。
     $('#studioLiveStrengthField').hidden = on;
@@ -678,6 +751,9 @@
       button.setAttribute('aria-pressed', String(button.dataset.exploreTier === explore.tier));
       const tier = style.exploreTier(button.dataset.exploreTier);
       button.title = tier.note;
+    }
+    for (const button of document.querySelectorAll('[data-explore-style]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.exploreStyle === explore.style));
     }
     const picked = Object.values(explore.tendency).filter(Boolean).length;
     $('#studioTendency').textContent = picked ? '造型倾向 · ' + picked : '造型倾向';
@@ -737,9 +813,10 @@
         const current = document.assets[assetId];
         if (!current) throw new Error('这张图已经从工作台移除。');
         const tier = window.WuyingWorkspaceRender.exploreTier(explore.tier).id;
+        const styleMode = window.WuyingWorkspaceRender.normalizeExploreStyle(explore.style);
         const tendency = window.WuyingWorkspaceRender.tendencySelection(explore.tendency);
-        if (tier === 'balanced' && !Object.keys(tendency).length) delete current.sketchExplore;
-        else current.sketchExplore = { tier, tendency };
+        if (tier === 'balanced' && styleMode === 'studio' && !Object.keys(tendency).length) delete current.sketchExplore;
+        else current.sketchExplore = { tier, style: styleMode, tendency };
         current.updatedAt = Date.now();
       });
     });
@@ -754,9 +831,10 @@
     });
   }
   // 探索参数：只有草图阶段才带，其它阶段保持原有「AI 强度」行为。
+  // 使用白底工业设计灰模/马克笔概念草图风格，充分发挥 SD1.5/CyberRealistic 的形体塑造能力。
   function exploreOption() {
     if (!sketchStage()) return null;
-    return { tier: explore.tier, tendency: explore.tendency };
+    return { tier: explore.tier, style: explore.style, tendency: explore.tendency };
   }
 
   // 三候选：停笔 1.5 s 后按不同种子补三张小图，和主帧并排供挑方向。
@@ -785,7 +863,7 @@
       const image = element('img');
       if (frame.url) image.src = frame.url;
       image.alt = '';
-      const label = element('span', '', frame.busy ? '生成中' : frame.failed ? '失败' : '候选 ' + (index + 1));
+      const label = element('span', '', frame.busy ? '生成中' : frame.failed ? '失败' : frame.label || ('候选 ' + (index + 1)));
       button.append(image, label);
       button.addEventListener('click', () => {
         if (frame.busy || !frame.blob) return;
@@ -802,7 +880,8 @@
   function scheduleCandidates() {
     clearCandidates();
     if (!sketchStage() || !liveEnabled || livePaused || hdBusy || !lastLiveRequest) return;
-    candidateTimer = setTimeout(() => { candidateTimer = 0; void runCandidates(); }, 1500);
+    const isQwen = qwenCheckpoint.test(lastLiveRequest.options?.checkpoint || '');
+    candidateTimer = setTimeout(() => { candidateTimer = 0; void runCandidates(); }, isQwen ? 2200 : 1500);
   }
   async function runCandidates() {
     const base = lastLiveRequest;
@@ -811,15 +890,31 @@
     const token = ++candidateToken;
     const controller = new AbortController();
     candidateAbort = controller;
+    const isQwen = qwenCheckpoint.test(base.options?.checkpoint || '');
+    const candidateAngles = [
+      { label: '利落几何', zh: '本方案造型发散重点：采用更利落现代的几何切面、平整倒角与紧凑干练的比例。', en: 'Divergence direction: sharper modern faceted surfaces, crisp chamfers, and taut compact proportions.' },
+      { label: '流畅曲面', zh: '本方案造型发散重点：采用更流畅饱满的雕塑感有机曲面、连续圆润过渡与优雅流线体块。', en: 'Divergence direction: smoother sculptural organic curves, continuous flowing surfaces, and refined transitions.' },
+      { label: '结构细节', zh: '本方案造型发散重点：强化硬朗工业结构分件、分层体块穿插与精致机械功能细节。', en: 'Divergence direction: bold functional part breaks, layered industrial structure, and articulated mechanical details.' }
+    ];
     // 先占位，主帧旁边立刻出现三个「生成中」。
-    candidateFrames = [0, 1, 2].map(index => ({ busy: true, active: false, url: '', blob: null, seed: (base.seed + (index + 1) * 7919) >>> 0 }));
+    candidateFrames = candidateAngles.map((angle, index) => ({
+      busy: true, active: false, url: '', blob: null, label: angle.label,
+      seed: (base.seed + (index + 1) * 7919) >>> 0
+    }));
     renderCandidates();
     for (const [index, frame] of candidateFrames.entries()) {
       if (token !== candidateToken) return;
       try {
         const source = base.source || await compose.toPng(current, store);
+        const angle = candidateAngles[index];
+        const qwenPrompt = isQwen && base.qwenContext
+          ? window.WuyingWorkspaceRender.buildQwenLivePrompt({ ...base.qwenContext, extra: angle.zh })
+          : undefined;
         const blob = await window.WuyingWorkspaceRender.generate({
           ...base.options,
+          prompt: [base.options.prompt, angle.en].filter(Boolean).join(' '),
+          ...(qwenPrompt ? { qwenPrompt } : {}),
+          candidate: isQwen,
           source,
           signal: controller.signal,
           seed: frame.seed,
@@ -857,7 +952,7 @@
     image.src=samplingUrl;
     image.hidden=false;
     $('#studioLiveEmpty').hidden=true;
-    $('#studioLiveState').textContent='采样中预览 · 正在生成最终帧';
+    $('#studioLiveState').textContent='采样中预览 · 正在推敲造型';
   }
 
   function showLive(state) {
@@ -880,7 +975,7 @@
     if(failed)$('#studioLiveEmpty').hidden=!!liveUrl;
     const qwenLive=qwenCheckpoint.test(flow.modelPrefs().checkpoint||'');
     $('#studioLiveState').textContent=state.status==='running'
-      ?(qwenLive?'正在渲染（Qwen 高质量 · 慢速）…':'正在渲染…')
+      ?(qwenLive?'正在推敲造型（Qwen）…':'正在推敲造型…')
       :state.status==='failed'?'渲染失败：'+String(state.error?.message||'未知错误').slice(0,80):
       state.status==='paused'?'已暂停':state.status==='hd'?'正在生成高清帧…':
       state.status==='waiting'?'等待笔触':liveUrl?'已跟上最新笔触':'等待笔触';
@@ -889,64 +984,94 @@
   }
   // Qwen-Image-2.1 是分体式模型（无 ControlNet），实时通道走慢速高质量预览。
   const qwenCheckpoint=/^qwen[_ ]?image[_ ]?2\.?1/i;
+  let liveBadge = '';
   const live=window.WuyingWorkspaceRender.createLatestPreview({
     debounce:220,keepRunning:true,
     render:async(current,signal)=>{
       const model=flow.modelPrefs();
+      const renderApi=window.WuyingWorkspaceRender;
       const source=await compose.toPng(current,store);
       signal.throwIfAborted();
-      const prompt=[
+      const exploreSel=exploreOption();
+      const isQwen=qwenCheckpoint.test(model.checkpoint||'');
+      const { category, text } = flowBrief();
+      const briefText = [category, text].filter(Boolean).join(' · ');
+      const rawTheme = String(asset()?.theme?.text || '').trim();
+      // 结合产品方向先对用户手绘造型做几何合理化（如歪圆归正为正圆车轮、齐平接地、拉直轮廓、清杂点）
+      const rationalized = exploreSel
+        ? await renderApi.rationalizeSource(current, {
+            brief: briefText, theme: rawTheme, tier: exploreSel.tier, target: isQwen ? 'qwen' : 'sd', signal
+          })
+        : null;
+      signal.throwIfAborted();
+      liveBadge = rationalized?.badge || '';
+      const themeHint=translateDesignHint(rawTheme);
+      const prompt=exploreSel?[briefDirective(),rationalized?.summaryEn||'',themeHint?'Style hint: '+themeHint+'.':''].filter(Boolean).join(' '):[
         $('#studioPrompt').value.trim()||'Industrial design concept preview.',
-        window.WuyingWorkspaceRender.themeDirective(asset()?.theme),
+        renderApi.themeDirective(asset()?.theme),
         briefDirective(),
         angleDirective()
       ].filter(Boolean).join(' ');
-      // 草图阶段带探索幅度与造型倾向；其它阶段不带，行为与之前完全一致。
-      const exploreSel=exploreOption();
-      // Qwen 实时通道：草图作参考图，按画质档降低分辨率（512/640/768）；
-      // 失败（8GB 显存不足等）自动降到 512 重试一次，仍失败才报错。
-      if(qwenCheckpoint.test(model.checkpoint||'')){
-        // Qwen 通道：草图作参考图（参考已真正接线，造型/比例跟随草图）。
-        // 造型探索时不再追加产品摄影脚手架——那会直接推成照片级成品。
-        const qwenPrompt=exploreSel?prompt:[prompt,window.WuyingWorkspaceRender.qwenDirective].filter(Boolean).join(' ');
-        const qwenNegative=exploreSel
-          ? window.WuyingWorkspaceRender.explorePlan(exploreSel).negative
-          : window.WuyingWorkspaceRender.qwenNegative;
-        // 候选要复用同一份参数，先把这次实际用的东西记下来。
-        lastLiveRequest={seed:liveSeed,source,options:{
-          kind:'render',provider:'comfy',preview:true,live:true,liveTier,source,
+      if(isQwen){
+        const qwenContext = exploreSel
+          ? { tier: exploreSel.tier, style: exploreSel.style, tendency: exploreSel.tendency, brief: briefText, theme: rawTheme, rationalizeSummary: rationalized?.summaryZh || '' }
+          : null;
+        const qwenPrompt = qwenContext
+          ? renderApi.buildQwenLivePrompt(qwenContext)
+          : [prompt, renderApi.qwenDirective].filter(Boolean).join(' ');
+        const qwenNegative = exploreSel
+          ? renderApi.explorePlan(exploreSel).negative
+          : renderApi.qwenNegative;
+        const preparedSource = rationalized?.blob
+          ? rationalized.blob
+          : (qwenContext ? await renderApi.prepareQwenSketch(source, qwenContext.tier, signal) : source);
+        signal.throwIfAborted();
+        lastLiveRequest={seed:liveSeed,source:preparedSource,qwenContext,options:{
+          kind:'render',provider:'comfy',preview:true,live:true,liveTier,source:preparedSource,
+          preRationalized:!!rationalized?.blob,
           endpoint:model.endpoint,checkpoint:model.checkpoint,controlnet:model.controlnet,
           strength:Number($('#studioLiveStrength').value)/100,seed:liveSeed,slot:'live-cand-'+assetId.slice(0,32),
-          size:{width:current.width,height:current.height},prompt,
+          size:{width:current.width,height:current.height},
+          prompt:qwenPrompt,qwenPrompt,
           ...(exploreSel?{explore:exploreSel}:{})
         }};
-        const run=resolution=>window.WuyingComfy.renderQwen({
+        const cfg = renderApi.qwenLiveConfig(liveTier, false);
+        const run=(resolution,stepCount)=>window.WuyingComfy.renderQwen({
           endpoint:model.endpoint,checkpoint:model.checkpoint,prompt:qwenPrompt,
-          negative:qwenNegative,sourceImage:source,seed:liveSeed,
-          resolution,slot:'qwen-live-'+assetId.slice(0,36),signal,cancelPending:true,onStatus:()=>{}
+          negative:qwenNegative,sourceImage:preparedSource,seed:liveSeed,
+          resolution,steps:stepCount,slot:'qwen-live-'+assetId.slice(0,36),signal,cancelPending:true,
+          onPreview:liveView==='split'?blob=>showSamplingFrame(blob,signal):undefined,
+          onStatus:()=>{}
         }).then(result=>result.blob);
-        const resolution={speed:512,balanced:640,quality:768}[liveTier]??640;
         try{
-          return await run(resolution);
+          return await run(cfg.resolution,cfg.steps);
         }catch(error){
-          if(signal.aborted||resolution<=512)throw error;
-          return await run(512);
+          if(signal.aborted||cfg.resolution<=640)throw error;
+          try{ return await run(640,8); }
+          catch(fallbackError){
+            if(signal.aborted)throw fallbackError;
+            return await run(512,8);
+          }
         }
       }
+      const sdSource = rationalized?.blob || source;
       const options={
-        kind:'render',provider:'comfy',preview:true,live:true,liveTier,source,signal,endpoint:model.endpoint,checkpoint:model.checkpoint,
+        kind:'render',provider:'comfy',preview:true,live:true,liveTier,source:sdSource,signal,endpoint:model.endpoint,checkpoint:model.checkpoint,
         controlnet:model.controlnet,strength:Number($('#studioLiveStrength').value)/100,seed:liveSeed,slot:'live-'+assetId.slice(0,36),
         size:{width:current.width,height:current.height},
         prompt,
         ...(exploreSel?{explore:exploreSel}:{})
       };
-      lastLiveRequest={seed:liveSeed,source,options};
-      return window.WuyingWorkspaceRender.generate({...options,
+      lastLiveRequest={seed:liveSeed,source:sdSource,options};
+      return renderApi.generate({...options,
         onPreview:exploreSel&&liveView==='split'?blob=>showSamplingFrame(blob,signal):undefined});
     },
     onState:state=>{
-      // 主帧刚落定，就在旁边补三张不同种子的候选；停笔 1.5 s 内再落笔则不补。
-      if(state.status==='done')scheduleCandidates();
+      // 主帧刚落定，就在旁边补三张不同种子的候选；停笔后不打断绘图。
+      if(state.status==='done'){
+        scheduleCandidates();
+        if(liveBadge) $('#studioLiveSize').textContent=liveBadge;
+      }
       showLive(state);
     }
   });
@@ -1024,16 +1149,48 @@
   const briefPresets={};
   function flowState(){return asset()?.flow||{};}
   function flowBrief(){const brief=flowState().brief;return brief&&typeof brief==='object'?brief:{};}
+  const designDict = [
+    ['台灯','desk lamp'],['落地灯','floor lamp'],['吊灯','pendant lamp'],['灯具','lighting lamp'],['灯','lamp'],
+    ['家电','home appliance'],['文具','stationery'],['数码','consumer electronics'],['家具','furniture'],['厨具','kitchenware'],['出行','mobility vehicle'],
+    ['耳机','headphones'],['音箱','speaker'],['蓝牙音箱','bluetooth speaker'],['水杯','mug'],['保温杯','thermos bottle'],['杯子','cup'],
+    ['手表','wristwatch'],['闹钟','alarm clock'],['钟表','clock'],['椅子','chair'],['沙发','sofa'],['桌子','desk'],
+    ['咖啡机','coffee maker'],['水壶','electric kettle'],['吹风机','hair dryer'],['风扇','fan'],['加湿器','humidifier'],['净化器','air purifier'],
+    ['鼠标','computer mouse'],['键盘','keyboard'],['相机','camera'],['手机','smartphone'],['充电宝','power bank'],['手柄','game controller'],
+    ['花瓶','vase'],['笔筒','pen holder'],['笔','pen'],['书包','backpack'],['背包','backpack'],['鞋','sneaker'],
+    ['极简','minimalist'],['圆润','rounded'],['圆角','rounded corners'],['方正','boxy geometric'],['紧凑','compact'],
+    ['复古','retro'],['科技','futuristic'],['便携','portable'],['折叠','foldable'],['流线','streamlined'],['亲和','friendly']
+  ];
+  function translateDesignHint(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    const hits = [];
+    for (const [zh, en] of designDict) {
+      if (text.includes(zh) && !hits.includes(en)) hits.push(en);
+    }
+    const ascii = text.replace(/[^\x20-\x7e]+/g, ' ').trim();
+    return [...hits, ascii].filter(Boolean).join(', ') || text;
+  }
+  function briefDirectiveRaw(){
+    const {category,text}=flowBrief();
+    const parts=[];
+    if(category) parts.push('产品类别：'+category+'。');
+    if(text) parts.push('产品方向：'+text+'。');
+    return parts.join(' ');
+  }
   function briefDirective(){
     const {category,text}=flowBrief();
     const parts=[];
-    if(category) parts.push('Product category: '+category+'.');
-    if(text) parts.push('Design direction: '+text+'.');
+    if(category) parts.push('Product category: '+translateDesignHint(category)+'.');
+    if(text) parts.push('Subject: '+translateDesignHint(text)+'.');
     return parts.join(' ');
   }
   function angleDirective(){
     if(flowState().stage!=='render'||!angleSphere) return '';
-    const mapped=window.WuyingAngleSphere.mapToView(angleSphere.read().azimuth,angleSphere.read().elevation);
+    const {azimuth,elevation}=angleSphere.read();
+    if(window.WuyingAngleSphere?.describeCameraAngle){
+      return window.WuyingAngleSphere.describeCameraAngle(azimuth,elevation,{lang:'en'});
+    }
+    const mapped=window.WuyingAngleSphere.mapToView(azimuth,elevation);
     const preset=flow.viewPresets[mapped.view];
     return preset?'Target camera angle: '+preset.prompt+'. Camera azimuth '+Math.round(mapped.azimuth)+' degrees, elevation '+Math.round(mapped.elevation)+' degrees. Preserve subject proportions.':'';
   }
@@ -1081,14 +1238,14 @@
     const renderStage=stage==='render'||stage==='ortho';
     $('#angleGroup').hidden=!renderStage;
     $('#renderFlow').hidden=!renderStage;
-    // 场景板只在产品渲染阶段出现；离开这一阶段就收起，别把草图/微调的画面占掉。
-    $('#sceneGroup').hidden=!renderStage;
-    if(!renderStage&&sceneOpen) setSceneOpen(false);
+    if(!ortho&&orthoSheetOpen) setOrthoSheetOpen(false);
     $('#studioAngleBox').hidden=false;
     if(ortho&&!angles.read().length) angles.write(['front','left','top']);
-    if(renderStage){initAngleSphere();syncRenderSteps();syncSceneControls();}
+    if(renderStage){initAngleSphere();syncRenderSteps();}
+    if(ortho) syncOrthoPanel();
   }
   async function setFlowStage(stage){
+    running?.abort();
     await pending;
     let enteredStale=false;
     doc=await store.change(current=>{
@@ -1112,8 +1269,51 @@
     picked=null;syncResults();void renderCanvas();
     if(enteredStale) status($('#studioRunStatus'),'上游已修改：这一阶段的旧结果可能过期，可重新生成，也可以先沿用旧结果。');
   }
+  // 把当前选中的实时造型图直接送入「精细微调」，并自动提取/优化轮廓线与平滑曲线。
+  async function liveToRefine(){
+    if(!liveBlob||gesture||saving) return;
+    const button=$('#studioLiveToRefine');
+    if(button) button.disabled=true;
+    try{
+      await pending;
+      const current=asset();
+      if(!current) throw new Error('这张图已经从工作台移除。');
+      const blob=liveBlob;
+      const blobId=crypto.randomUUID();
+      doc=await store.change(doc2=>{
+        const target=doc2.assets[assetId];
+        if(!target) throw new Error('这张图已经从工作台移除。');
+        target.layers ||= [];
+        // 把选中的实时造型图保存为独立顶层图像（替换旧的实时造型参考层），方便后续渲染阶段直接基于图或造型出图
+        const existingIdx=target.layers.findIndex(l=>l.kind==='image'&&l.fromLive);
+        const liveLayer={id:crypto.randomUUID(),name:'实时造型',kind:'image',blobId,visible:true,opacity:1,fromLive:true};
+        if(existingIdx>=0) target.layers.splice(existingIdx,1,liveLayer);
+        else target.layers.push(liveLayer);
+        target.draft={
+          revision:crypto.randomUUID(),
+          parts:[],
+          reference:{blobId,assetId,label:target.name+' · 实时造型',fromLive:true}
+        };
+        if(target.design?.views?.front) delete target.design.views.front.renderBase;
+        const next={...(target.flow||{}),stage:'refine'};
+        stageBook.capture(next,'sketch',{blobId,layersSig:stageBook.layersSig(target.layers)});
+        target.flow=next;
+        target.updatedAt=Date.now();
+      },[{id:blobId,blob}]);
+      const params=new URLSearchParams(location.search);
+      params.delete('stage');
+      params.set('autovectorize','1');
+      location.assign('shape-studio.html?'+params.toString());
+    }catch(error){
+      status($('#studioRunStatus'),error.message,true);
+    }finally{
+      if(button) button.disabled=!liveBlob;
+    }
+  }
   // 草图造型 → 精细微调：把当前合成图存为部件草稿的底图，再进入部件编辑器。
   async function toRefine(){
+    if(liveEnabled&&liveBlob){ await liveToRefine(); return; }
+    running?.abort();
     const button=$('#studioFlowRail [data-stage="refine"]');
     button.disabled=true;
     try{
@@ -1139,31 +1339,166 @@
       status($('#studioRunStatus'),error.message,true);
     }finally{ button.disabled=false; }
   }
-  // 一键转线稿：跑「整理线稿」，完成后自动加为新图层。
+  // 一键转线稿：保留原草图笔迹并降低不透明度，同时把「整理线稿」以正片叠底置顶为新图层。
   async function toLineart(){
-    if(running) return;
     const button=$('#studioToLineart');
+    if(running||lineartBusy||button.disabled) return;
     const prefs=flow.modelPrefs();
     if(!prefs.endpoint||!prefs.checkpoint){
       status($('#studioRunStatus'),'请在模型设置里选择 ComfyUI 基础模型。',true);
       showModel();
       return;
     }
+    lineartBusy=true;
     button.disabled=true;
+    syncOperation();
     status($('#studioRunStatus'),'正在整理线稿…');
     try{
       await pending;
+      if(!liveHasContent(asset())) throw new Error('画布还是空的，先画几笔或导入图片再转线稿。');
       const job=await flow.run(store,{kind:'instant',sourceId:assetId,fidelity:'line',quantity:1,
         provider:'comfy',endpoint:prefs.endpoint,checkpoint:prefs.checkpoint,controlnet:prefs.controlnet},
         {onStatus:message=>status($('#studioRunStatus'),message)});
       const output=job.outputs?.at(-1);
       if(!output?.blobId) throw new Error('线稿生成失败，请重试。');
-      await addImage(output.blobId,'整理线稿',[{id:output.blobId,blob:await store.getBlob(output.blobId)}]);
+      const lineartId=crypto.randomUUID();
+      const wrote=await changeLayers(all=>{
+        const next=stageBook.applyLineartLayers(all,{id:lineartId,blobId:output.blobId});
+        all.splice(0,all.length,...next);
+        activeLayerId=lineartId;
+      },[]);
+      if(!wrote) throw new Error('线稿图层保存失败，请重试。');
       exitPreview();
-      status($('#studioRunStatus'),'线稿已加为新图层，可继续在上面画或进入微调。');
+      status($('#studioRunStatus'),'线稿已加为新图层，原草图已自动降暗保留。');
     }catch(error){
       status($('#studioRunStatus'),'转线稿失败：'+error.message,true);
-    }finally{ button.disabled=false; }
+    }finally{
+      lineartBusy=false;
+      button.disabled=false;
+      syncOperation();
+    }
+  }
+
+  const SKETCH_MULTIVIEW_ORDER=['front','left','top','front-right'];
+  const SKETCH_MULTIVIEW_LABELS={front:'正视',left:'侧视',top:'俯视','front-right':'前右 45°'};
+  function multiviewStatus(message,error=false){
+    const bar=$('#sketchMultiviewBar'), node=$('#sketchMultiviewStatus');
+    if(node) status(node,message,error);
+    if(bar) bar.hidden=!message&&!multiviewRunning;
+    status($('#studioRunStatus'),message,error);
+  }
+  function sketchMultiviewPrompt(){
+    const current=asset(), themeText=$('#studioThemeBrief')?.value?.trim();
+    const theme=current?.theme?.custom?.trim()?current.theme:(themeText?{...(current?.theme||{}),text:themeText}:current?.theme);
+    const parts=[
+      briefDirective(),
+      window.WuyingWorkspaceRender?.themeDirective?.(theme),
+      'Industrial product design reference from sketch, clean neutral studio background, consistent silhouette and proportions.'
+    ].filter(Boolean);
+    return parts.join(' ');
+  }
+  function syncSketchMultiview(){
+    const strip=$('#sketchMultiviewStrip'), cancel=$('#sketchMultiviewCancel'), bar=$('#sketchMultiviewBar'), statusNode=$('#sketchMultiviewStatus');
+    if(!strip) return;
+    if(cancel) cancel.hidden=!multiviewRunning;
+    if(bar) bar.hidden=!multiviewRunning&&!statusNode?.textContent;
+    const latestJob=Object.values(doc?.jobs||{}).filter(job=>
+      job.sourceId===assetId&&job.kind==='view'&&job.referenceOnly&&job.outputs?.some(out=>!out.removedFromResults)
+    ).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0))[0];
+    if(!latestJob&&!multiviewRunning){
+      strip.hidden=true;
+      strip.replaceChildren();
+      return;
+    }
+    const outputs=(latestJob?.outputs||[]).filter(out=>!out.removedFromResults);
+    strip.hidden=false;
+    const head=element('div','sketch-multiview-head');
+    head.append(element('span','',multiviewRunning
+      ? '正在生成 4 视图参考 · '+multiviewRunning.done+'/'+multiviewRunning.count
+      : '4 视图参考 · 仅参考不改结构'));
+    if(latestJob&&outputs.length>=2){
+      const cmp=control('并排对比','link compare-open',()=>openCompare(latestJob.id));
+      cmp.textContent='并排对比';
+      head.append(cmp);
+    }
+    const grid=element('div','sketch-multiview-grid');
+    for(const view of SKETCH_MULTIVIEW_ORDER){
+      const label=SKETCH_MULTIVIEW_LABELS[view]||view;
+      const out=outputs.find(item=>item.view===view);
+      if(out){
+        const btn=control(label,'candidate',()=>{
+          picked={jobId:latestJob.id,outputId:out.id};
+          showInput=false;
+          syncResults();
+          void renderCanvas();
+        });
+        btn.dataset.view=view;
+        btn.dataset.outputId=out.id;
+        btn.setAttribute('aria-pressed',String(picked?.jobId===latestJob.id&&picked?.outputId===out.id));
+        if(out.blobId) btn.append(thumb(out.blobId,''));
+        btn.append(element('span','',label));
+        grid.append(btn);
+      }else if(multiviewRunning){
+        const sk=element('div','candidate skeleton');
+        sk.append(element('span','',label));
+        grid.append(sk);
+      }
+    }
+    strip.replaceChildren(head,grid);
+  }
+  async function runSketchMultiview(){
+    if(running||lineartBusy||moldRunning) return;
+    await pending;
+    if(!liveHasContent(asset())){
+      multiviewStatus('画布还是空的，先画几笔或导入图片再生成多视图。',true);
+      return;
+    }
+    if(!flow.ready(settings)){
+      multiviewStatus('请先在模型设置里选择出图模型。',true);
+      showModel();
+      return;
+    }
+    if(liveEnabled) setLive(false);
+    const controller=new AbortController();
+    running=controller;
+    multiviewRunning={done:0,count:SKETCH_MULTIVIEW_ORDER.length};
+    syncOperation();
+    syncResults();
+    multiviewStatus('正在准备 4 视图参考…');
+    try{
+      const job=await flow.run(store,{
+        kind:'view',sourceId:assetId,views:SKETCH_MULTIVIEW_ORDER,quantity:4,
+        referenceOnly:true,orthographic:false,strength:.65,prompt:sketchMultiviewPrompt(),
+        provider:settings.provider,cloudModel:settings.cloudModel,apiProfileId:settings.apiProfileId,
+        endpoint:settings.endpoint,checkpoint:settings.checkpoint,controlnet:settings.controlnet
+      },{
+        signal:controller.signal,
+        onStatus:(message,progress)=>{
+          if(running!==controller) return;
+          const text=typeof message==='string'?message:message?.message;
+          if(text) multiviewStatus(text);
+          if(progress?.output){
+            if(multiviewRunning) multiviewRunning.done=progress.count||multiviewRunning.done;
+            void pending.then(()=>store.read()).then(latest=>{
+              if(running!==controller||saving) return;
+              doc=latest;
+              syncResults();
+            }).catch(()=>{});
+          }
+        }
+      });
+      await pending;
+      doc=await store.read();
+      multiviewStatus(job?.outputs?.length?'4 视图参考已生成（仅作参考，不改结构）。':'多视图已结束。');
+    }catch(error){
+      try{ doc=await store.read(); }catch{}
+      const aborted=controller.signal.aborted;
+      multiviewStatus(aborted?'已取消多视图生成。':'多视图生成失败：'+error.message,!aborted);
+    }finally{
+      running=undefined;
+      multiviewRunning=null;
+      refresh();
+    }
   }
   // 产品方向浮层
   const briefPop=$('#studioFlowBriefPop');
@@ -1201,8 +1536,8 @@
   for(const step of document.querySelectorAll('#studioFlowRail .flow-step[data-stage]')){
     step.addEventListener('click',()=>{
       const stage=step.dataset.stage;
-      // 前进条件：产品渲染需要画面里有内容（三视图齐全的替代校验），不满足时报原因不切换
-      if(stage==='render'&&!liveHasContent(asset())){
+      // 前进条件：产品渲染需要画面里有内容（可见图层或微调好的部件造型），不满足时报原因不切换
+      if(stage==='render'&&!liveHasContent(asset())&&!asset()?.draft?.parts?.length){
         status($('#studioRunStatus'),'还没有可渲染的画面：先在前面的阶段生成图，或回到草图画一个造型。',true);
         return;
       }
@@ -1217,7 +1552,7 @@
   for(const button of document.querySelectorAll('[data-view-mode]')){
     button.addEventListener('click',()=>{
       const mode=button.dataset.viewMode;
-      if(mode==='free'&&!liveHasContent(asset())){
+      if(mode==='free'&&!liveHasContent(asset())&&!asset()?.draft?.parts?.length){
         status($('#studioRunStatus'),'还没有可展示的画面：先在前面的阶段生成图，或回到草图画一个造型。',true);
         return;
       }
@@ -1225,15 +1560,112 @@
     });
   }
   $('#studioToLineart').addEventListener('click',()=>void toLineart());
+  $('#studioSketchMultiview')?.addEventListener('click',()=>void runSketchMultiview());
+  $('#sketchMultiviewCancel')?.addEventListener('click',()=>running?.abort());
   // 产品展示区自带生成入口，避免用户切到三视图后还要滚回上面的主按钮。
   $('#studioAngleGenerate').addEventListener('click',()=>void runMold());
+  // ── P4 标准三视图：对齐校验、四格图纸预览与 SVG/PNG 导出 ────────
+  let orthoSheetOpen=false;
+  function currentOrthoSnapshot(){
+    const current=asset();
+    if(!current?.draft?.parts?.length||!window.WuyingWorkspaceRender?.orthoSnapshot) return null;
+    try{ return window.WuyingWorkspaceRender.orthoSnapshot(current); }catch{ return null; }
+  }
+  function orthoOptions(){
+    const current=asset(), brief=flowBrief();
+    return {
+      title:(current?.name||'物映方案')+' · 标准三视图',
+      brief:[brief.category,brief.text].filter(Boolean).join(' · '),
+      sideView:$('#orthoSideSelect')?.value==='right'?'right':'left',
+      dimensions:$('#orthoShowDims')?.checked!==false,
+      guides:true
+    };
+  }
+  function syncOrthoPanel(){
+    const api=window.WuyingOrthoSheet;
+    const report=$('#orthoAlignReport');
+    const snap=currentOrthoSnapshot();
+    const hasStruct=!!(api&&snap&&snap.parts.length);
+    for(const id of ['#orthoPreviewToggle','#orthoExportSvg','#orthoExportPng']){
+      const el=$(id); if(el) el.disabled=!hasStruct;
+    }
+    if(!report) return;
+    if(!hasStruct){
+      report.hidden=true;
+      if(orthoSheetOpen) setOrthoSheetOpen(false);
+      return;
+    }
+    const info=api.analyzeSnapshot(snap,{sideView:$('#orthoSideSelect')?.value||'left'});
+    const {x,y,z}=info.bounds;
+    report.hidden=false;
+    report.dataset.ok=String(info.alignment.ok);
+    report.innerHTML=
+      `<strong>${info.alignment.ok?'✔ 三视图对齐通过':'⚠ 尺寸偏差告警'}（最大 ${(info.alignment.maxDiff*100).toFixed(1)}%）</strong>`+
+      `<span>共享包围盒：W ${Math.round(x.span)} × H ${Math.round(y.span)} × D ${Math.round(z.span)} px</span>`+
+      `<span class="ortho-lock-note">锁定继承：${info.lockedCount} / ${info.parts.length} 个部件（靛蓝实线）</span>`;
+    if(orthoSheetOpen) renderOrthoSheetView();
+  }
+  function renderOrthoSheetView(){
+    const api=window.WuyingOrthoSheet, host=$('#orthoSheetCanvas');
+    const snap=currentOrthoSnapshot();
+    if(!api||!host||!snap) return;
+    host.innerHTML=api.buildOrthoSvg(snap,{...orthoOptions(),width:1600,height:1200});
+    const titleEl=$('#orthoSheetTitle');
+    if(titleEl) titleEl.textContent=orthoOptions().title;
+  }
+  function setOrthoSheetOpen(on){
+    orthoSheetOpen=!!on&&!!currentOrthoSnapshot();
+    if(orthoSheetOpen&&liveEnabled) setLive(false);
+    const sheet=$('#studioOrthoSheet');
+    if(sheet) sheet.hidden=!orthoSheetOpen;
+    $('#studioCanvasBox').hidden=orthoSheetOpen;
+    const btn=$('#orthoPreviewToggle');
+    if(btn){
+      btn.setAttribute('aria-pressed',String(orthoSheetOpen));
+      btn.textContent=orthoSheetOpen?'收起四格图纸':'预览四格图纸';
+    }
+    if(orthoSheetOpen) renderOrthoSheetView();
+    else fitCanvas();
+  }
+  function triggerFileDownload(blob,filename){
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement('a');
+    link.href=url; link.download=filename;
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1500);
+  }
+  $('#orthoSideSelect')?.addEventListener('change',()=>syncOrthoPanel());
+  $('#orthoShowDims')?.addEventListener('change',()=>syncOrthoPanel());
+  $('#orthoPreviewToggle')?.addEventListener('click',()=>setOrthoSheetOpen(!orthoSheetOpen));
+  $('#orthoSheetClose')?.addEventListener('click',()=>setOrthoSheetOpen(false));
+  $('#orthoExportSvg')?.addEventListener('click',()=>{
+    const api=window.WuyingOrthoSheet, snap=currentOrthoSnapshot();
+    if(!api||!snap){ $('#orthoStatus').textContent='先在「精细微调」确认部件结构，再导出矢量图纸。'; return; }
+    const svg=api.buildOrthoSvg(snap,{...orthoOptions(),width:1600,height:1200});
+    const name=(asset()?.name||'wuying').replace(/[\\/:*?"<>|]+/g,'_')+'-三视图.svg';
+    triggerFileDownload(new Blob([svg],{type:'image/svg+xml;charset=utf-8'}),name);
+    $('#orthoStatus').textContent='已导出标准三视图 SVG 矢量图纸。';
+  });
+  $('#orthoExportPng')?.addEventListener('click',async()=>{
+    const api=window.WuyingOrthoSheet, snap=currentOrthoSnapshot();
+    if(!api||!snap){ $('#orthoStatus').textContent='先在「精细微调」确认部件结构，再导出 PNG 图纸。'; return; }
+    try{
+      $('#orthoStatus').textContent='正在导出 2400×1800 高清 PNG 图纸…';
+      const blob=await api.exportOrthoPng(snap,{...orthoOptions(),width:2400,height:1800});
+      const name=(asset()?.name||'wuying').replace(/[\\/:*?"<>|]+/g,'_')+'-三视图.png';
+      triggerFileDownload(blob,name);
+      $('#orthoStatus').textContent='已导出高清三视图 PNG 图纸。';
+    }catch(error){ $('#orthoStatus').textContent=error?.message||'导出 PNG 失败。'; }
+  });
   $('#studioOrthoGenerate').addEventListener('click',async()=>{
     $('#studioKind').value='view';
-    angles.write(['front','left','top']);
+    const side=$('#orthoSideSelect')?.value==='right'?'right':'left';
+    angles.write(['front',side,'top']);
     syncOperation();
     $('#orthoStatus').textContent='正在生成三视图…';
     await generate();
     $('#orthoStatus').textContent=$('#studioRunStatus').textContent;
+    syncOrthoPanel();
   });
   // ── 角度球（阶段 5）──────────────────────────────────────────
   let angleSphere=null;
@@ -1241,11 +1673,13 @@
     if(!angleSphere) return;
     const {azimuth,elevation}=angleSphere.read();
     const mapped=window.WuyingAngleSphere.mapToView(azimuth,elevation);
-    $('#studioAngleLabel').textContent='当前视角：'+flow.viewPresets[mapped.view].label+'（水平 '+Math.round(azimuth)+'° · 俯仰 '+Math.round(elevation)+'°）';
+    const el=Math.round(elevation);
+    const pitchTag=el>6?'俯拍':el<-6?'仰拍':'平视';
+    $('#studioAngleLabel').textContent=flow.viewPresets[mapped.view].label+' · 水平 '+Math.round(azimuth)+'° / 俯仰 '+(el>0?'+'+el:el)+'°（'+pitchTag+'）';
   }
   function initAngleSphere(){
     if(angleSphere||!window.WuyingAngleSphere) return;
-    angleSphere=window.WuyingAngleSphere.create({size:176,getParts:()=>window.WuyingShapeModel.normalizeParts(asset()?.draft?.parts||[]),onChange:({azimuth,elevation})=>{
+    angleSphere=window.WuyingAngleSphere.create({size:220,getParts:()=>window.WuyingShapeModel.normalizeParts(asset()?.draft?.parts||[]),onChange:({azimuth,elevation})=>{
       syncAngleLabel();
       syncRenderSteps();
       const mapped=window.WuyingAngleSphere.mapToView(azimuth,elevation);
@@ -1263,7 +1697,7 @@
   }
 
   // ── 两步渲染：① 白模定形与定机位 → 确认 → ② 精细渲染（带产品方向）──
-  const MOLD_PROMPT='clay model of the exact product, identical silhouette, proportions and part layout, matte grey clay, soft neutral studio light, seamless light grey background, no colour, no texture, no branding, no extra parts';
+  const MOLD_PROMPT='Ultra-sharp sculpted matte light-grey industrial clay model of the exact product, identical silhouette, structural accuracy, crisp chamfered edges, clean panel parting seams and proportions, balanced three-point softbox studio lighting with subtle crevice ambient occlusion, seamless neutral light-grey studio sweep, natural grounded contact shadow, razor-sharp focus, no color, no texture noise, no branding, no extra parts';
   let moldRunning=false;
   function renderState(){return doc?.assets?.[assetId]?.render||{};}
   function geometrySignature(source){
@@ -1309,18 +1743,20 @@
     $('#moldMeta').textContent='白模 · '+viewLabel(mold.view)+
       (angles?' · 水平 '+Math.round(angles.azimuth)+'° 俯仰 '+Math.round(angles.elevation)+'°':'');
     const moldAsset=doc.assets[mold.assetId];
-    if(moldAsset){
-      compose.toPng(moldAsset,store).then(blob=>{
-        if(!$('#moldImage').isConnected) return;
-        const url=URL.createObjectURL(blob);
-        $('#moldImage').onload=()=>URL.revokeObjectURL(url);
-        $('#moldImage').src=url;
-      }).catch(()=>{});
-    }
+    const moldBlobPromise=moldAsset
+      ? compose.toPng(moldAsset,store)
+      : (mold.blobId?store.getBlob(mold.blobId):Promise.resolve(null));
+    moldBlobPromise.then(blob=>{
+      const img=$('#moldImage');
+      if(!blob||!img||!img.isConnected) return;
+      const url=URL.createObjectURL(blob);
+      img.onload=()=>URL.revokeObjectURL(url);
+      img.src=url;
+    }).catch(()=>{});
   }
   async function runMold(){
     if(moldRunning) return;
-    if(!flow.ready(settings)){status($('#flowStatus'),'请先选择出图来源。');showModel();return;}
+    if(!settings.checkpoint){status($('#flowStatus'),'请在模型设置中选择本机 ComfyUI 基础模型。',true);showModel();return;}
     if(liveEnabled) setLive(false);
     const sphere=angleSphere?.read()||{azimuth:0,elevation:0};
     const mapped=window.WuyingAngleSphere.mapToView(sphere.azimuth,sphere.elevation);
@@ -1331,11 +1767,13 @@
     $('#flowStatus').dataset.error='false';
     status($('#flowStatus'),'正在生成白模…');
     try{
+      const moldBrief=briefDirective();
+      const moldPrompt=[moldBrief,MOLD_PROMPT].filter(Boolean).join(' ');
       const job=await flow.run(store,{
-        kind:'view',sourceId:assetId,views:[view],
+        kind:'view',sourceId:assetId,views:[view],isMold:true,
         viewAngles:{[view]:{azimuth:sphere.azimuth,elevation:sphere.elevation}},
-        prompt:MOLD_PROMPT,fidelity:'shaded',quantity:1,strength:.9,
-        provider:settings.provider,cloudModel:settings.cloudModel,apiProfileId:settings.apiProfileId,
+        prompt:moldPrompt,fidelity:'shaded',quantity:1,strength:.9,
+        provider:'comfy',
         endpoint:settings.endpoint,checkpoint:settings.checkpoint,controlnet:settings.controlnet
       },{onStatus:message=>status($('#flowStatus'),typeof message==='string'?message:message?.message||'生成白模…')});
       const output=job?.outputs?.[0];
@@ -1362,7 +1800,7 @@
   async function finalViews(){
     const order=['front','left','top'],found=new Map();
     const source=asset(),revision=source.draft?.revision;
-    const jobs=Object.values(doc.jobs).filter(j=>j.sourceId===assetId&&j.kind==='view'&&j.draftRevision===revision&&j.prompt!==MOLD_PROMPT&&(!source.draft?.parts?.length||j.ortho))
+    const jobs=Object.values(doc.jobs).filter(j=>j.sourceId===assetId&&j.kind==='view'&&!j.referenceOnly&&j.draftRevision===revision&&j.prompt!==MOLD_PROMPT&&(!source.draft?.parts?.length||j.ortho))
       .sort((a,b)=>b.createdAt-a.createdAt);
     function collect(job){
       for(const out of job.outputs||[]){
@@ -1377,7 +1815,7 @@
     const missing=order.filter(view=>!found.has(view));
     if(missing.length){
       status($('#flowStatus'),'正在补齐精细渲染所需的三视图…');
-      const job=await flow.run(store,{...settings,kind:'view',sourceId:assetId,views:missing,quantity:1,orthographic:true,
+      const job=await flow.run(store,{...settings,provider:'comfy',kind:'view',sourceId:assetId,views:missing,quantity:1,orthographic:true,
         prompt:'Orthographic product reference, preserve geometry and proportions.'});
       collect(job);
     }
@@ -1388,23 +1826,26 @@
     if(moldRunning) return;
     const mold=renderState().mold;
     if(!mold?.confirmedAt||mold.geometry!==geometrySignature(asset())){status($('#flowStatus'),'先生成并确认白模，再精细渲染。',true);return;}
-    if(!flow.ready(settings)){status($('#flowStatus'),'请先选择出图来源。');showModel();return;}
     if(liveEnabled) setLive(false);
     const brief=flowBrief();
     const directionText=[brief.category,brief.text].filter(Boolean).join('；');
     const description=$('#finalPrompt').value.trim()||$('#studioThemeBrief').value.trim();
-    const camera=mold.angles?'Use the confirmed camera: '+mold.view+', azimuth '+mold.angles.azimuth+' degrees, elevation '+mold.angles.elevation+' degrees. Keep the same projection as the clay image.':'';
-    const prompt=[description,mold.material,camera,directionText?'product direction: '+directionText:''].filter(Boolean)
+    const camera=mold.angles
+      ? (window.WuyingAngleSphere?.describeCameraAngle
+        ? window.WuyingAngleSphere.describeCameraAngle(mold.angles.azimuth,mold.angles.elevation,{lang:'en'})+' Keep the exact same camera projection, facing direction and perspective as the approved clay model in image 1.'
+        : 'Use the confirmed camera: '+mold.view+', azimuth '+mold.angles.azimuth+' degrees, elevation '+mold.angles.elevation+' degrees. Keep the same projection as the clay image.')
+      : '';
+    const qualityGuard='Ultra-sharp commercial industrial product photography, razor-sharp edges, accurate panel seams and micro-details, physically realistic materials, clean three-point softbox lighting, complete visual consistency with the approved clay model';
+    const prompt=[description,mold.material,camera,directionText?'product direction: '+directionText:'',qualityGuard].filter(Boolean)
       .join('. ')||'photorealistic product render of the confirmed clay model, studio lighting, clean background';
     moldRunning=true;
     $('#runFinal').disabled=true;
-    status($('#flowStatus'),'正在按白模出精细图…');
+    status($('#flowStatus'),'正在准备 apilio.ai 精细渲染…');
     try{
       const references=await finalViews();
       const job=await flow.run(store,{
         references,kind:'render',sourceId:mold.assetId,prompt,fidelity:'realistic',quantity:1,strength:.55,
-        provider:settings.provider,cloudModel:settings.cloudModel,apiProfileId:settings.apiProfileId,
-        endpoint:settings.endpoint,checkpoint:settings.checkpoint,controlnet:settings.controlnet
+        delivery:'apilio',apiProfileId:settings.apiProfileId
       },{onStatus:message=>status($('#flowStatus'),typeof message==='string'?message:message?.message||'精细渲染中…')});
       const output=job?.outputs?.[0];
       if(!output?.blobId) throw new Error('精细渲染没有产出，请检查模型连接。');
@@ -1416,7 +1857,7 @@
       });
       doc=await store.read();
       picked=null;syncResults();void renderCanvas();
-      status($('#flowStatus'),'精细图已生成，结果在下方「展示结果」。');
+      status($('#flowStatus'),'Apilio 精细图已生成，结果在下方「展示结果」。');
     }catch(error){
       status($('#flowStatus'),error.name==='AbortError'?'已取消。':error.message,true);
     }finally{
@@ -1435,9 +1876,10 @@
   }
   function scheduleLive(pendingStroke) {
     const current=asset();
-    if(!liveEnabled||livePaused||hdBusy||running||pickedOutput()||!current)return;
+    if(!liveEnabled||livePaused||hdBusy||running||lineartBusy||pickedOutput()||!current)return;
     const snapshot=window.WuyingWorkspaceRender.liveSnapshot(current,pendingStroke);
     if(liveHasContent(snapshot))live.schedule(snapshot);
+    else live.cancel();
   }
   function setLivePaused(paused) {
     if(hdBusy)return;
@@ -1467,14 +1909,26 @@
     (async()=>{
       const source=await compose.toPng(current,store);
       controller.signal.throwIfAborted();
-      const prompt=[
+      const exploreSel=exploreOption();
+      const prompt=exploreSel?briefDirective():[
         $('#studioPrompt').value.trim()||'Industrial design concept preview.',
         window.WuyingWorkspaceRender.themeDirective(asset()?.theme)
       ].filter(Boolean).join(' ');
+      const renderApi=window.WuyingWorkspaceRender;
+      const { category, text } = flowBrief();
+      const qwenBrief=[category,text].filter(Boolean).join(' · ');
+      const qwenTheme=String(asset()?.theme?.text||'').trim();
+      const rationalized=exploreSel
+        ? await renderApi.rationalizeSource(current,{brief:qwenBrief,theme:qwenTheme,tier:exploreSel.tier,target:qwen?'qwen':'sd',signal:controller.signal})
+        : null;
+      const qwenPrompt=exploreSel
+        ? renderApi.buildQwenLivePrompt({ tier:exploreSel.tier, style:exploreSel.style, tendency:exploreSel.tendency, brief:qwenBrief, theme:qwenTheme, rationalizeSummary:rationalized?.summaryZh||'' })
+        : [prompt, renderApi.qwenDirective].filter(Boolean).join(' ');
+      const qwenSource=rationalized?.blob || (qwen&&exploreSel ? await renderApi.prepareQwenSketch(source,exploreSel.tier,controller.signal) : source);
       const blob=qwen
         ? (await window.WuyingComfy.renderQwen({
-            endpoint:model.endpoint,checkpoint:model.checkpoint,prompt,sourceImage:source,seed:liveSeed,
-            resolution:1024,slot:'qwen-live-hd-'+assetId.slice(0,36),signal:controller.signal,cancelPending:true
+            endpoint:model.endpoint,checkpoint:model.checkpoint,prompt:qwenPrompt,sourceImage:qwenSource,seed:liveSeed,
+            resolution:1024,steps:12,slot:'qwen-live-hd-'+assetId.slice(0,36),signal:controller.signal,cancelPending:true
           })).blob
         : await window.WuyingWorkspaceRender.generate({
           kind:'render',provider:'comfy',source,signal:controller.signal,endpoint:model.endpoint,checkpoint:model.checkpoint,
@@ -1939,7 +2393,7 @@
 
   async function generate(event, rerunJob) {
     event?.preventDefault();
-    if (running) return;
+    if (running || lineartBusy) return;
     if(liveEnabled)setLive(false);
     const expanding=(rerunJob?.kind||$('#studioKind').value)==='outpaint';
     if(expanding&&(!settings.endpoint||!settings.checkpoint)){
@@ -1948,7 +2402,7 @@
       return;
     }
     const localProjection=rerunJob?!!rerunJob.ortho:flowState().stage==='ortho' && $('#studioKind').value==='view' && asset()?.draft?.parts?.length && angles.read().every(v=>['front','left','top'].includes(v));
-    if (!localProjection&&!expanding&&!flow.isImageTool(rerunJob?.kind||$('#studioKind').value)&&!flow.ready(settings)) {
+    if (rerunJob?.settings?.delivery!=='apilio'&&!localProjection&&!expanding&&!flow.isImageTool(rerunJob?.kind||$('#studioKind').value)&&!flow.ready(settings)) {
       status($('#studioRunStatus'),'请先选择出图来源。');
       showModel();
       return;
@@ -2125,7 +2579,7 @@
       if(flowStages.includes(requestedStage)&&flowState().stage!==requestedStage){
         await setFlowStage(requestedStage);
       }
-      await WuyingSketchModule({store,projectId,sourceId:assetId,settings:()=>settings,flush:()=>pending,connect:showModel});
+      await WuyingSketchModule({store,projectId,sourceId:assetId,settings:()=>settings,flush:()=>pending,connect:showModel,onUpdate:async()=>{doc=await store.read();syncResults();}});
       $('#studioFlowRail').hidden=false;
       syncFlowRail();
       saved('已保存','saved');
@@ -2166,15 +2620,31 @@
     const opacity = Number(event.target.value) / 100;
     if (activeLayerId) void editLayer(activeLayerId,layer => { layer.opacity = opacity; });
   });
-  $('#studioLayerUp').addEventListener('click',() => void moveLayer(1));
-  $('#studioLayerDown').addEventListener('click',() => void moveLayer(-1));
-  $('#studioRemoveLayer').addEventListener('click',() => {
-    const id = activeLayerId;
-    void changeLayers(all => {
+  function removeLayer(id) {
+    return changeLayers(all => {
       const index = all.findIndex(layer => layer.id === id);
       if (index < 0) return false;
       all.splice(index,1);
-      activeLayerId = all[Math.max(index - 1,0)]?.id;
+      if (activeLayerId === id) activeLayerId = all[Math.max(index - 1,0)]?.id;
+    });
+  }
+  function clearLayer(id) {
+    return changeLayers(all => {
+      const layer = all.find(item => item.id === id);
+      if (!layer || layer.kind !== 'ink' || !layer.strokes?.length) return false;
+      layer.strokes = [];
+    });
+  }
+  $('#studioLayerUp').addEventListener('click',() => void moveLayer(1));
+  $('#studioLayerDown').addEventListener('click',() => void moveLayer(-1));
+  $('#studioClearLayer')?.addEventListener('click',() => { if (activeLayerId) void clearLayer(activeLayerId); });
+  $('#studioRemoveLayer').addEventListener('click',() => { if (activeLayerId) void removeLayer(activeLayerId); });
+  $('#studioClearAllLayers')?.addEventListener('click',() => {
+    if (!layers().length) return;
+    void changeLayers(all => {
+      if (!all.length) return false;
+      all.length = 0;
+      activeLayerId = undefined;
     });
   });
   $('#studioUndo').addEventListener('click',() => void stepHistory(undo,redo,'before','after'));
@@ -2224,6 +2694,7 @@
     await addImage(id,'实时渲染',[{id,blob}]);
     status($('#studioRunStatus'),'已把当前实时渲染加为新图层，可以继续在上面画。');
   });
+  $('#studioLiveToRefine')?.addEventListener('click',()=>void liveToRefine());
   for(const button of document.querySelectorAll('[data-live-view]'))button.addEventListener('click',()=>{
     liveView=button.dataset.liveView;syncLiveLayout();
   });
@@ -2236,6 +2707,12 @@
   for(const button of document.querySelectorAll('[data-explore-tier]'))button.addEventListener('click',()=>{
     if(explore.tier===button.dataset.exploreTier)return;
     explore.tier=button.dataset.exploreTier;
+    syncExploreUI();
+    void persistExplore();
+  });
+  for(const button of document.querySelectorAll('[data-explore-style]'))button.addEventListener('click',()=>{
+    if(explore.style===button.dataset.exploreStyle)return;
+    explore.style=button.dataset.exploreStyle;
     syncExploreUI();
     void persistExplore();
   });
@@ -2423,7 +2900,9 @@
   $('#studioCandidate3d').addEventListener('click',() => open3d());
   $('#studioLive3d').addEventListener('click',() => open3d('live'));
   document.addEventListener('keydown',event => { if (asset()) keyboard(event); });
-  new ResizeObserver(fitCanvas).observe(stage);
+  const stageResize = new ResizeObserver(fitCanvas);
+  stageResize.observe(stage);
+  stageResize.observe($('#studioLiveBar'));
   window.addEventListener('storage',event=>{
     if(event.key==='wuying-workspace-model-v1'){
       settings=flow.modelPrefs();syncOperation();
@@ -2442,353 +2921,6 @@
     if (event.persisted) return;
     for (const promise of thumbnails.values()) promise.then(url => { if (url) URL.revokeObjectURL(url); });
   });
-  // ── P8 场景板：把产品放进真实场景，边摆边出照片级效果 ──────────────
-  // 产品先由 canvas 精确摆放、精确抠图，出图只负责打光和重画环境，
-  // 所以换场景提示词不会让产品变形（分区去噪见 workspace-render 的 renderSceneBoard）。
-  const sceneApi = () => window.WuyingSceneBoard;
-  let sceneOpen = false, sceneBusy = false, scenePending = false, sceneTimer = 0;
-  let sceneImageUrl = '', scenePreviewUrl = '', sceneResult = null;
-  // 打开场景板会把主画布藏起来，舞台那一列会瞬间塌陷；尺寸必须在藏之前记下来，
-  // 否则 fitCanvas 会读到几十像素，场景板跟着缩成一个小方块。
-  let sceneBoxSize = null;
 
-  function sceneOf() {
-    const api = sceneApi();
-    return api ? api.normalizeScene(renderState().scene) : null;
-  }
-
-  async function writeScene(mutate) {
-    const api = sceneApi();
-    if (!api) return null;
-    let snapshot = null;
-    doc = await store.change(current => {
-      const target = current.assets[assetId];
-      if (!target) return;
-      const scene = api.normalizeScene(target.render?.scene);
-      mutate(scene);
-      snapshot = scene;
-      target.render = { ...(target.render || {}), scene };
-    });
-    return snapshot;
-  }
-
-  function sceneProductSource() {
-    const state = renderState();
-    if (state.mold?.blobId) return { blobId: state.mold.blobId, source: 'mold' };
-    if (state.final?.blobId) return { blobId: state.final.blobId, source: 'final' };
-    return null;
-  }
-
-  function sceneSizes() {
-    if (sceneOpen && sceneBoxSize && sceneBoxSize.width > 32 && sceneBoxSize.height > 32) return { ...sceneBoxSize };
-    const box = $('#studioCanvasBox');
-    const width = Number.parseFloat(box.style.width) || asset()?.width || 1024;
-    const height = Number.parseFloat(box.style.height) || asset()?.height || 1024;
-    return { width: Math.max(64, Math.round(width)), height: Math.max(64, Math.round(height)) };
-  }
-
-  async function paintScene() {
-    const api = sceneApi();
-    if (!api || !sceneOpen) return;
-    const scene = sceneOf();
-    const current = asset();
-    if (!scene || !current) return;
-    const { width, height } = sceneSizes();
-    const host = $('#studioSceneBoard');
-    host.style.width = width + 'px';
-    host.style.height = height + 'px';
-    const canvas = $('#sceneBackdrop');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d');
-    context.fillStyle = scene.backdrop;
-    context.fillRect(0, 0, width, height);
-    for (const block of [...scene.blocks].sort((a, b) => b.y - a.y)) {
-      context.fillStyle = block.color;
-      context.fillRect(block.x * width, block.y * height, block.w * width, block.h * height);
-    }
-    const layer = $('#sceneLayer');
-    const existing = $('#sceneProduct');
-    if (!scene.product) {
-      existing?.remove();
-      $('#sceneEmpty').hidden = false;
-      return;
-    }
-    $('#sceneEmpty').hidden = true;
-    let img = existing;
-    if (!img) {
-      img = document.createElement('img');
-      img.id = 'sceneProduct';
-      img.alt = '场景中的产品';
-      img.draggable = false;
-      layer.append(img);
-      bindSceneProduct(img);
-    }
-    if (img.dataset.blob !== scene.product.blobId) {
-      const blob = await store.getBlob(scene.product.blobId).catch(() => null);
-      if (!blob) return;
-      if (sceneImageUrl) URL.revokeObjectURL(sceneImageUrl);
-      sceneImageUrl = URL.createObjectURL(blob);
-      img.dataset.blob = scene.product.blobId;
-      img.src = sceneImageUrl;
-      // 刚设置 src 时 complete 往往已经是 true（还没开始加载），要看 naturalWidth 才知道有没有尺寸。
-      await new Promise(resolve => {
-        if (img.naturalWidth > 0) return resolve();
-        img.addEventListener('load', resolve, { once: true });
-        img.addEventListener('error', resolve, { once: true });
-        setTimeout(resolve, 2000);
-      });
-    }
-    const box = api.productBox(scene.product, width, height, img.naturalWidth || 1, img.naturalHeight || 1);
-    if (!box) return;
-    img.style.left = box.left + 'px';
-    img.style.top = box.top + 'px';
-    img.style.width = box.width + 'px';
-    img.style.height = box.height + 'px';
-    img.style.transform = 'rotate(' + (Number(scene.product.rotate) || 0) + 'deg)';
-  }
-
-  // 拖动改位置、滚轮改大小：拖动过程只动 DOM，松手才落盘，避免每一次移动都写库。
-  function bindSceneProduct(img) {
-    let drag = null;
-    const api = sceneApi();
-    img.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      const rect = $('#studioSceneBoard').getBoundingClientRect();
-      const scene = sceneOf();
-      if (!scene?.product) return;
-      drag = { startX: event.clientX, startY: event.clientY, x: scene.product.x, y: scene.product.y, width: rect.width, height: rect.height };
-      img.dataset.drag = 'true';
-      img.setPointerCapture(event.pointerId);
-    });
-    img.addEventListener('pointermove', event => {
-      if (!drag) return;
-      const scene = sceneOf();
-      if (!scene?.product) return;
-      const x = Math.min(1.08, Math.max(-.08, drag.x + (event.clientX - drag.startX) / drag.width));
-      const y = Math.min(1.06, Math.max(.06, drag.y + (event.clientY - drag.startY) / drag.height));
-      const box = api.productBox({ ...scene.product, x, y }, drag.width, drag.height, img.naturalWidth || 1, img.naturalHeight || 1);
-      if (!box) return;
-      img.style.left = box.left + 'px';
-      img.style.top = box.top + 'px';
-    });
-    img.addEventListener('pointerup', async event => {
-      if (!drag) return;
-      const deltaX = event.clientX - drag.startX, deltaY = event.clientY - drag.startY;
-      const start = { x: drag.x, y: drag.y, width: drag.width, height: drag.height };
-      drag = null;
-      img.dataset.drag = 'false';
-      if (!deltaX && !deltaY) return;
-      await writeScene(scene => {
-        if (!scene.product) return;
-        scene.product.x = Math.min(1.08, Math.max(-.08, start.x + deltaX / start.width));
-        scene.product.y = Math.min(1.06, Math.max(.06, start.y + deltaY / start.height));
-      });
-      scheduleSceneShot();
-    });
-    img.addEventListener('wheel', async event => {
-      event.preventDefault();
-      const scene = sceneOf();
-      if (!scene?.product) return;
-      const scale = Math.min(1.4, Math.max(.12, scene.product.scale * (event.deltaY > 0 ? .94 : 1.06)));
-      await writeScene(next => { if (next.product) next.product.scale = scale; });
-      await paintScene();
-      scheduleSceneShot();
-    }, { passive: false });
-  }
-
-  function showScenePreview(blob) {
-    if (scenePreviewUrl) URL.revokeObjectURL(scenePreviewUrl);
-    scenePreviewUrl = URL.createObjectURL(blob);
-    $('#scenePreviewImage').src = scenePreviewUrl;
-    $('#scenePreview').hidden = false;
-    $('#scenePreviewState').textContent = '场景出图 · ' + new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-  }
-
-  async function shotScene() {
-    const scene = sceneOf();
-    if (!scene) return;
-    if (!scene.product) {
-      status($('#sceneStatus'), '先把产品放进场景板：先生成白模，再点「用白模放入」。', true);
-      return;
-    }
-    if (sceneBusy) { scenePending = true; return; }
-    sceneBusy = true;
-    $('#sceneShot').disabled = true;
-    status($('#sceneStatus'), '正在合成场景板…');
-    try {
-      const model = flow.modelPrefs();
-      const size = await sceneSizes();
-      const blob = await window.WuyingWorkspaceRender.renderSceneBoard({
-        scene, size,
-        resolve: blobId => store.getBlob(blobId),
-        endpoint: model.endpoint, checkpoint: model.checkpoint, controlnet: model.controlnet,
-        seed: scene.seed || Math.floor(Math.random() * 1e9),
-        slot: 'scene-' + assetId.slice(0, 28),
-        onStatus: message => status($('#sceneStatus'), typeof message === 'string' ? message : '正在出图…')
-      });
-      sceneResult = blob;
-      showScenePreview(blob);
-      status($('#sceneStatus'), '场景出图完成，满意就「采用为图层」。');
-    } catch (error) {
-      status($('#sceneStatus'), error.message, true);
-    } finally {
-      sceneBusy = false;
-      $('#sceneShot').disabled = false;
-      if (scenePending) { scenePending = false; void shotScene(); }
-    }
-  }
-
-  // 实时：改完等一拍再出图，避免拖着产品一路排队。
-  function scheduleSceneShot() {
-    clearTimeout(sceneTimer);
-    if (!$('#sceneLive').checked || !sceneOpen) return;
-    sceneTimer = setTimeout(() => { if (sceneOpen) void shotScene(); }, 1800);
-  }
-
-  function syncSceneControls() {
-    const api = sceneApi();
-    const scene = sceneOf();
-    if (!api || !scene) return;
-    for (const button of document.querySelectorAll('#scenePresets [data-preset]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.preset === scene.scene));
-    }
-    for (const button of document.querySelectorAll('#sceneLightings [data-lighting]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.lighting === scene.lighting));
-    }
-    for (const button of document.querySelectorAll('#sceneMaterials [data-material]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.material === scene.material));
-    }
-    if (document.activeElement !== $('#scenePrompt')) $('#scenePrompt').value = scene.prompt || '';
-    $('#sceneBackdropInput').value = scene.backdrop || '#f0eeea';
-    $('#sceneToggle').setAttribute('aria-pressed', String(sceneOpen));
-    $('#sceneToggle').textContent = sceneOpen ? '收起场景板' : '打开场景板';
-  }
-
-  function setSceneOpen(on) {
-    const box = $('#studioCanvasBox');
-    sceneOpen = !!on;
-    if (on) {
-      const width = Number.parseFloat(box.style.width) || 0;
-      const height = Number.parseFloat(box.style.height) || 0;
-      sceneBoxSize = width > 32 && height > 32 ? { width: Math.round(width), height: Math.round(height) } : null;
-      // 场景板和草图实时辅助抢同一块画面，打开场景板就把实时辅助收掉。
-      if (liveEnabled) setLive(false);
-      clearCandidates?.();
-    } else {
-      clearTimeout(sceneTimer);
-      $('#scenePreview').hidden = true;
-      sceneBoxSize = null;
-    }
-    box.hidden = on;
-    $('#studioSceneBoard').hidden = !on;
-    const sceneMore = $('#sceneMore');
-    if (on && sceneMore) sceneMore.open = true;
-    syncSceneControls();
-    if (on) void paintScene();
-    else fitCanvas();
-  }
-
-  async function placeSceneProduct() {
-    const api = sceneApi();
-    const source = sceneProductSource();
-    if (!api) return;
-    if (!source) {
-      status($('#sceneStatus'), '还没有白模。先在「用户描述与渲染」里生成白模，再放进场景。', true);
-      return;
-    }
-    await writeScene(scene => {
-      const base = scene.product || api.newProduct(source);
-      scene.product = { ...base, blobId: source.blobId, source: source.source };
-    });
-    if (!sceneOpen) setSceneOpen(true);
-    await paintScene();
-    status($('#sceneStatus'), source.source === 'mold' ? '白模已放入场景，拖动摆放位置。' : '已用最近的效果图放入场景。');
-    scheduleSceneShot();
-  }
-
-  function buildSceneControls() {
-    const api = sceneApi();
-    if (!api) return;
-    const fill = (host, items, key, pick) => {
-      host.replaceChildren(...items.map(item => {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'button';
-        button.textContent = item.label;
-        button.dataset[key] = item.id;
-        button.setAttribute('aria-pressed', 'false');
-        button.addEventListener('click', () => void pick(item));
-        return button;
-      }));
-    };
-    fill($('#scenePresets'), api.sampleScenes, 'preset', async item => {
-      await writeScene(scene => {
-        scene.backdrop = item.backdrop;
-        scene.blocks = item.blocks.map((block, index) => ({ id: 'scene-block-' + index, ...block }));
-        scene.scene = item.id;
-      });
-      syncSceneControls();
-      await paintScene();
-      scheduleSceneShot();
-    });
-    fill($('#sceneLightings'), api.lightingPresets, 'lighting', async item => {
-      await writeScene(scene => { scene.lighting = item.id; });
-      syncSceneControls();
-      scheduleSceneShot();
-    });
-    fill($('#sceneMaterials'), api.materialTags, 'material', async item => {
-      const scene = sceneOf();
-      // 再点一次同一个材质就是取消，避免被一个材质锁死。
-      const next = scene?.material === item.id ? '' : item.id;
-      await writeScene(s => { s.material = next; });
-      syncSceneControls();
-      scheduleSceneShot();
-    });
-
-    $('#sceneToggle').addEventListener('click', () => setSceneOpen(!sceneOpen));
-    $('#sceneUseMold').addEventListener('click', () => void placeSceneProduct());
-    $('#sceneUseMoldInPanel').addEventListener('click', () => void placeSceneProduct());
-    $('#sceneShot').addEventListener('click', () => void shotScene());
-    $('#sceneLive').addEventListener('change', () => { if ($('#sceneLive').checked) scheduleSceneShot(); });
-    $('#sceneSeed').addEventListener('click', async () => {
-      await writeScene(scene => { scene.seed = Math.floor(Math.random() * 1e9); });
-      status($('#sceneStatus'), '已换种子，重新出图…');
-      void shotScene();
-    });
-    $('#sceneBackdropInput').addEventListener('change', async event => {
-      await writeScene(scene => { scene.backdrop = event.target.value; });
-      await paintScene();
-      scheduleSceneShot();
-    });
-    $('#sceneAddBlock').addEventListener('click', async () => {
-      await writeScene(scene => {
-        // 新地块压在当前地面之上，给产品再垫一层台阶/桌面。
-        scene.blocks.push({ id: 'scene-block-' + Date.now().toString(36), color: '#c9bda8', x: .12, y: .78, w: .76, h: .06 });
-      });
-      await paintScene();
-      scheduleSceneShot();
-    });
-    let promptTimer = 0;
-    $('#scenePrompt').addEventListener('input', event => {
-      clearTimeout(promptTimer);
-      const value = event.target.value;
-      promptTimer = setTimeout(async () => {
-        await writeScene(scene => { scene.prompt = value; });
-        scheduleSceneShot();
-      }, 500);
-    });
-    $('#sceneAdopt').addEventListener('click', async () => {
-      if (!sceneResult) return;
-      const blobId = crypto.randomUUID();
-      await addImage(blobId, '场景渲染', [{ id: blobId, blob: sceneResult }]);
-      setSceneOpen(false);
-      status($('#sceneStatus'), '已采用为图层。');
-    });
-    syncSceneControls();
-  }
-
-  buildSceneControls();
   void init();
 })();

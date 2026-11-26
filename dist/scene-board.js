@@ -51,13 +51,33 @@
       backdrop: '#f0eeea',
       blocks: [],
       props: [],
+      // 自由手绘色块笔迹（Krea 实时画笔）：points 存归一化 0..1 坐标，layer 为 'back'（地面/背景）或 'front'（前景/人物）。
+      strokes: [],
       // 产品对象：x/y 是「底边中点」的归一化位置，缩放时产品始终站在这条地线上。
       product: null,
       prompt: '',
       lighting: 'studio',
       material: '',
       scene: 'studio',
+      strength: .68,
       seed: 0
+    };
+  }
+
+  function normalizeStroke(stroke) {
+    if (!stroke || typeof stroke !== 'object' || !Array.isArray(stroke.points) || !stroke.points.length) return null;
+    const points = stroke.points
+      .filter(p => p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
+      .map(p => ({ x: clamp(Number(p.x), 0, 1), y: clamp(Number(p.y), 0, 1) }));
+    if (!points.length) return null;
+    return {
+      id: typeof stroke.id === 'string' && stroke.id ? stroke.id : 'stroke-' + Math.random().toString(36).slice(2, 9),
+      color: typeof stroke.color === 'string' && stroke.color ? stroke.color : '#d64538',
+      size: clamp(Number(stroke.size) || .04, .004, .35),
+      opacity: clamp(Number.isFinite(Number(stroke.opacity)) ? Number(stroke.opacity) : 1, .05, 1),
+      erase: !!stroke.erase,
+      layer: stroke.layer === 'back' ? 'back' : 'front',
+      points
     };
   }
 
@@ -67,8 +87,11 @@
     return {
       ...base,
       ...input,
+      backdrop: typeof input.backdrop === 'string' && input.backdrop ? input.backdrop : base.backdrop,
+      strength: clamp(Number.isFinite(Number(input.strength)) ? Number(input.strength) : base.strength, .35, .92),
       blocks: Array.isArray(input.blocks) ? input.blocks.filter(block => block && block.color) : [],
       props: Array.isArray(input.props) ? input.props.filter(prop => prop && prop.blobId) : [],
+      strokes: Array.isArray(input.strokes) ? input.strokes.map(normalizeStroke).filter(Boolean) : [],
       product: input.product && input.product.blobId ? { ...input.product } : null
     };
   }
@@ -81,8 +104,20 @@
     return { id: 'block-' + Math.random().toString(36).slice(2, 9), color, x, y, w, h };
   }
 
-  function newProp({ blobId, x = .2, y = .7, scale = .18 }) {
-    return { id: 'prop-' + Math.random().toString(36).slice(2, 9), blobId, x, y, scale };
+  function newProp({ blobId, x = .32, y = .74, scale = .36, rotate = 0, name = '' }) {
+    return { id: 'prop-' + Math.random().toString(36).slice(2, 9), blobId, x, y, scale, rotate, name, shadow: true };
+  }
+
+  function newStroke({ color = '#d64538', size = .04, opacity = 1, erase = false, layer = 'front', points = [] } = {}) {
+    return {
+      id: 'stroke-' + Math.random().toString(36).slice(2, 9),
+      color,
+      size: clamp(Number(size) || .04, .004, .35),
+      opacity: clamp(Number.isFinite(Number(opacity)) ? Number(opacity) : 1, .05, 1),
+      erase: !!erase,
+      layer: layer === 'back' ? 'back' : 'front',
+      points: Array.isArray(points) ? points.map(p => ({ x: clamp(Number(p.x), 0, 1), y: clamp(Number(p.y), 0, 1) })) : []
+    };
   }
 
   // ── 纯几何 ──────────────────────────────────────────────────────
@@ -136,8 +171,14 @@
       return values[values.length >> 1] || 0;
     };
     const seed = [median(0), median(1), median(2)];
+    const rowColors=Array.from({length:height},(_,y)=>{
+      const l=(y*width)*4,r=(y*width+width-1)*4;
+      const left=[data[l],data[l+1],data[l+2]],right=[data[r],data[r+1],data[r+2]];
+      return left.every((v,i)=>Math.abs(v-right[i])<=22)?left.map((v,i)=>(v+right[i])/2):seed;
+    });
     const near = index => {
-      const dr = data[index] - seed[0], dg = data[index + 1] - seed[1], db = data[index + 2] - seed[2];
+      const row=rowColors[Math.floor(index/(4*width))];
+      const dr = data[index] - row[0], dg = data[index + 1] - row[1], db = data[index + 2] - row[2];
       // 加权距离：人眼对绿更敏感，白底产品通常偏暖或偏冷，加权后不容易漏抠。
       return (.3 * dr * dr + .59 * dg * dg + .11 * db * db) <= tolerance * tolerance;
     };
@@ -247,8 +288,116 @@
 
   // 负向词要盯住「产品变形」和「多出物体」，这两项是场景化最容易翻车的。
   const sceneNegative = 'extra products, duplicate object, second copy of the product, distorted silhouette, ' +
-    'warped shape, melted edges, floating object, missing shadow, wrong scale, deformed parts, ' +
+    'warped shape, melted edges, floating object, missing shadow, wrong scale, deformed parts, display case, box around product, artificial frame, shelving around product, ' +
     'text, watermark, signature, lowres, worst quality, low quality, jpeg artifacts, blurry, clutter';
+
+  function sceneQwenPrompt(scene, extra = '') {
+    const state = normalizeScene(scene);
+    const lightingMap = {
+      studio: '柔和专业影棚自然光，真实细腻的接触阴影',
+      daylight: '明亮自然的户外日光，清晰柔和的投影与真实大气透视',
+      night: '夜晚柔和环境光与温暖实用灯光，层次分明的暗部与轮廓高光',
+      window: '柔和明亮的室内自然窗光，空气感通透，柔和衰减阴影'
+    };
+    const materialLabel = (materialTags.find(t => t.id === state.material) || {}).label || '';
+    const sceneLabel = (sampleScenes.find(s => s.id === state.scene) || {}).label || '';
+    const userDesc = [state.prompt, extra].map(t => String(t || '').trim()).filter(Boolean).join('，');
+    const parts = [
+      '严格以图1的拼贴布局、物体位置、比例、颜色块和手绘彩色笔触为构图与内容参考，生成一张高度真实的照片级实景摄影作品。',
+      userDesc ? '场景与环境：' + userDesc + '。' : (sceneLabel ? '场景与环境：' + sceneLabel + '真实实景环境。' : '场景与环境：真实自然的摄影环境。'),
+      '光照氛围：' + (lightingMap[state.lighting] || lightingMap.studio) + '。'
+    ];
+    if (materialLabel) parts.push('主产品表面材质呈现真实的' + materialLabel + '质感。');
+    if (state.strokes.length) {
+      parts.push('将图1中手绘的彩色色块、线条与简笔轮廓自然转化为对应颜色与位置的真实物体、织物、地面纹理、人物或环境元素，保留它们的颜色、形态和空间位置。');
+    }
+    if (state.product || state.props.length) {
+      parts.push('严格锁定图1中所有已摆放产品与素材物体的精确位置、尺寸比例、旋转朝向、轮廓造型与部件结构，不偏移、不缩放、不镜像、不改形，仅将其与地面、背景和新增手绘元素自然融合，补齐真实物理光照、环境反射与贴地接触阴影。');
+    }
+    parts.push('真实相机实拍质感，边缘锐利清晰，自然景深，色彩和谐，无拼贴割裂感，无涂鸦笔刷痕迹，无文字水印。');
+    return parts.join(' ');
+  }
+
+  // 稳定签名：用于实时渲染去重，防止重复事件或无效微抖动触发冗余 GPU 采样。
+  function sceneSignature(scene, size = {}, extra = '') {
+    const state = normalizeScene(scene);
+    const r = n => Math.round((Number(n) || 0) * 1000) / 1000;
+    const payload = {
+      w: Math.round(Number(size?.width) || 0),
+      h: Math.round(Number(size?.height) || 0),
+      bg: state.backdrop,
+      sc: state.scene,
+      lt: state.lighting,
+      mt: state.material,
+      pr: String(state.prompt || '').trim(),
+      ex: String(extra || '').trim(),
+      st: r(state.strength),
+      sd: Number(state.seed) || 0,
+      p: state.product ? [
+        state.product.cutoutBlobId || state.product.blobId,
+        r(state.product.x), r(state.product.y), r(state.product.scale), r(state.product.rotate),
+        state.product.shadow !== false ? 1 : 0
+      ] : null,
+      b: state.blocks.map(b => [b.color, r(b.x), r(b.y), r(b.w), r(b.h)]),
+      o: state.props.map(p => [p.blobId, r(p.x), r(p.y), r(p.scale), r(p.rotate)]),
+      k: state.strokes.map(s => [
+        s.id, s.color, r(s.size), r(s.opacity), s.erase ? 1 : 0, s.layer,
+        s.points.length,
+        r(s.points[0]?.x), r(s.points[0]?.y),
+        r(s.points[s.points.length - 1]?.x), r(s.points[s.points.length - 1]?.y)
+      ])
+    };
+    return JSON.stringify(payload);
+  }
+
+  let sharedStrokeScratch = null;
+  function renderStrokes(context, strokes, width, height, layerFilter = null) {
+    const list = (Array.isArray(strokes) ? strokes : []).filter(stroke => {
+      if (!stroke || !Array.isArray(stroke.points) || !stroke.points.length) return false;
+      if (layerFilter && (stroke.layer || 'front') !== layerFilter) return false;
+      return true;
+    });
+    if (!list.length) return;
+    const w = Math.max(1, round(width)), h = Math.max(1, round(height));
+    if (!sharedStrokeScratch) sharedStrokeScratch = canvasOf(w, h);
+    if (sharedStrokeScratch.width !== w || sharedStrokeScratch.height !== h) {
+      sharedStrokeScratch.width = w;
+      sharedStrokeScratch.height = h;
+    }
+    const ctx = sharedStrokeScratch.getContext('2d');
+    ctx.clearRect(0, 0, w, h);
+    const unit = Math.min(w, h);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const stroke of list) {
+      const pts = stroke.points;
+      const radius = Math.max(2, (Number(stroke.size) || .04) * unit);
+      ctx.save();
+      ctx.globalCompositeOperation = stroke.erase ? 'destination-out' : 'source-over';
+      ctx.globalAlpha = stroke.erase ? 1 : clamp(Number.isFinite(Number(stroke.opacity)) ? Number(stroke.opacity) : 1, .05, 1);
+      ctx.strokeStyle = stroke.color || '#d64538';
+      ctx.fillStyle = stroke.color || '#d64538';
+      ctx.lineWidth = radius;
+      if (pts.length === 1) {
+        ctx.beginPath();
+        ctx.arc(pts[0].x * w, pts[0].y * h, radius / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x * w, pts[0].y * h);
+        for (let i = 1; i < pts.length - 1; i += 1) {
+          const mx = (pts[i].x + pts[i + 1].x) * .5 * w;
+          const my = (pts[i].y + pts[i + 1].y) * .5 * h;
+          ctx.quadraticCurveTo(pts[i].x * w, pts[i].y * h, mx, my);
+        }
+        const last = pts[pts.length - 1];
+        ctx.lineTo(last.x * w, last.y * h);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    context.drawImage(sharedStrokeScratch, 0, 0);
+  }
 
   // ── canvas 工具 ────────────────────────────────────────────────
   function canvasOf(width, height) {
@@ -261,8 +410,54 @@
     element.toBlob(blob => blob ? resolve(blob) : reject(new Error('画布无法导出。')), 'image/png');
   });
 
+  function alphaBounds(alpha,width,height){
+    let left=width,top=height,right=-1,bottom=-1;
+    for(let i=0;i<alpha.length;i++){
+      if(alpha[i]<128) continue;
+      const x=i%width,y=Math.floor(i/width);
+      left=Math.min(left,x);right=Math.max(right,x);
+      top=Math.min(top,y);bottom=Math.max(bottom,y);
+    }
+    return right<0?null:{left,top,right:right+1,bottom:bottom+1};
+  }
+
+  // 解码 + 抠图 LRU 缓存（上限 16 项）：拖动/画笔高频合成时避免每帧重复解码和全图 BFS 抠图。
+  const PREPARED_CACHE_LIMIT = 16;
+  const preparedCache = new Map();
+  function releaseCanvas(el) {
+    if (!el) return;
+    el.width = 0;
+    el.height = 0;
+  }
+  function clearPreparedCache() {
+    for (const entry of preparedCache.values()) releaseCanvas(entry?.canvas);
+    preparedCache.clear();
+    if (sharedStrokeScratch) { releaseCanvas(sharedStrokeScratch); sharedStrokeScratch = null; }
+  }
+  function getCachedPrepared(cacheKey) {
+    if (!cacheKey || !preparedCache.has(cacheKey)) return null;
+    const hit = preparedCache.get(cacheKey);
+    preparedCache.delete(cacheKey);
+    preparedCache.set(cacheKey, hit);
+    return hit;
+  }
+  function setCachedPrepared(cacheKey, value) {
+    if (!cacheKey || !value) return;
+    if (preparedCache.has(cacheKey)) preparedCache.delete(cacheKey);
+    preparedCache.set(cacheKey, value);
+    while (preparedCache.size > PREPARED_CACHE_LIMIT) {
+      const oldestKey = preparedCache.keys().next().value;
+      const oldest = preparedCache.get(oldestKey);
+      preparedCache.delete(oldestKey);
+      releaseCanvas(oldest?.canvas);
+    }
+  }
+
   // 解码 + 抠图：已经有 alpha 的图直接用，白底图走连通填充。
   async function prepareProduct(blob, options = {}) {
+    const cacheKey = options.cacheKey ? String(options.cacheKey) : '';
+    const cached = getCachedPrepared(cacheKey);
+    if (cached) return cached;
     const bitmap = await createImageBitmap(blob);
     try {
       const width = bitmap.width, height = bitmap.height;
@@ -281,7 +476,9 @@
         for (let index = 0; index < width * height; index += 1) pixels.data[index * 4 + 3] = alpha[index];
       }
       context.putImageData(pixels, 0, 0);
-      return { canvas: element, alpha, width, height, cutout: !transparent };
+      const result = { canvas: element, alpha, width, height, bounds: alphaBounds(alpha, width, height), cutout: !transparent };
+      if (cacheKey) setCachedPrepared(cacheKey, result);
+      return result;
     } finally { bitmap.close(); }
   }
 
@@ -302,35 +499,82 @@
         Math.max(1, round(block.w * width)), Math.max(1, round(block.h * height)));
     }
 
+    // 背景手绘笔迹（如地面毯子、路径、草地色块），垫在物体下方。
+    if (state.strokes.length) renderStrokes(context, state.strokes, width, height, 'back');
+
+    const cutoutOpts = options.cutout || {};
+    const cutoutSig = cutoutOpts.threshold || cutoutOpts.feather ? JSON.stringify(cutoutOpts) : '';
     for (const prop of state.props) {
       if (!resolve) continue;
-      const blob = await resolve(prop.blobId).catch(() => null);
-      if (!blob) continue;
-      const bitmap = await createImageBitmap(blob).catch(() => null);
-      if (!bitmap) continue;
-      const propHeight = clamp(prop.scale, .02, 1) * height;
-      const propWidth = propHeight * (bitmap.width / bitmap.height);
-      context.drawImage(bitmap, round(prop.x * width - propWidth / 2), round(prop.y * height - propHeight), propWidth, propHeight);
-      bitmap.close();
+      const propKey = 'prop:' + prop.blobId + ':' + cutoutSig;
+      let preparedProp = getCachedPrepared(propKey);
+      if (!preparedProp) {
+        const blob = await resolve(prop.blobId).catch(() => null);
+        if (!blob) continue;
+        preparedProp = await prepareProduct(blob, { ...cutoutOpts, cacheKey: propKey }).catch(() => null);
+      }
+      if (!preparedProp) continue;
+      const propBox = productBox({ ...prop, scale: clamp(prop.scale, .02, 1.4) }, width, height, preparedProp.width, preparedProp.height);
+      if (!propBox) continue;
+      if (prop.shadow !== false && preparedProp.bounds) {
+        const bounds = preparedProp.bounds, angle = (Number(prop.rotate) || 0) * Math.PI / 180;
+        const dx = ((bounds.left + bounds.right) / 2 / preparedProp.width - .5) * propBox.width;
+        const dy = (bounds.bottom / preparedProp.height - 1) * propBox.height;
+        const sx = propBox.centerX + dx * Math.cos(angle) - dy * Math.sin(angle);
+        const sy = propBox.baseY + dx * Math.sin(angle) + dy * Math.cos(angle);
+        const radius = Math.max(2, (bounds.right - bounds.left) / preparedProp.width * propBox.width * .56);
+        const gradient = context.createRadialGradient(sx, sy, 1, sx, sy, radius);
+        gradient.addColorStop(0, 'rgba(0,0,0,.22)');
+        gradient.addColorStop(.6, 'rgba(0,0,0,.08)');
+        gradient.addColorStop(1, 'rgba(0,0,0,0)');
+        context.save();
+        context.beginPath();
+        context.ellipse(sx, sy, radius, radius * .17, 0, 0, Math.PI * 2);
+        context.fillStyle = gradient;
+        context.fill();
+        context.restore();
+      }
+      context.save();
+      context.translate(propBox.centerX, propBox.baseY);
+      context.rotate((Number(prop.rotate) || 0) * Math.PI / 180);
+      context.drawImage(preparedProp.canvas, -propBox.width / 2, -propBox.height, propBox.width, propBox.height);
+      context.restore();
     }
 
-    let prepared = null, box = null;
+    let prepared = null, box = null, useExactMask = false;
     if (state.product && resolve) {
-      const blob = await resolve(state.product.blobId).catch(() => null);
-      if (blob) {
-        prepared = await prepareProduct(blob, options.cutout || {});
+      const targetId = state.product.cutoutBlobId || state.product.blobId;
+      const prodKey = 'prod:' + targetId + ':' + cutoutSig;
+      prepared = getCachedPrepared(prodKey);
+      if (prepared) {
+        useExactMask = !!state.product.cutoutBlobId && options.exactMasks;
+      } else {
+        const cutout = state.product.cutoutBlobId ? await resolve(state.product.cutoutBlobId).catch(() => null) : null;
+        const blob = cutout || await resolve(state.product.blobId).catch(() => null);
+        useExactMask = !!cutout && options.exactMasks;
+        if (blob) {
+          const actualKey = 'prod:' + (cutout ? state.product.cutoutBlobId : state.product.blobId) + ':' + cutoutSig;
+          prepared = await prepareProduct(blob, { ...cutoutOpts, cacheKey: actualKey });
+        }
+      }
+      if (prepared) {
         box = productBox(state.product, width, height, prepared.width, prepared.height);
         if (box) {
           // 接触阴影：产品脚下压一层径向渐变，生成模型不必从零猜落影位置。
-          if (state.product.shadow !== false) {
-            const radius = box.width * .62;
-            const gradient = context.createRadialGradient(box.centerX, box.baseY, 1, box.centerX, box.baseY, radius);
+          if (state.product.shadow !== false && prepared.bounds) {
+            const bounds=prepared.bounds,angle=(Number(state.product.rotate)||0)*Math.PI/180;
+            const dx=((bounds.left+bounds.right)/2/prepared.width-.5)*box.width;
+            const dy=(bounds.bottom/prepared.height-1)*box.height;
+            const x=box.centerX+dx*Math.cos(angle)-dy*Math.sin(angle);
+            const y=box.baseY+dx*Math.sin(angle)+dy*Math.cos(angle);
+            const radius=Math.max(2,(bounds.right-bounds.left)/prepared.width*box.width*.62);
+            const gradient = context.createRadialGradient(x, y, 1, x, y, radius);
             gradient.addColorStop(0, 'rgba(0,0,0,.26)');
             gradient.addColorStop(.6, 'rgba(0,0,0,.10)');
             gradient.addColorStop(1, 'rgba(0,0,0,0)');
             context.save();
             context.beginPath();
-            context.ellipse(box.centerX, box.baseY, radius, radius * .22, 0, 0, Math.PI * 2);
+            context.ellipse(x, y, radius, radius * .17, 0, 0, Math.PI * 2);
             context.fillStyle = gradient;
             context.fill();
             context.restore();
@@ -344,8 +588,30 @@
       }
     }
 
+    // 前景手绘笔迹（如坐在沙发上的人物轮廓、前景装饰物），盖在物体之上。
+    if (state.strokes.length) renderStrokes(context, state.strokes, width, height, 'front');
+
+    const needMasks = options.masks !== false;
+    if (!needMasks) {
+      const image = await toPng(base);
+      releaseCanvas(base);
+      return {
+        image,
+        cleanCutout: !!prepared,
+        productMask: null,
+        silhouetteMask: null,
+        sceneMask: null,
+        outline: null,
+        box,
+        ratio: boxRatio(box, width, height),
+        cutout: prepared ? prepared.cutout : false,
+        width,
+        height
+      };
+    }
+
     // 从合成结果反推产品遮罩：只在产品包围盒内取原始 alpha，旋转后依然准确。
-    let outlineCanvas = null;
+    let outlineCanvas = null, silhouetteMask = null;
     const maskCanvas = canvasOf(width, height);
     const maskContext = maskCanvas.getContext('2d', { willReadFrequently: true });
     maskContext.fillStyle = '#000';
@@ -357,9 +623,20 @@
       layerContext.rotate((Number(state.product.rotate) || 0) * Math.PI / 180);
       layerContext.drawImage(prepared.canvas, -box.width / 2, -box.height, box.width, box.height);
       const layerPixels = layerContext.getImageData(0, 0, width, height).data;
+      releaseCanvas(layer);
       const alpha = new Uint8ClampedArray(width * height);
       for (let index = 0; index < width * height; index += 1) alpha[index] = layerPixels[index * 4 + 3];
       const grown = dilateMask(alpha, width, height, Math.max(3, round(Math.min(width, height) * .012)));
+      if(useExactMask){
+        silhouetteMask=canvasOf(width,height);
+        const ctx=silhouetteMask.getContext('2d'),mask=ctx.createImageData(width,height);
+        for(let i=0;i<alpha.length;i++){
+          const j=4*i;
+          mask.data[j]=mask.data[j+1]=mask.data[j+2]=alpha[i];
+          mask.data[j+3]=255;
+        }
+        ctx.putImageData(mask,0,0);
+      }
       const maskPixels = maskContext.getImageData(0, 0, width, height);
       for (let index = 0; index < width * height; index += 1) {
         const value = grown[index];
@@ -377,16 +654,35 @@
 
     const sceneMaskCanvas = canvasOf(width, height);
     const sceneMaskContext = sceneMaskCanvas.getContext('2d');
-    sceneMaskContext.drawImage(maskCanvas, 0, 0);
+    sceneMaskContext.drawImage(silhouetteMask||maskCanvas, 0, 0);
     sceneMaskContext.globalCompositeOperation = 'difference';
     sceneMaskContext.fillStyle = '#fff';
     sceneMaskContext.fillRect(0, 0, width, height);
 
+    const hasOpaqueBorder=prepared?.alpha.some((a,i)=>{
+      if(a<180) return false;
+      const x=i%prepared.width,y=Math.floor(i/prepared.width);
+      return x===0||y===0||x===prepared.width-1||y===prepared.height-1;
+    });
+    const [image, productMask, silhouetteMaskPng, sceneMask, outlinePng] = await Promise.all([
+      toPng(base),
+      toPng(maskCanvas),
+      silhouetteMask ? toPng(silhouetteMask) : Promise.resolve(null),
+      toPng(sceneMaskCanvas),
+      outlineCanvas ? toPng(outlineCanvas) : Promise.resolve(null)
+    ]);
+    releaseCanvas(base);
+    releaseCanvas(maskCanvas);
+    releaseCanvas(silhouetteMask);
+    releaseCanvas(sceneMaskCanvas);
+    releaseCanvas(outlineCanvas);
     return {
-      image: await toPng(base),
-      productMask: await toPng(maskCanvas),
-      sceneMask: await toPng(sceneMaskCanvas),
-      outline: outlineCanvas ? await toPng(outlineCanvas) : null,
+      image,
+      cleanCutout:!!prepared&&!hasOpaqueBorder,
+      productMask,
+      silhouetteMask: silhouetteMaskPng,
+      sceneMask,
+      outline: outlinePng,
       box,
       ratio: boxRatio(box, width, height),
       cutout: prepared ? prepared.cutout : false,
@@ -395,12 +691,34 @@
     };
   }
 
+  async function mergeRegion(base,patch,mask,width,height) {
+    const bitmaps=[];
+    try {
+      for(const blob of [base,patch,mask]) bitmaps.push(await createImageBitmap(blob));
+      const [background,foreground,selection]=bitmaps;
+      const result=canvasOf(width,height),layer=canvasOf(width,height),alpha=canvasOf(width,height);
+      const maskContext=alpha.getContext('2d',{willReadFrequently:true});
+      maskContext.drawImage(selection,0,0,width,height);
+      const pixels=maskContext.getImageData(0,0,width,height);
+      for(let i=0;i<pixels.data.length;i+=4) pixels.data[i+3]=pixels.data[i];
+      maskContext.putImageData(pixels,0,0);
+      const paint=layer.getContext('2d');
+      paint.drawImage(foreground,0,0,width,height);
+      paint.globalCompositeOperation='destination-in';
+      paint.drawImage(alpha,0,0);
+      const ctx=result.getContext('2d');
+      ctx.drawImage(background,0,0,width,height);
+      ctx.drawImage(layer,0,0);
+      return await toPng(result);
+    } finally { for(const bitmap of bitmaps) bitmap.close(); }
+  }
+
   window.WuyingSceneBoard = {
-    emptyScene, normalizeScene, newProduct, newBlock, newProp,
+    emptyScene, normalizeScene, newProduct, newBlock, newProp, newStroke,
     productBox, boxRatio,
     whiteBackdropAlpha, dilateMask, invertMask, outlineFromMask,
     lightingPresets, sampleScenes, materialTags,
-    lightingPrompt, materialPrompt, scenePrompt, sceneNegative,
-    prepareProduct, compose
+    lightingPrompt, materialPrompt, scenePrompt, sceneQwenPrompt, sceneNegative,
+    sceneSignature, renderStrokes, prepareProduct, clearPreparedCache, compose, mergeRegion
   };
 })();

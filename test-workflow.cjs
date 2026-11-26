@@ -520,7 +520,7 @@ test('Qwen-Image-2.1 路由：整图渲染走专用通道，实时帧与选区�
   assert.equal(await out.text(), 'qwenhd');
   assert.equal(calls[0][0], 'qwen');
   assert.equal(calls[0][1].checkpoint, qwen);
-  assert.match(calls[0][1].prompt, /^a lamp .*supplied sketch/);
+  assert.match(calls[0][1].prompt, /^a lamp .*supplied reference/);
   assert.equal(calls[0][1].sourceImage, png);
   assert.match(calls[0][1].negative, /lowres/);
 
@@ -530,7 +530,7 @@ test('Qwen-Image-2.1 路由：整图渲染走专用通道，实时帧与选区�
   assert.equal(calls[0][0], 'qwen');
   assert.equal(calls.length, 1);
   assert.equal(calls[0][1].sourceImage, png);
-  assert.ok(calls[0][1].resolution <= 640, '实时档必须压低分辨率换响应：' + calls[0][1].resolution);
+  assert.ok(calls[0][1].resolution <= 896, '实时均衡档分辨率应控制在 896 以内：' + calls[0][1].resolution);
   assert.equal(calls[0][1].cancelPending, true, '实时帧要能取消在途任务');
 
   // 3. 选区重绘 + qwen → 明确报错
@@ -772,9 +772,9 @@ test('结构锁定的视角生成：ControlNet 全程控形、强度提升、指
   const call=live[0];
   assert.equal(call.input,'sketch');
   assert.equal(call.controlnet,'control_v11p_sd15_scribble_fp16');
-  assert.equal(call.strength,.82);
+  assert.equal(call.strength,.88);
   assert.equal(call.endPercent,1);
-  assert.match(call.prompt,/exactly as drawn/);
+  assert.match(call.prompt,/exactly as projected/);
   assert.match(call.prompt,/right view/);
   // 没有结构图时保持原行为：视角生成不走 sketch 通道
   const plain=await render.generate({kind:'view',source:png(),
@@ -790,9 +790,10 @@ test('Qwen 视角生成把结构投影作为参考图传入，禁止脱离造型
     endpoint:'http://127.0.0.1:8188',checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors',
     strength:.5,prompt:'front view'});
   assert.equal(qwen.length,1);
-  // renderQwen 的参考图参数就是 sourceImage（内部接到 images.image_1）
-  assert.ok(qwen[0].sourceImage instanceof Blob,'结构线稿作为参考图');
-  assert.match(qwen[0].prompt,/exactly as drawn/);
+  // 双图锁定：sourceImage（图1）保留原产品细节，guideImage（图2）锁定角度球三维结构投影
+  assert.ok(qwen[0].sourceImage instanceof Blob,'源图作为外观参考图');
+  assert.ok(qwen[0].guideImage instanceof Blob,'结构线稿作为角度引导图2');
+  assert.match(qwen[0].prompt,/图2/);
   assert.equal(qwen[0].negative.includes('blurry'),true,'必须带质量负面词');
   // 没有结构图时用源图作参考（造型仍来自画面本身）
   await render.generate({kind:'view',source:png(),
@@ -845,13 +846,13 @@ test('Qwen 通道：分辨率映射按显存上限钳到 1024，出图追加产�
   assert.equal(render.qwenResolution('1k'),1024);
   assert.equal(render.qwenResolution('2k'),1024,'8G 显存下单次上限 1024');
   assert.equal(render.qwenResolution(768),768);
-  assert.match(render.qwenDirective,/exactly as shown/);
+  assert.match(render.qwenDirective,/Preserve structural accuracy/);
   assert.match(render.qwenNegative,/distorted silhouette/);
   await render.generate({kind:'render',source:png(),endpoint:'http://127.0.0.1:8188',
     checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors',prompt:'a lamp',size:{width:640,height:480}});
   const call=qwen[0];
   const text=call.prompt;
-  assert.match(text,/Photorealistic product design render/,'出图必须带摄影脚手架');
+  assert.match(text,/photorealistic industrial product design render/i,'出图必须带摄影脚手架');
   assert.ok(text.indexOf('a lamp')===0,'用户提示词仍在最前');
   assert.match(call.negative,/distorted silhouette/);
   assert.equal(call.sourceImage instanceof Blob,true);
@@ -871,4 +872,22 @@ test('精细渲染读取三张视图的实际像素，按原输入重跑复用�
   const second=await flow.run(store,{rerunOf:first.id,endpoint:'local',checkpoint:'model'});
   assert.deepEqual(second.references,first.references);
   assert.deepEqual(await Promise.all(calls.at(-1).references.map(r=>r.blob.text())),['front','left','top']);
+});
+
+
+test('Apilio delivery and replay override the local preview provider', async()=>{
+  const {flow,calls,window}=load(new Blob(['mold'],{type:'image/png'}));
+  const source=id(),profileId=id(),selected=[];
+  window.WuyingPlatformApi={getApilioProfile:async requested=>{
+    selected.push(requested);
+    return {id:profileId,name:'apilio.ai',model:'image-model'};
+  }};
+  const doc={assets:{[source]:{id:source,name:'白模',width:640,height:480,layers:[{id:id(),kind:'image',blobId:id()}]}},blocks:{},jobs:{}};
+  const store=memoryStore(doc,new Map());
+  const job=await flow.run(store,{kind:'render',sourceId:source,prompt:'a lamp',
+    provider:'comfy',delivery:'apilio',apiProfileId:profileId});
+  await flow.run(store,{rerunOf:job.id,provider:'comfy',apiProfileId:id()});
+  assert.equal(job.settings.delivery,'apilio');
+  assert.deepEqual(selected,[profileId,profileId]);
+  assert.deepEqual(calls.map(c=>c.provider),['imageapi','imageapi']);
 });

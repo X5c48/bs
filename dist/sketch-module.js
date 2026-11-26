@@ -1,19 +1,13 @@
 // Concept alternatives remain independent assets and inherit the source brief.
-window.WuyingSketchModule = function ({store, projectId, sourceId, settings, flush, connect}) {
+window.WuyingSketchModule = function ({store, projectId, sourceId, settings, flush, connect, onUpdate}) {
   const panel = document.getElementById('conceptPanel');
   const message = panel.querySelector('[role=status]');
   const links = panel.querySelector('nav');
   const buttons = Array.from(panel.querySelectorAll('[data-concept]'));
   const uid = () => crypto.randomUUID();
   async function refresh() {
-    const doc = await store.read();
-    links.replaceChildren();
-    for (const item of Object.values(doc.assets).filter(a => a.variant?.of === sourceId)) {
-      const link = document.createElement('a');
-      link.href = 'image-studio.html?' + new URLSearchParams({project:projectId,asset:item.id,stage:'sketch'});
-      link.textContent = item.name;
-      links.append(link);
-    }
+    if (links) links.replaceChildren();
+    if (typeof onUpdate === 'function') await onUpdate();
   }
   for (const button of buttons) button.onclick = async () => {
     buttons.forEach(b => b.disabled = true);
@@ -48,7 +42,7 @@ window.WuyingSketchModule = function ({store, projectId, sourceId, settings, flu
         assets.forEach((a,i)=>{doc.assets[a.id]={...a,x:right+340*(i+1),y:asset.y||0};});
       },blobs);
       await refresh();
-      message.textContent = '已保存 '+assets.length+' 个方案，点击方案可继续调整。';
+      message.textContent = '已生成 '+assets.length+' 个方向，可在下方「展示结果」查看。';
     } catch (e) { message.textContent = e.message; }
     finally { buttons.forEach(b => b.disabled = false); }
   };

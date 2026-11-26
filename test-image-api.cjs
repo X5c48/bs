@@ -189,3 +189,18 @@ test('connection test reports the provider message, the key tail and checks the 
   assert.equal(degraded.checked,false);
   assert.match(degraded.message,/连接成功/);
 });
+
+
+test('image editing accepts an inline image URL without downloading it',async t=>{
+  const upstream=await start(createServer((req,res)=>{
+    res.end(JSON.stringify({data:[{url:'data:image/png;base64,'+pixel}]}));
+  }),t);
+  const base=await start(createImageServer(),t);
+  const post=(route,body)=>fetch(base+'/api/'+route,{
+    method:'POST',headers:{Origin:'http://127.0.0.1:8881','Content-Type':'application/json'},body:JSON.stringify(body)
+  });
+  const profile=await (await post('image-profiles',{name:'Inline',baseUrl:upstream+'/v1',model:'inline-image',key:'test-only',edit:true})).json();
+  const response=await post('image-profiles/render',{id:profile.id,revision:profile.revision,prompt:'render',images:Array(4).fill('data:image/png;base64,'+pixel)});
+  assert.equal(response.status,200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()),Buffer.from(pixel,'base64'));
+});

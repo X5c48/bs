@@ -9,18 +9,32 @@
 
   const clamp01 = value => Math.min(1, Math.max(0, value));
 
-  // 裂变变换表：p 为归一化坐标（0..1），c 含重心与平均半径。
+  // Continuous deformations share the same subject frame across strokes.
+  // An upper component can move independently in appearance while its joins stay connected.
+  const heightAt=(point,frame)=>frame.height>.001?clamp01((frame.bottom-point.y)/frame.height):.5;
   const transforms = [
-    { id:'slender', label:'修长', note:'收紧横向、拉长纵向', apply:(p,c)=>({x:c.x+(p.x-c.x)*.8, y:c.y+(p.y-c.y)*1.2}) },
-    { id:'sturdy', label:'敦实', note:'放宽横向、压低纵向', apply:(p,c)=>({x:c.x+(p.x-c.x)*1.24, y:c.y+(p.y-c.y)*.84}) },
-    { id:'lean', label:'前倾', note:'上半部前移形成动势', apply:(p,c)=>({x:p.x+(c.y-p.y)*.16, y:p.y}) },
+    { id:'slender', label:'修长', note:'收紧轮廓，拉高上部并保留底部落点', apply:(p,c)=>{
+      const t=heightAt(p,c);
+      return {x:c.x+(p.x-c.x)*(.94-.28*t), y:p.y-c.height*.19*t*t};
+    } },
+    { id:'sturdy', label:'敦实', note:'加宽下部，压低上部比例', apply:(p,c)=>{
+      const t=heightAt(p,c);
+      return {x:c.x+(p.x-c.x)*(1.36-.24*t), y:p.y+c.height*.18*t*t};
+    } },
+    { id:'lean', label:'前倾', note:'上部前移，下部保持稳定', apply:(p,c)=>{
+      const t=heightAt(p,c);
+      return {x:p.x+Math.max(c.width,c.height*.45)*.25*t*t, y:p.y};
+    } },
     { id:'mirror', label:'镜像', note:'左右翻转对照', apply:p=>({x:1-p.x, y:p.y}) },
-    { id:'offset', label:'错位', note:'上下两段错开，形成分层', apply:(p,c)=>({x:p.x+(p.y<c.y?.075:-.075), y:p.y}) },
-    { id:'round', label:'圆化', note:'轮廓半径向均值收敛', apply:(p,c)=>{
-      const dx=p.x-c.x, dy=p.y-c.y, radius=Math.hypot(dx,dy);
+    { id:'offset', label:'分层错位', note:'上下体量错开，中段平滑衔接', apply:(p,c)=>{
+      const t=heightAt(p,c),amount=Math.max(c.width,c.height*.45)*.18;
+      return {x:p.x+amount*(2*t*t*(3-2*t)-1), y:p.y};
+    } },
+    { id:'round', label:'圆化', note:'外轮廓收圆，保留内部细节的位置关系', apply:(p,c)=>{
+      const dx=p.x-c.x,dy=p.y-c.y,radius=Math.hypot(dx,dy);
       if(radius<1e-4||!c.avgR) return {x:p.x,y:p.y};
-      const target=radius*.5+c.avgR*.5, k=target/radius;
-      return {x:c.x+dx*k, y:c.y+dy*k};
+      const shift=radius>c.avgR?1-(1-c.avgR/radius)*.45:1;
+      return {x:c.x+dx*shift, y:c.y+dy*shift};
     } }
   ];
 
@@ -31,8 +45,9 @@
     let minX=Infinity, minY=Infinity, maxX=-Infinity, maxY=-Infinity;
     const points=[];
     for (const layer of layers || []) {
-      if (layer.visible === false) continue;
+      if (layer.visible === false || layer.opacity===0 || (layer.kind && layer.kind!=='ink')) continue;
       for (const stroke of layer.strokes || []) {
+        if(stroke.erase) continue;
         for (const point of stroke.points || []) {
           if(!Number.isFinite(point.x)||!Number.isFinite(point.y)) continue;
           points.push(point);
@@ -45,7 +60,7 @@
     const cx=(minX+maxX)/2, cy=(minY+maxY)/2;
     let sum=0;
     for (const point of points) sum+=Math.hypot(point.x-cx, point.y-cy);
-    return { x:cx, y:cy, avgR:sum/points.length, count:points.length };
+    return { x:cx, y:cy, avgR:sum/points.length, count:points.length, width:maxX-minX,height:maxY-minY,bottom:maxY };
   }
 
   // 把一条笔迹按变换重采样，点太密时抽稀，避免变体资产膨胀
@@ -66,14 +81,14 @@
     if (!frame) return [];
     const wanted = Array.isArray(options.ids) && options.ids.length
       ? options.ids.map(byId).filter(Boolean)
-      : transforms;
+      : ['slender','sturdy','lean','offset','round','mirror'].map(byId);
     const count = Number.isInteger(options.count) && options.count > 0 ? options.count : wanted.length;
     return wanted.slice(0, count).map(transform => ({
       id: transform.id,
       label: transform.label,
       note: transform.note,
       layers: layers
-        .filter(layer => layer.visible !== false)
+        .filter(layer => layer.visible !== false && layer.opacity!==0 && (!layer.kind||layer.kind==='ink'))
         .map(layer => ({
           ...layer,
           id: layer.id,
@@ -84,12 +99,12 @@
 
   // 发散用的设计方向；prompt 同时给 SD 与 Qwen 通道使用
   const directions = [
-    { id:'minimal', label:'极简几何', prompt:'ultra-minimal geometric product design, clean straight edges, single uniform surface, matte finish, neutral palette' },
-    { id:'organic', label:'有机曲面', prompt:'organic soft product design, continuous curved surfaces, rounded transitions, warm off-white ceramic finish' },
-    { id:'industrial', label:'复古工业', prompt:'retro industrial product design, exposed fasteners, painted metal housing, warm ivory and olive palette, utilitarian details' },
-    { id:'precise', label:'科技精密', prompt:'precision engineered product design, tight tolerances, anodized aluminium and glass, cool grey palette, subtle machined details' },
-    { id:'soft', label:'软性圆润', prompt:'soft-touch rounded product design, generous fillets, silicone accents, pastel palette, friendly proportions' },
-    { id:'faceted', label:'硬朗棱面', prompt:'faceted angular product design, planar surfaces and crisp chamfers, dark graphite finish, high contrast lighting' }
+    { id:'minimal', label:'极简几何', prompt:'ultra-minimal geometric product design, clean straight edges, simplified construction and fewer part breaks' },
+    { id:'organic', label:'有机曲面', prompt:'organic soft product design, continuous curved surfaces, rounded transitions and continuous contours' },
+    { id:'industrial', label:'复古工业', prompt:'retro industrial product design, exposed fasteners, stepped housing with visible joints, utilitarian details' },
+    { id:'precise', label:'科技精密', prompt:'precision engineered product design, tight tolerances, thin sections and carefully aligned joints' },
+    { id:'soft', label:'软性圆润', prompt:'soft-touch rounded product design, generous fillets, thick contours and friendly proportions' },
+    { id:'faceted', label:'硬朗棱面', prompt:'faceted angular product design, planar surfaces and crisp chamfers and distinct panel breaks' }
   ];
 
   function chooseDirections(count) {
@@ -112,6 +127,7 @@
         prompt: direction.prompt,
         strength,
         size: { width: asset.width || 1024, height: asset.height || 768 },
+        explore:{tier:'loose',lineOnly:true},
         seed: (Date.now() + index * 7919) >>> 0,
         signal
       });

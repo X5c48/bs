@@ -4,13 +4,13 @@
   const modelWidth = 1280, modelHeight = 1024;
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const intents = {
-    instant: 'Follow the requested finish stage. Preserve the source silhouette, proportions, parts and camera angle.',
-    render: 'Product design rendering from the supplied sketch. Follow its outlines, proportions and viewpoint. Define materials, lighting and form clearly.',
-    modify: 'Apply the requested change. Preserve the unmentioned details, object proportions, camera and lighting.',
-    color: 'Product colorway. Change colors while retaining the same geometry, seams, materials, camera and background.',
-    form: 'Product form exploration. Vary the requested geometry while retaining the product category, scale, function and presentation.',
-    view: 'Reimagine the same product from the requested camera angle. Preserve its recognizable geometry, materials and details.',
-    studio: 'High-end studio product photography. Keep the product identity, silhouette and proportions.',
+    instant: 'Follow the requested finish stage. Preserve the source silhouette, proportions, parts and camera angle with sharp edges and clean details.',
+    render: 'Ultra-sharp industrial product design rendering from the supplied reference. Follow its outlines, structural geometry, proportions and camera viewpoint accurately. Define crisp chamfers, clean panel seams, physically accurate materials, studio lighting and cohesive visual identity.',
+    modify: 'Apply the requested change cleanly. Strictly preserve all unmentioned details, structural geometry, proportions, camera angle and lighting.',
+    color: 'Product colorway study. Change colors while retaining the exact geometry, panel seams, surface sharpness, camera angle and background.',
+    form: 'Product form exploration. Vary the requested geometry while retaining the product category, scale, function, sharp detailing and presentation.',
+    view: 'Re-render the exact same industrial product from the requested spherical camera angle. Strictly match the target azimuth, elevation pitch, facing orientation and perspective while preserving identical geometry, proportions, materials, surface details and visual consistency.',
+    studio: 'High-end commercial studio product photography. Razor-sharp focus, crisp edges, physically accurate surface textures, clean softbox reflections, and exact identity/proportion preservation.',
     scene: 'A single real physical product placed naturally in this photographed scene, built exactly from the sketched outline with no extra parts. Keep the surrounding wall, surfaces and edges continuous. Match the scene lighting, perspective, contact shadows and color temperature. Photorealistic.'
   };
   // renderLive exposes image-to-image strength as preservation, inverse to edit intensity.
@@ -45,16 +45,164 @@
     return { ...(canonicalViewAngles[view] || canonicalViewAngles.front) };
   }
 
-  const geometryLockPrompt = 'Render strictly from the supplied structure sketch: keep every part shape, position, proportion and camera angle exactly as drawn; do not invent, remove, move or restyle any part of the product.';
-  // Qwen 通道的提示词脚手架：编辑模型对「产品摄影 + 照参考图还原」这类措辞响应最好。
-  const qwenDirective = 'Photorealistic product design render of the object in the reference image. ' +
-    'Keep its silhouette, part layout, proportions and camera angle exactly as shown; do not add, remove or move parts. ' +
-    'Clean crisp edges, defined seams, studio softbox lighting, soft contact shadow, seamless light gray background, high detail.';
-  const qwenNegative = 'lowres, worst quality, low quality, jpeg artifacts, blurry, out of focus, watermark, signature, unwanted text, extra objects, duplicate parts, distorted silhouette, deformed, oversaturated, cartoon, illustration';
+  function cameraAnglePrompt(angle, { lang = 'zh' } = {}) {
+    if (!angle || !Number.isFinite(angle.azimuth) || !Number.isFinite(angle.elevation)) return '';
+    if (window.WuyingAngleSphere?.describeCameraAngle) {
+      return window.WuyingAngleSphere.describeCameraAngle(angle.azimuth, angle.elevation, { lang });
+    }
+    const az = Math.round(((angle.azimuth % 360) + 360) % 360);
+    const el = Math.max(-85, Math.min(85, Math.round(angle.elevation)));
+    const elText = el >= 0 ? '+' + el : String(el);
+    return lang === 'en'
+      ? `Strict camera match: azimuth ${az} deg, elevation ${elText} deg, zero camera roll, exact perspective and subject orientation.`
+      : `严格匹配目标相机角度：水平方位 ${az}°，俯仰角 ${elText}°，零滚转倾斜，主体朝向与透视关系必须完全一致。`;
+  }
+
+  function buildQwenViewPrompt({ userPrompt = '', angle = null, hasStructureGuide = false, isMold = false } = {}) {
+    const camZh = angle ? cameraAnglePrompt(angle, { lang: 'zh' }) : '';
+    const extra = String(userPrompt || '').trim();
+    const lead = hasStructureGuide
+      ? '请严格按照目标三维机位重新渲染图1中的同一件工业设计产品。图1提供产品的外观设计语言、结构特征、部件比例与细节；图2是严格按角度球目标机位投影生成的三维结构与透视引导图。必须完全遵循图2的相机视角、俯仰角度、旋转朝向、左右方位与透视关系（严禁偏离图2视角或左右镜像翻转），同时忠实保留图1的部件细节与整体视觉一致性。'
+      : '请保持图1中这件工业设计产品的全部结构特征、部件比例、造型细节与整体视觉一致性不变，将拍摄相机精确旋转到指定的三维球面视角进行重新拍摄。严禁忽略视角指令而直接照搬图1的原角度，严禁左右镜像翻转或改变产品结构。';
+    const qualityDesc = isMold
+      ? '输出为极高清晰度的工业设计专业油泥白模影棚渲染图：通体细腻均匀的哑光浅灰雕塑油泥质感，利落精准的倒角与分模接缝，柔和的三点软箱主光、轮廓光与缝隙环境光遮蔽（AO），干净的浅灰无缝影棚背景与自然落地接触阴影，锐利对焦，无杂色、无纹理噪声、无多余部件。'
+      : '输出为极高清晰度的 KeyShot 商业级工业设计影棚产品渲染图：结构边缘与倒角极致锐利清晰，分件接缝工整准确，材质纹理与高光反射物理真实，柔和三点软箱布光配合自然环境光遮蔽与落地阴影，整体色调与造型特征高度统一，画面通透无模糊、无伪影、无文字水印。';
+    return [lead, camZh, extra ? '补充造型与材质要求：' + extra + '。' : '', qualityDesc].filter(Boolean).join(' ');
+  }
+
+  const geometryLockPrompt = 'Render strictly from the supplied 3D angle-projection structure guide: lock every part shape, position, proportion, horizontal azimuth, vertical elevation pitch, facing orientation and perspective exactly as projected; do not mirror left/right, drift camera angle, invent, remove, move or restyle any part of the product.';
+  // Qwen 通道的提示词脚手架：编辑模型在 cfg=1 下完全依赖正向描述，给足工业设计影棚质感、清晰度、倒角细节与软箱布光。
+  const qwenDirective = 'Ultra-sharp photorealistic industrial product design render of the exact object in the reference image, KeyShot commercial studio visualization. ' +
+    'Preserve structural accuracy, exact proportions, component layout, surface continuity and visual consistency. ' +
+    'Razor-sharp chamfered edges, precise panel parting seams and smooth fillets, physically accurate matte, satin and metallic materials, ' +
+    'balanced three-point studio softbox lighting with clean specular highlights and subtle ambient occlusion in crevices, natural grounded contact shadow on a seamless light neutral studio sweep, crisp 8K-like detail clarity, zero blur or artifacts.';
+  const qwenNegative = 'lowres, worst quality, low quality, jpeg artifacts, blurry, soft focus, out of focus, muddy details, noise, watermark, signature, unwanted text, extra objects, duplicate parts, distorted silhouette, asymmetrical error, wrong camera angle, mirrored orientation, deformed, oversaturated, cartoon, illustration';
   // 目标尺寸档位 → Qwen 的 resolution（32 对齐，8G 显存下单次上限 1024）。
   function qwenResolution(resolution) {
     if (Number.isInteger(resolution) && resolution >= 256) return Math.min(1024, resolution);
     return resolution === '2k' || resolution === '4k' ? 1024 : 1024;
+  }
+  // 统一 Qwen 实时档位表（消除 image-studio 与 workspace-render 两处表不一致的问题）：
+  // 贴近 1024px 原生分布以保证清晰度；候选缩略图传 candidate=true 走 640px/8步快速响应。
+  function qwenLiveConfig(tier, candidate = false) {
+    if (candidate) return { resolution: 640, steps: 8 };
+    const table = {
+      speed: { resolution: 768, steps: 8 },
+      balanced: { resolution: 896, steps: 10 },
+      quality: { resolution: 1024, steps: 12 }
+    };
+    return table[tier] || table.balanced;
+  }
+  // Qwen 参考草图软化预处理（Krea 式自由度控制的关键）：
+  // TextEncodeQwenImage21 会将参考图经 VAE 编码直接拼入 DiT 序列；尖锐抖动的黑线会把输出死死钉在歪斜像素上。
+  // 贴线：去孤立杂点 + 轻微抗锯齿；推敲：轻度柔化（2.2px / 72% 墨色）打破像素描线锁定，只保构图与体量；
+  // 发散：体量柔化（4.5px / 55% 墨色）转为软轮廓引导，让 Qwen 自由生成专业级工业曲面与结构。
+  async function prepareQwenSketch(source, tier = 'balanced', signal) {
+    if (!isPng(source) || typeof createImageBitmap !== 'function') return source;
+    const preset = {
+      strict: { blur: .2, alpha: .98, denoiseDots: true },
+      tight: { blur: .6, alpha: .92, denoiseDots: true },
+      balanced: { blur: 2.2, alpha: .72, denoiseDots: true },
+      loose: { blur: 4.5, alpha: .55, denoiseDots: true }
+    }[tier] || { blur: 2.2, alpha: .72, denoiseDots: true };
+    const bitmap = await createImageBitmap(source);
+    try {
+      signal?.throwIfAborted();
+      const width = bitmap.width, height = bitmap.height;
+      const clean = makeCanvas(width, height);
+      const cctx = clean.getContext('2d', { willReadFrequently: true });
+      cctx.fillStyle = '#fff';
+      cctx.fillRect(0, 0, width, height);
+      cctx.drawImage(bitmap, 0, 0);
+      // 清除孤立的 1~2px 误触杂点，避免 Qwen 在空白处幻觉出漂浮异物
+      if (preset.denoiseDots && typeof cctx.getImageData === 'function') {
+        const img = cctx.getImageData(0, 0, width, height);
+        const d = img.data;
+        const dark = (x, y) => {
+          const i = (y * width + x) * 4;
+          return (d[i] + d[i + 1] + d[i + 2]) < 660;
+        };
+        const clear = [];
+        for (let y = 2; y < height - 2; y++) {
+          for (let x = 2; x < width - 2; x++) {
+            if (!dark(x, y)) continue;
+            let neighbors = 0;
+            for (let dy = -2; dy <= 2; dy++) {
+              for (let dx = -2; dx <= 2; dx++) {
+                if ((dx || dy) && dark(x + dx, y + dy)) neighbors++;
+              }
+            }
+            if (neighbors < 3) clear.push((y * width + x) * 4);
+          }
+        }
+        for (const i of clear) { d[i] = d[i + 1] = d[i + 2] = 255; }
+        if (clear.length) cctx.putImageData(img, 0, 0);
+      }
+      const out = makeCanvas(width, height);
+      const octx = out.getContext('2d');
+      octx.fillStyle = '#fff';
+      octx.fillRect(0, 0, width, height);
+      if (preset.blur > 0 && 'filter' in octx) octx.filter = 'blur(' + preset.blur + 'px)';
+      octx.globalAlpha = preset.alpha;
+      octx.drawImage(clean, 0, 0);
+      octx.filter = 'none';
+      octx.globalAlpha = 1;
+      return await toPng(out);
+    } finally { bitmap.close(); }
+  }
+  // Krea 风格 Qwen3-VL 自然语言指令构建器：
+  // Qwen-Image-2.1-Turbo 运行在 cfg=1（负向词无效），且编码器是视觉语言模型 Qwen3-VL-8B，
+  // 用完整连贯的中文导演指令明确指向「图1」，效果远胜中英混杂的标签堆砌。
+  const exploreStyles = ['studio', 'clay', 'sketch'];
+  function normalizeExploreStyle(style) {
+    return exploreStyles.includes(style) ? style : 'studio';
+  }
+  const tendencyZhMap = {
+    simple: '整体体量克制极简、减少多余分缝与装饰',
+    complex: '增加丰富的结构分层、多体块穿插与精密功能细节',
+    geometric: '采用利落硬朗的几何切面、直线棱角与精准小倒角',
+    organic: '采用流畅饱满的有机曲面、连续过渡与雕塑感圆润线条',
+    heavy: '造型厚重稳健、低重心扎实质感与厚实截面',
+    light: '造型轻盈纤薄、通透悬浮感与修长优雅的截面'
+  };
+  function buildQwenLivePrompt({ tier = 'balanced', style = 'studio', tendency = {}, brief = '', theme = '', rationalizeSummary = '', extra = '' } = {}) {
+    const mode = normalizeExploreStyle(style);
+    const subject = brief ? '产品方向为「' + brief + '」。' : '请将其作为一件完整的现代工业设计产品。';
+    const picked = tendencySelection(tendency);
+    const tendencyZh = Object.values(picked).map(id => tendencyZhMap[id]).filter(Boolean).join('；');
+    const styleDesc = mode === 'clay'
+      ? '最终呈现为高级工业设计雕塑感油泥白模影棚渲染图：通体采用细腻哑光暖灰油泥与局部微光中性金属细节，无多余杂色，纯粹突出三维体量、曲面张力、清晰分模线与柔和三点软箱布光，置于极简干净的浅灰无缝影棚背景中，带自然落地接触阴影。'
+      : mode === 'sketch'
+        ? '最终呈现为顶级工业设计师手绘概念草图：白纸底色，流畅自信的针管笔透视线稿配合轻盈通透的马克笔灰阶体块明暗与高光留白，几何圆弧与透视精准规范，无杂乱背景与多余物体，单一产品居中构图。'
+        : '最终呈现为照片级 KeyShot 工业设计三维影棚产品渲染图：真实的哑光/缎面/阳极氧化金属与玻璃等材质分区对比，精准利落的倒角、真实分件接缝与合理功能细节，柔和的三点影棚软箱高光与自然环境光遮蔽，置于极简干净的浅色无缝影棚背景中，带自然柔和的地面接触阴影，单一产品居中，画面极致锐利通透。';
+    const tierLead = {
+      strict: '将图1中的草图高保真转化为专业成品级画面。' + subject + '严格锁定图1中每一条结构轮廓、部件位置、比例关系与视角朝向，仅补充专业工业设计光影、材质质感与干净倒角，严禁改动原始轮廓线。',
+      tight: '将图1中的草图转化为专业成品级画面。' + subject + '严格保留图1的构图布局、部件位置与朝向视角，但彻底消除手绘抖动与歪斜轮廓，将所有外形修正为精准的工业几何曲面、正圆与对称比例。',
+      balanced: '以图1中的草图作为初始构图与造型创意参考（不要照描歪斜简陋的原始手绘线条），请重新设计并升维为一件专业、美观、可制造的工业设计作品。' + subject + '重构协调优雅的比例与立体三维透视，把简笔画部件转化为真实的工业结构、精准正圆与雕塑感曲面，补充合理的机械/功能细节。',
+      loose: '仅将图1中的草图作为最初的概念灵感来源，不要受限于原始简陋外形，请大胆进行工业设计造型发散，重新构思一个更具前瞻性与美学张力的全新产品设计方案。' + subject + '自由优化比例、轮廓语言、体块穿插与精致功能结构，同时保持单一主体与清晰的三维展示视角。'
+    }[exploreTier(tier).id];
+    const structureClause = rationalizeSummary ? rationalizeSummary : '';
+    const themeClause = theme ? '外观材质与风格补充要求：' + theme + '。' : '';
+    const tendencyClause = tendencyZh ? '形态语言倾向：' + tendencyZh + '。' : '';
+    const extraClause = extra ? extra : '';
+    return [tierLead, structureClause, tendencyClause, themeClause, extraClause, styleDesc].filter(Boolean).join('');
+  }
+  // 结合产品方向对可见手绘图层做几何合理化：仅当画布为纯手绘（无可见图片底图）时直接生成规范化参考图，
+  // 否则保留原图走光栅预处理，避免覆盖用户导入的参考照片。
+  async function rationalizeSource(assetLike, { brief = '', theme = '', tier = 'balanced', target = 'qwen', signal } = {}) {
+    const engine = window.WuyingSketchRationalize;
+    if (!engine || !assetLike?.layers?.length) return null;
+    const hasVisibleImage = assetLike.layers.some(l => l.visible !== false && (l.opacity ?? 1) > 0 && l.kind === 'image' && l.blobId);
+    if (hasVisibleImage) return null;
+    const width = clamp(Math.round(Number(assetLike.width) || 1024), 64, 4096);
+    const height = clamp(Math.round(Number(assetLike.height) || 768), 64, 4096);
+    const analysis = engine.rationalizeLayers(assetLike.layers, { width, height, brief, theme, tier });
+    if (!analysis.hasInk) return null;
+    signal?.throwIfAborted();
+    const canvas = engine.renderRationalizedCanvas(analysis, { width, height, tier, target, createCanvas: makeCanvas });
+    const blob = await toPng(canvas);
+    signal?.throwIfAborted();
+    return { ...analysis, blob };
   }
 
   // —— 第 2 阶段实时辅助：造型探索（P7）——
@@ -83,12 +231,81 @@
   // 但 denoise 太高又会把线条冲掉，所以三档取 .62 / .72 / .82 这个能兼顾的区间。
   // controlStrength：条件强度；denoise：重画力度；endPercent：ControlNet 何时松手。
   const exploreTiers = [
-    { id:'tight', label:'贴线', note:'线条全程锁住，形态几乎不变', controlStrength:.95, denoise:.62, endPercent:1 },
-    { id:'balanced', label:'推敲', note:'允许修顺线条、补结构', controlStrength:.88, denoise:.68, endPercent:.91 },
-    { id:'loose', label:'发散', note:'允许改比例与局部形态', controlStrength:.6, denoise:.82, endPercent:.6 }
+    { id:'tight', label:'贴线', note:'以草图轮廓为准，修顺线条与几何规范', controlStrength:.95, denoise:.62, endPercent:1,
+      directive:'Use the rough hand-drawn sketch as a structural reference. Straighten wobbly lines into clean geometric curves, proper symmetry, true circles, and crisp industrial design proportions while keeping the overall layout.' },
+    { id:'balanced', label:'推敲', note:'以草图为参考，按产品方向深化造型与结构', controlStrength:.88, denoise:.85, endPercent:.88,
+      directive:'Use the user sketch ONLY as a loose reference for overall composition and idea — do NOT trace its crooked or naive lines. Redesign and develop it into a professional industrial design concept based on the product direction: fix proportions, make wheels/circles true geometric forms, add coherent 3D perspective, clean parting lines, and realistic functional structure.' },
+    { id:'loose', label:'发散', note:'以草图为灵感，大胆发散新比例与形态语言', controlStrength:.58, denoise:.92, endPercent:.55,
+      directive:'Use the user sketch ONLY as loose conceptual inspiration — do NOT copy its crude outline. Boldly diverge and reimagine the silhouette, proportions, and structural language into a fresh, compelling industrial design proposal guided by the product direction, with refined surfaces and believable functional details.' }
+  ];
+  // P9 Vizcom 式保真度四档预设（忠实 100% / 贴线 75% / 推敲 50% / 发散 25%）；
+  // 原 exploreTiers 保持三档不变以向后兼容 P7 单测，exploreTier() 同时支持四档解析。
+  const strictTier = {
+    id: 'strict', label: '忠实', fidelity: 100,
+    note: 'Vizcom 100% 忠实：严格锁住每一条草图线条，仅补专业明暗、材质与光影',
+    controlStrength: 1, denoise: .48, endPercent: 1,
+    directive: 'Render strictly faithful to every single line and proportion of the user sketch. Lock exterior silhouettes, seams and part placement with zero shape drift; only add realistic industrial shading, clean surface transitions and subtle highlights.'
+  };
+  const fidelityPresets = [
+    strictTier,
+    { ...exploreTiers[0], fidelity: 75 },
+    { ...exploreTiers[1], fidelity: 50 },
+    { ...exploreTiers[2], fidelity: 25 }
   ];
   function exploreTier(id) {
+    if (id === 'strict') return strictTier;
     return exploreTiers.find(item => item.id === id) || exploreTiers[1];
+  }
+
+  // P9 笔画附近局部重绘保帧间稳定：计算新增笔触的归一化外扩包围盒，
+  // 若局部修改面积 < 45% 且处于高保真档（strict/tight），返回局部重绘矩形多边形以保护未改动区域像素不变。
+  function computeStrokeDirtyBounds(stroke, width = 1024, height = 768, pad = .14) {
+    const pts = Array.isArray(stroke?.points) ? stroke.points : [];
+    if (!pts.length) return null;
+    const w = Math.max(1, Number(width) || 1024), h = Math.max(1, Number(height) || 768);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const pt of pts) {
+      const rx = Number(pt?.x), ry = Number(pt?.y);
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) continue;
+      const nx = rx > 1.5 ? rx / w : rx;
+      const ny = ry > 1.5 ? ry / h : ry;
+      if (nx < minX) minX = nx;
+      if (ny < minY) minY = ny;
+      if (nx > maxX) maxX = nx;
+      if (ny > maxY) maxY = ny;
+    }
+    if (!Number.isFinite(minX)) return null;
+    const strokePad = Math.max(pad, ((Number(stroke.size) || 12) / Math.min(w, h)) * 2.5);
+    const x0 = clamp(minX - strokePad, 0, 1), y0 = clamp(minY - strokePad, 0, 1);
+    const x1 = clamp(maxX + strokePad, 0, 1), y1 = clamp(maxY + strokePad, 0, 1);
+    const bw = Math.max(.08, x1 - x0), bh = Math.max(.08, y1 - y0);
+    return {
+      x: x0, y: y0, width: Math.min(1 - x0, bw), height: Math.min(1 - y0, bh),
+      areaRatio: Math.min(1, bw * bh),
+      polygon: [
+        { x: x0, y: y0 },
+        { x: Math.min(1, x0 + bw), y: y0 },
+        { x: Math.min(1, x0 + bw), y: Math.min(1, y0 + bh) },
+        { x: x0, y: Math.min(1, y0 + bh) }
+      ]
+    };
+  }
+  function planSketchLocalStability(prevFrame, stroke, size = {}, { tier = 'balanced', maxAreaRatio = .45 } = {}) {
+    if (!prevFrame || !stroke) return { useLocal: false, reason: 'missing-input' };
+    if (tier !== 'strict' && tier !== 'tight') return { useLocal: false, reason: 'tier-global' };
+    const bounds = computeStrokeDirtyBounds(stroke, size.width, size.height);
+    if (!bounds || bounds.areaRatio > maxAreaRatio) {
+      return { useLocal: false, reason: bounds ? 'area-too-large' : 'empty-stroke', bounds };
+    }
+    const preset = exploreTier(tier);
+    return {
+      useLocal: true,
+      bounds,
+      polygon: bounds.polygon,
+      denoise: clamp(preset.denoise * .88, .32, .68),
+      controlStrength: preset.controlStrength,
+      feather: 12
+    };
   }
 
   // 造型倾向：三组对偶，各选一边；等价于 Vizcom Variate · Form 的形态倾向快捷词。
@@ -131,26 +348,37 @@
     return sketchStyle + (tendency ? ' Form tendency: ' + tendency + '.' : '');
   }
   // 一次算好某档探索的全部参数，界面与出图共用同一份数值，避免两边漂移。
+  const conceptLineStyle='Clean black and white industrial design line drawing on pure solid white background, technical ink line art, single centered product, crisp continuous black contours, accurate proportions and clear part seams, flat white fill, no shading, no grey fill, no texture, no scene';
+  const conceptLineNegative='photo, photograph, photorealistic, realistic, 3d render, shading, cast shadow, gray fill, grayscale gradient, hatching, crosshatching, colored areas, surface finish, metallic reflection, dark background, grey background, scenery, room, table, extra objects, multiple products, multiple views, grid, collage, text, signature, watermark, messy sketch, double lines, blurry lines, lowres, worst quality, deformed';
+  const lineOnlyTuning={
+    tight:{controlStrength:1.0,denoise:.56,endPercent:1.0},
+    balanced:{controlStrength:.92,denoise:.65,endPercent:.92},
+    loose:{controlStrength:.72,denoise:.76,endPercent:.72}
+  };
+
   function explorePlan(options) {
     const tier = exploreTier(options?.tier);
+    const tuned = options?.lineOnly ? (lineOnlyTuning[tier.id] || tier) : tier;
     return {
       id: tier.id,
       label: tier.label,
-      controlStrength: tier.controlStrength,
-      denoise: tier.denoise,
-      endPercent: tier.endPercent,
-      negative: sketchNegative,
-      style: sketchStyleDirective(options?.tendency)
+      directive: tier.directive || '',
+      controlStrength: tuned.controlStrength,
+      denoise: tuned.denoise,
+      endPercent: tuned.endPercent,
+      negative: options?.lineOnly ? conceptLineNegative : sketchNegative,
+      style: options?.lineOnly ? [conceptLineStyle,sketchTendencyDirective(options?.tendency)].filter(Boolean).join('. ') : sketchStyleDirective(options?.tendency)
     };
   }
 
-  // 把部件几何按指定方位/俯仰投影成结构线稿（白底 + 灰面 + 深色边），
-  // 作为「生成视角」的 ControlNet 条件图——输出严格来自现有造型数据。
+  // 把部件几何按指定方位/俯仰投影成结构线稿（白底 + 清晰明暗灰面 + 锐利轮廓边），
+  // 作为「生成视角」的控形与角度锁条件图——方位角取负号与 angle-sphere.js 3D 球体预览严格一致，
+  // 斜视角叠加轻度长焦透视缩放以明确前后景深，杜绝左右镜像和前后翻转。
   async function structureSketchBlob(parts, width, height, azimuth, elevation) {
     const model = window.WuyingShapeModel;
     if (!model || !Array.isArray(parts) || !parts.length || width < 16 || height < 16) return null;
     const list = model.normalizeParts ? model.normalizeParts(parts) : parts;
-    const az = (Number(azimuth) || 0) * Math.PI / 180, el = (Number(elevation) || 0) * Math.PI / 180;
+    const az = -(Number(azimuth) || 0) * Math.PI / 180, el = (Number(elevation) || 0) * Math.PI / 180;
     const boxes = list.map(part => model.outlineBounds(part));
     const depth = model.depthSpan(list);
     const cx = (Math.min(...boxes.map(b => b.x)) + Math.max(...boxes.map(b => b.x + b.width))) / 2;
@@ -168,16 +396,22 @@
     const context = canvas.getContext('2d');
     context.fillStyle = '#fff';
     context.fillRect(0, 0, canvas.width, canvas.height);
-    const scale = Math.min(canvas.width, canvas.height) * .42 / radius;
+    const scale = Math.min(canvas.width, canvas.height) * .40 / radius;
+    const oblique = Math.abs(Math.sin(az)) > 0.05 || (Math.abs(el) > 0.05 && Math.abs(el) < 1.45);
+    const fov = radius * 6.5;
+    const projectPt = p => {
+      const persp = oblique ? fov / Math.max(radius * 2, fov + p.d) : 1;
+      return [canvas.width / 2 + p.x * scale * persp, canvas.height / 2 + p.y * scale * persp];
+    };
     const depthOf = face => face.points.reduce((sum, p) => sum + p.d, 0) / face.points.length;
     for (const face of [...drawn].sort((a, b) => depthOf(b) - depthOf(a))) {
-      const points = face.points.map(p => [canvas.width / 2 + p.x * scale, canvas.height / 2 + p.y * scale]);
+      const points = face.points.map(projectPt);
       const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
       const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
-      const tone = Math.round(210 + 35 * face.shade);
-      context.globalAlpha = face.id === 'front' || face.id === 'back' ? 1 : .75;
-      context.fillStyle = 'rgb(' + tone + ',' + tone + ',' + (tone - 6) + ')';
-      context.strokeStyle = '#1d1d1f';
+      const tone = Math.round(182 + 64 * face.shade);
+      context.globalAlpha = 1;
+      context.fillStyle = 'rgb(' + tone + ',' + tone + ',' + Math.max(0, tone - 5) + ')';
+      context.strokeStyle = '#18181c';
       // 细长部件（表针、支柱）的描边按面尺寸收窄，避免结构图里变成实心黑块
       context.lineWidth = Math.min(Math.max(2, canvas.width / 300), Math.max(1.2, Math.min(w, h) * .35));
       context.lineJoin = 'round';
@@ -199,7 +433,7 @@
       const outline=front?.outlines?.[part.id] || geometry.outline(part);
       const inspected=window.WuyingSketchRules.inspect(outline);
       if(!inspected.ok) throw new Error('部件轮廓无法投影：'+part.name);
-      return {id:part.id,locked:asset.design?.locks?.[part.id]??part.locked??false,
+      return {id:part.id,name:part.name||part.id,locked:asset.design?.locks?.[part.id]??part.locked??false,
         outline,box:inspected.bounds,z:part.z,depth:part.depth};
     });
     return {revision:asset.draft.revision,parts};
@@ -263,7 +497,7 @@
       const padded = width !== frameWidth || height !== frameHeight;
       const x = Math.floor((frameWidth - width) / 2), y = Math.floor((frameHeight - height) / 2);
       const bounds = padded ? { x, y, width, height, frameWidth, frameHeight } : null;
-      const redraw=padded || (frameWidth!==modelWidth && (width!==bitmap.width || height!==bitmap.height));
+      const redraw=padded || width!==bitmap.width || height!==bitmap.height;
       if (!redraw && !controlsShape) return { image:source, bounds };
 
       const canvas = makeCanvas(frameWidth, frameHeight);
@@ -279,24 +513,31 @@
       const data = pixels.data;
       let hasColor = false;
       let left=width,right=-1,top=height,bottom=-1;
+      let contrastBoosted = false;
       for (let i = 0; i < data.length; i += 4) {
         const r = data[i], g = data[i + 1], b = data[i + 2];
         const chroma = Math.max(r, g, b) - Math.min(r, g, b);
         hasColor ||= chroma > 25;
-        const gray = Math.min(.299 * r + .587 * g + .114 * b, 255 - chroma);
+        let gray = Math.min(.299 * r + .587 * g + .114 * b, 255 - chroma);
         if(measureMargins && gray<235){
           const px=(i/4)%frameWidth-x,py=Math.floor(i/4/frameWidth)-y;
           left=Math.min(left,px);right=Math.max(right,px);
           top=Math.min(top,py);bottom=Math.max(bottom,py);
         }
+        // 草图线稿预处理：强化细笔迹对比度，避免缩放抗锯齿后 ControlNet 丢线。
+        if (measureMargins && !hasColor) {
+          const boosted = gray < 230 ? Math.max(0, Math.round(gray * .55)) : 255;
+          if (boosted !== Math.round(gray)) contrastBoosted = true;
+          gray = boosted;
+        }
         data[i] = data[i + 1] = data[i + 2] = gray;
       }
       const emptyEdges=[left/width,(width-1-right)/width,top/height,(height-1-bottom)/height];
       const margins=right>=0 && emptyEdges.some(value=>value>=.07)?emptyEdges:undefined;
-      if (!hasColor) return { image, bounds, margins };
+      if (!hasColor && !contrastBoosted) return { image, bounds, margins };
 
       context.putImageData(pixels, 0, 0);
-      return { image:await toPng(canvas), guide:image, bounds, margins };
+      return { image:await toPng(canvas), guide:hasColor ? image : undefined, bounds, margins };
     } finally { bitmap.close(); }
   }
 
@@ -323,8 +564,8 @@
     if (!bounds && !size && !margins && isPng(blob)) return blob;
     const bitmap = await createImageBitmap(blob);
     try {
-      const box = bounds || { x:0, y:0, width:modelWidth, height:modelHeight };
-      const sx = bitmap.width / (box.frameWidth || modelWidth), sy = bitmap.height / (box.frameHeight || modelHeight);
+      const box = bounds || { x:0, y:0, width:bitmap.width, height:bitmap.height, frameWidth:bitmap.width, frameHeight:bitmap.height };
+      const sx = bitmap.width / (box.frameWidth || bitmap.width), sy = bitmap.height / (box.frameHeight || bitmap.height);
       const width = Math.max(1, Math.round(box.width * sx));
       const height = Math.max(1, Math.round(box.height * sy));
       if(size && Math.abs(width/height-size.width/size.height)<.006){
@@ -477,13 +718,69 @@
     const lines = [];
     if (text) lines.push(mentions(text, references.length + 1));
     references.forEach(({ role }, i) => {
+      if (role === 'angle-guide') {
+        lines.push('Use image ' + (i + 2) + ' as the strict 3D camera-angle, pitch, facing orientation and perspective layout guide; match its exact camera viewpoint and silhouette projection while keeping the product design details from image 1.');
+        return;
+      }
       if(role.startsWith('ortho-')){lines.push('Use image '+(i+2)+' as the '+role.slice(6)+' orthographic geometry reference. Preserve its proportions and part layout.');return;}
       lines.push('Use image ' + (i + 2) + ' only as the ' + (cloudRoles[role] || cloudRoles.color) + '; do not copy its shape.');
     });
+    const clay=references.some(ref=>ref.role.startsWith('ortho-'));
     lines.push(kind === 'render'
-      ? 'Turn image 1, a product design sketch, into a realistic product rendering. Keep its outlines, proportions and viewpoint exactly.'
+      ? (clay?'Render the approved clay model in image 1 as a razor-sharp commercial product photograph. Strictly preserve its exact camera angle, projection, silhouette, proportions and part seams. Use the orthographic drawings for structural geometry only; maintain clean surface clarity and consistent industrial detailing.'
+        :'Turn image 1, a product design reference, into an ultra-sharp, realistic industrial product rendering. Strictly preserve its outlines, structural accuracy, proportions and viewpoint.')
       : intents[kind] + (regional ? ' Image 1 is a crop; keep its framing and edges.' : ' Edit image 1.'));
     return lines.join(' ');
+  }
+
+  async function resolveLocalQwenFallback(options, signal) {
+    const direct = String(options.qwenCheckpoint || options.fallbackCheckpoint || options.checkpoint || '').trim();
+    const endpoint = String(options.fallbackEndpoint || options.endpoint || 'http://127.0.0.1:8188').trim();
+    if (/^qwen[_ ]?image[_ ]?2\.?1/i.test(direct)) return { endpoint, checkpoint: direct };
+    if (!endpoint || !window.WuyingComfy?.testConnection) return null;
+    try {
+      const info = await window.WuyingComfy.testConnection(endpoint, { signal });
+      const found = Array.isArray(info?.qwen) ? info.qwen[0] : '';
+      return found ? { endpoint, checkpoint: found } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // P10 云端照片级交付图 + 本机 Qwen 自动回落：
+  // 优先走云端图像 API（RunningHub / 图片 API / Apilio）；用户主动取消直接抛出，
+  // 非取消类云端失败时自动检测并回落至本机 Qwen-Image-2.1（1024px / 16步）保障交付不断链。
+  async function deliverCloudWithQwenFallback({ runCloud, qwenPrompt, sourceImage, guideImage, size, options, signal, onStatus }) {
+    try {
+      return await runCloud();
+    } catch (cloudError) {
+      if (signal?.aborted || cloudError?.name === 'AbortError') throw cloudError;
+      if (options?.allowQwenFallback === false) throw cloudError;
+      const fallback = await resolveLocalQwenFallback(options || {}, signal);
+      if (!fallback || !window.WuyingComfy?.renderQwen) throw cloudError;
+      const reason = String(cloudError?.message || '云端接口不可用').slice(0, 80);
+      onStatus?.('云端出图失败（' + reason + '），已自动回落本机 Qwen 通道…');
+      const { blob } = await window.WuyingComfy.renderQwen({
+        endpoint: fallback.endpoint,
+        checkpoint: fallback.checkpoint,
+        prompt: qwenPrompt || qwenDirective,
+        negative: qwenNegative,
+        sourceImage,
+        ...(guideImage ? { guideImage } : {}),
+        resolution: qwenResolution(options?.resolution),
+        steps: 16,
+        seed: options?.seed,
+        slot: (options?.slot || 'p10-fallback') + '-qwen',
+        signal,
+        onStatus
+      });
+      signal?.throwIfAborted();
+      if (size) {
+        const got = await sizeOf(blob);
+        if (got.width !== size.width || got.height !== size.height) return fitTo(blob, size.width, size.height);
+      }
+      return blob;
+    }
   }
 
   async function generateCloud(options, editRegion) {
@@ -502,8 +799,22 @@
       // 选区外像素由本地合成保证不变，云端只负责选区内的内容。
       return mask.composite(prepared, await fitTo(patch, width, height), { feather:14 });
     }
-    onStatus?.(custom?'正在请求图片接口…':'正在上传 RunningHub 并排队…');
-    return render({ ...providerArgs,prompt,image:source,references,signal,size:options.size });
+    const qwenFallbackPrompt = kind === 'view'
+      ? buildQwenViewPrompt({ userPrompt: String(options.prompt || '').trim(), angle: options.viewAngle || null, hasStructureGuide: isPng(options.structureImage), isMold: !!options.isMold })
+      : [String(options.prompt || '').trim(), qwenDirective].filter(Boolean).join(' ');
+    return deliverCloudWithQwenFallback({
+      runCloud: () => {
+        onStatus?.(custom?'正在请求图片接口…':'正在上传 RunningHub 并排队…');
+        return render({ ...providerArgs,prompt,image:source,references,signal,size:options.size });
+      },
+      qwenPrompt: qwenFallbackPrompt,
+      sourceImage: source,
+      guideImage: kind === 'view' && isPng(options.structureImage) ? options.structureImage : undefined,
+      size: options.size,
+      options,
+      signal,
+      onStatus
+    });
   }
 
   // 模块 5：情境渲染。底图是不含笔触的照片，草图单独作控形；只重绘选区，选区外逐像素保留照片。
@@ -561,7 +872,7 @@
       width: Math.max(64, Math.floor(Number(size?.width || 1024) / 8) * 8),
       height: Math.max(64, Math.floor(Number(size?.height || 1024) / 8) * 8)
     };
-    const composed = await board.compose(scene, aligned, resolve);
+    const composed = await board.compose(scene, aligned, resolve, {exactMasks:!!liveTier});
     signal?.throwIfAborted();
 
     const prompt = board.scenePrompt(scene, options.prompt);
@@ -584,13 +895,138 @@
     });
     signal?.throwIfAborted();
 
+    // In live mode the mask also constrains composition after the VAE round trip.
+    const lockPreview=liveTier&&composed.cleanCutout;
+    const product=lockPreview?await board.mergeRegion(composed.image,lit.blob,composed.silhouetteMask||composed.productMask,aligned.width,aligned.height):lit.blob;
+    const studioPreview=liveTier&&(!scene.scene||scene.scene==='studio')&&!scene.prompt?.trim()&&!scene.props?.length;
+    if(studioPreview) return product;
+    signal?.throwIfAborted();
+
     // 第二段：产品外。这里可以放开重画背景，产品的边缘靠轮廓条件顶住。
     onStatus?.('正在重画场景环境…');
     const placed = await window.WuyingComfy.renderRegion({
-      ...common, sourceImage: lit.blob, maskImage: composed.sceneMask,
+      ...common, sourceImage: product, maskImage: composed.sceneMask,
       denoise: sceneDenoise, seed: samplingSeed + 1, slot: slot + '-scene', onStatus
     });
-    return placed.blob;
+    return lockPreview?board.mergeRegion(product,placed.blob,composed.sceneMask,aligned.width,aligned.height):placed.blob;
+  }
+
+  // Krea 式实时交互场景渲染：同时兼容 Qwen-Image-2.1 与 SD1.5。
+  // - Qwen-Image-2.1：直接把拼贴+手绘色块合图送进多模态图像编辑流，支持实时步进预览，
+  //   手绘红毯、橙色线条、人物简笔画、抠图家具都会实时转化为照片级实景。
+  // - SD1.5：有产品且无前景手绘遮盖时沿用两段分区去噪保形；自由手绘或无产品时走实时 img2img。
+  async function renderKreaScene(options) {
+    const board = window.WuyingSceneBoard;
+    if (!board) throw new Error('场景板模块未加载。');
+    const { scene, size, resolve, signal, onStatus, onPreview, checkpoint, endpoint, seed, controlnet, liveTier, slot } = options;
+    if (!checkpoint?.trim()) throw new Error('场景实时编辑需要先选基础模型。');
+    const state = board.normalizeScene(scene);
+    const isQwen = /^qwen[_ ]?image[_ ]?2\.?1/i.test(String(checkpoint));
+    const samplingSeed = Number.isInteger(seed) && seed >= 0 ? seed : crypto.getRandomValues(new Uint32Array(1))[0];
+    const baseW = Math.max(64, Number(size?.width || 1024));
+    const baseH = Math.max(64, Number(size?.height || 768));
+
+    // P10 实物渲染高清交付图（非实时 liveTier）：配了云端图像 API 时优先走云端，失败自动回落本机 Qwen。
+    const useCloudDelivery = !liveTier && (options.provider === 'runninghub' || (options.provider === 'imageapi' && options.apiProfile));
+    if (useCloudDelivery) {
+      const width = Math.max(256, Math.round(baseW / 16) * 16);
+      const height = Math.max(256, Math.round(baseH / 16) * 16);
+      onStatus?.('正在合成高清场景板…');
+      const composed = await board.compose(state, { width, height }, resolve, { exactMasks: false, masks: false });
+      signal?.throwIfAborted();
+      const cloudText = board.scenePrompt(state, options.prompt);
+      const qwenText = board.sceneQwenPrompt ? board.sceneQwenPrompt(state, options.prompt) : cloudText;
+      const custom = options.provider === 'imageapi', render = custom ? profileRender : cloudRender;
+      return deliverCloudWithQwenFallback({
+        runCloud: () => {
+          onStatus?.(custom ? '正在请求云端图片接口生成交付图…' : '正在上传 RunningHub 生成交付图…');
+          return render({
+            model: options.cloudModel, apiProfile: options.apiProfile, mode: options.mode || 'pro',
+            resolution: options.resolution || '1k', prompt: cloudText, image: composed.image, references: [], signal, size: { width, height }
+          });
+        },
+        qwenPrompt: qwenText,
+        sourceImage: composed.image,
+        size: { width, height },
+        options,
+        signal,
+        onStatus
+      });
+    }
+
+    if (isQwen) {
+      const liveCfg = liveTier ? qwenLiveConfig(liveTier) : { resolution: 1024, steps: 16 };
+      const maxSide = Math.max(256, Number(liveCfg.resolution) || 1024);
+      const scale = Math.min(1, maxSide / Math.max(baseW, baseH));
+      const width = Math.max(256, Math.round((baseW * scale) / 16) * 16);
+      const height = Math.max(256, Math.round((baseH * scale) / 16) * 16);
+      onStatus?.('正在合成实时画板…');
+      // Qwen 仅使用整图合成图，跳过冗余遮罩/轮廓膨胀与 3 次多余 PNG 编码，显著降低实时 CPU 与内存占用。
+      const composed = await board.compose(state, { width, height }, resolve, { exactMasks: false, masks: false });
+      signal?.throwIfAborted();
+      const prompt = board.sceneQwenPrompt ? board.sceneQwenPrompt(state, options.prompt) : board.scenePrompt(state, options.prompt);
+      onStatus?.(liveTier ? 'Qwen 实时合成实景…' : 'Qwen 正在渲染高清实景…');
+      const result = await window.WuyingComfy.renderQwen({
+        endpoint,
+        checkpoint,
+        prompt,
+        negative: qwenNegative,
+        images: { image_1: composed.image },
+        resolution: maxSide,
+        width,
+        height,
+        steps: Number(liveCfg.steps) || 10,
+        cfg: 2.5,
+        seed: samplingSeed,
+        slot: slot || 'krea-scene',
+        cancelPending: !!liveTier,
+        signal,
+        onStatus,
+        onPreview
+      });
+      return result.blob;
+    }
+
+    const hasFrontStrokes = state.strokes.some(s => !s.erase && (s.layer || 'front') === 'front');
+    if (state.product && !hasFrontStrokes) {
+      return renderSceneBoard({
+        ...options,
+        scene: state,
+        sceneDenoise: clamp(state.strength, .45, .9)
+      });
+    }
+
+    const aligned = {
+      width: Math.max(64, Math.floor(baseW / 8) * 8),
+      height: Math.max(64, Math.floor(baseH / 8) * 8)
+    };
+    onStatus?.('正在合成实时画板…');
+    const composed = await board.compose(state, aligned, resolve, { exactMasks: false, masks: false });
+    signal?.throwIfAborted();
+    const prompt = board.scenePrompt(state, options.prompt);
+    const denoiseOverride = clamp(state.strength, .42, .88);
+    onStatus?.(liveTier ? '正在实时渲染实景…' : '正在生成高清实景…');
+    const { blob } = await window.WuyingComfy.renderLive({
+      endpoint,
+      checkpoint,
+      prompt,
+      negative: board.sceneNegative,
+      input: 'image',
+      quality: liveTier ? 'live' : 'final',
+      sourceImage: composed.image,
+      controlnet: controlnet || '',
+      strength: clamp(1 - denoiseOverride * .65, .25, .75),
+      denoiseOverride,
+      latentWidth: aligned.width,
+      latentHeight: aligned.height,
+      tier: liveTier || 'quality',
+      seed: samplingSeed,
+      slot: slot || 'krea-scene',
+      signal,
+      onStatus,
+      onPreview
+    });
+    return blob;
   }
 
   // 重绘后 VAE 往返会让背景整体偏色，在选区边缘留下方框。取裁切图四周 6% 宽的边带，
@@ -687,10 +1123,21 @@
     };
     if (options.provider === 'runninghub' || options.provider === 'imageapi') {
       const custom = options.provider === 'imageapi', render = custom ? profileRender : cloudRender;
-      onStatus?.(custom ? '正在请求图片接口…' : '正在上传 RunningHub 并排队…');
       const prompt = cloudPrompt('studio', String(options.prompt || '').trim(), [], false);
-      return fit(await render({ model:options.cloudModel, apiProfile:options.apiProfile, mode:options.mode, resolution:options.resolution,
-        prompt, image, references:[], signal, size }));
+      const qwenFallbackPrompt = [String(options.prompt || '').trim(), intents.studio, qwenDirective].filter(Boolean).join(' ');
+      return fit(await deliverCloudWithQwenFallback({
+        runCloud: () => {
+          onStatus?.(custom ? '正在请求图片接口…' : '正在上传 RunningHub 并排队…');
+          return render({ model:options.cloudModel, apiProfile:options.apiProfile, mode:options.mode, resolution:options.resolution,
+            prompt, image, references:[], signal, size });
+        },
+        qwenPrompt: qwenFallbackPrompt,
+        sourceImage: image,
+        size,
+        options,
+        signal,
+        onStatus
+      }));
     }
     const prompt = [String(options.prompt || '').trim(), intents.studio].filter(Boolean).join(' ');
     const negative = 'lowres, worst quality, low quality, jpeg artifacts, blurry, out of focus, watermark, unwanted text, duplicate objects, clutter, deformed, oversaturated, sketch lines';
@@ -837,7 +1284,12 @@
     if (options.provider === 'runninghub' || options.provider === 'imageapi') {
       const regional = kind === 'modify' && !!selection?.length;
       if (regional && !window.WuyingImageSelection.enough(selection)) throw new Error('请选择一块有效区域。');
-      return generateCloud(options, regional);
+      const cloudRefs = kind === 'view' && isPng(options.structureImage)
+        ? [{ blob: options.structureImage, role: 'angle-guide' }, ...(options.references || [])]
+        : (options.references || []);
+      const cloudExtra = kind === 'view' && options.viewAngle ? cameraAnglePrompt(options.viewAngle, { lang: 'en' }) : '';
+      const mergedPrompt = [String(options.prompt || '').trim(), cloudExtra, kind === 'view' && isPng(options.structureImage) ? geometryLockPrompt : ''].filter(Boolean).join(' ');
+      return generateCloud({ ...options, references: cloudRefs, prompt: mergedPrompt }, regional);
     }
     // Single-image local models receive one conditioning sheet. Return only the primary camera panel.
     if(options.references?.some(ref=>ref.role.startsWith('ortho-'))){
@@ -880,50 +1332,78 @@
     }));
     // 造型探索：风格底词 + 倾向词追加在用户描述之后，意图换成「找形」而非「出成品」。
     const plan = options.explore && typeof options.explore === 'object' ? explorePlan(options.explore) : null;
+    const exploreStyle = options.explore?.style ? normalizeExploreStyle(options.explore.style) : null;
+    const sdStyleOverride = plan && !options.explore?.lineOnly && exploreStyle === 'studio'
+      ? 'Photorealistic industrial design 3D studio product render, KeyShot lighting, single centered product on seamless light neutral studio background, crisp chamfered edges, clean panel seams, subtle matte and satin metallic materials, soft three-point softbox lighting, ambient occlusion, soft contact shadow.'
+      : plan && !options.explore?.lineOnly && exploreStyle === 'clay'
+        ? 'Sculpted matte warm-grey industrial design clay model in a clean light neutral studio, single centered product, crisp edges and clean panel seams, soft three-point softbox lighting, subtle ambient occlusion, soft contact shadow, no color, no scene.'
+        : null;
     const intent = plan && (kind === 'render' || kind === 'instant')
-      ? 'Explore the form of the sketched product. Keep it readable as the same product category; define volume and value, not materials.'
+      ? options.explore.lineOnly ? 'Explore proportions, component shapes and silhouette. Keep a readable product category and show the idea in linework.' : 'Explore the form of the sketched product. Keep it readable as the same product category; define volume and value, not materials.'
       : intents[kind];
     // 造型探索把风格底词放在最前：CLIP 只有 77 token，开头的词权重最高，
     // 风格写在用户描述之后经常被挤掉（分了块也可能整块被稀释）。
+    const planStyleLead = sdStyleOverride
+      ? [sdStyleOverride, sketchTendencyDirective(options.explore?.tendency)].filter(Boolean).join(' ')
+      : plan?.style;
     const prompt = (plan
-      ? [plan.style, String(options.prompt || '').trim(), ...refPrompts, intent]
+      ? [planStyleLead, String(options.prompt || '').trim(), plan.directive, ...refPrompts, intent]
       : [String(options.prompt || '').trim(), ...refPrompts, intent]).filter(Boolean).join(' ');
     const shared = { endpoint, checkpoint, prompt, seed, slot, signal, onStatus };
     signal?.throwIfAborted();
 
-    // 结构锁定视角：请求带了按造型数据投影的结构线稿时，几何一律以它为准。
-    // 云端通道同样把结构线稿作为 img2img 源图，禁止脱离现有造型自由发挥。
+    // 结构锁定视角：请求带了按造型数据投影的结构线稿时，几何与机位一律以它为准；如有锁定部件材质冻结则一并注入。
     const structureLocked = kind === 'view' && isPng(options.structureImage);
-    const finalPrompt = structureLocked ? [prompt, geometryLockPrompt].filter(Boolean).join(' ') : prompt;
+    const exactAngleEn = kind === 'view' && options.viewAngle ? cameraAnglePrompt(options.viewAngle, { lang: 'en' }) : '';
+    const lockedEn = String(options.lockedDirectiveEn || '').trim();
+    const lockedZh = String(options.lockedDirectiveZh || '').trim();
+    const finalPrompt = [prompt, exactAngleEn, lockedEn, structureLocked ? geometryLockPrompt : ''].filter(Boolean).join(' ');
 
-    // Qwen-Image-2.1 通道：整图与实时预览共用同一条链路（分体式 diffusion 不能走 SD 实时工作流）。
-    // 参考图已正确接线后，造型、部件与画面比例都跟着参考图走，不再出现「随便出一个产品」。
+    // Qwen-Image-2.1 通道：整图、视角旋转与实时预览共用同一条链路。
+    // 视角旋转（kind==='view'）：
+    //   - 绝不追加「保持原视角不变」的 qwenDirective（避免与旋转角度互相抵消）；
+    //   - 有三维角度投影图（structureImage）时双图输入：图1=产品外观细节，图2=角度球精确3D投影，兼顾细节一致与角度零偏差；
+    //   - 无结构图时用中文球面坐标精确相机指令驱动 Qwen3-VL 严格绕主体旋转。
     const qwenModel = /^qwen[_ ]?image[_ ]?2\.?1/i.test(String(checkpoint || ''));
     if (qwenModel) {
       if (editRegion) throw new Error('选区重绘请换 SD1.5 模型；Qwen-Image-2.1 支持整图渲染与改稿。');
       signal?.throwIfAborted();
-      const reference = structureLocked ? options.structureImage : source;
-      // 实时预览按档位压分辨率换响应；出图按目标尺寸取 1k/1.5k，8G 显存下上限 1024。
-      const resolution = options.live
-        ? ({ speed: 512, balanced: 576, quality: 640 }[options.liveTier] || 576)
-        : qwenResolution(options.resolution);
+      const rawReference = structureLocked ? source : source;
+      const reference = !structureLocked && plan && options.live && options.explore?.softCondition !== false && !options.preRationalized
+        ? await prepareQwenSketch(rawReference, plan.id, signal)
+        : rawReference;
+      const guideImage = structureLocked ? options.structureImage : undefined;
+      const liveCfg = options.live ? qwenLiveConfig(options.liveTier, !!options.candidate) : null;
+      const resolution = liveCfg ? liveCfg.resolution : qwenResolution(options.resolution);
+      const qwenSteps = liveCfg ? liveCfg.steps : (kind === 'view' || kind === 'studio' || kind === 'render' ? 16 : 14);
+      const qwenViewPrompt = kind === 'view'
+        ? buildQwenViewPrompt({
+          userPrompt: [String(options.prompt || '').trim(), lockedZh].filter(Boolean).join(' '),
+          angle: options.viewAngle || null,
+          hasStructureGuide: !!guideImage,
+          isMold: !!options.isMold
+        })
+        : '';
       const { blob } = await comfy.renderQwen({
         ...shared,
-        // 造型探索时不能带产品摄影脚手架——那一套会直接把草图推成照片级成品，
-        // 与「草图阶段只找形」的定位相反。风格底词已经写进 prompt。
-        prompt: [finalPrompt, (plan || options.live) ? '' : qwenDirective].filter(Boolean).join(' '),
+        prompt: options.qwenPrompt || qwenViewPrompt || [finalPrompt, (plan || options.live) ? '' : qwenDirective].filter(Boolean).join(' '),
         negative: plan ? plan.negative : qwenNegative,
         sourceImage: reference,
+        ...(guideImage ? { guideImage } : {}),
         resolution,
-        // 出图多给 4 步（Turbo 默认 8 步，12 步边缘与材质过渡明显更干净）；实时帧仍用 8 步保响应。
-        steps: options.live ? 8 : 12,
+        steps: qwenSteps,
+        onPreview: options.live ? options.onPreview : undefined,
         cancelPending: !!options.live
       });
       signal?.throwIfAborted();
       const size = options.size;
       if (size) {
         const got = await sizeOf(blob);
-        if (got.width !== size.width || got.height !== size.height) return fitTo(blob, size.width, size.height);
+        // 实时帧比例一致时直接返回原生 PNG，避免二次 canvas 缩放引入模糊和色带（P3）
+        const sameAspect = Math.abs((got.width / got.height) - (size.width / size.height)) < .025;
+        if (!(options.live && sameAspect) && (got.width !== size.width || got.height !== size.height)) {
+          return fitTo(blob, size.width, size.height);
+        }
       }
       return blob;
     }
@@ -951,8 +1431,9 @@
     onStatus?.(structureLocked ? '正在按造型结构锁定视角…' : '正在准备源图…');
     const sketch = !options.moldSheet&&(kind === 'render' || kind === 'instant' || structureLocked);
     let controlnet = sketch ? String(options.controlnet || '').trim() : '';
-    // 结构锁定的条件图是造型投影线稿；没配 ControlNet 时自动挑一个 scribble/lineart
-    if (structureLocked && !controlnet && !sharedControlnetCache) {
+    // 结构锁定或实时造型探索没配 ControlNet 时，自动挑一个 scribble/lineart，避免退化成无控形裸图生图
+    const needAutoControl = structureLocked || !!(plan && sketch);
+    if (needAutoControl && !controlnet && !sharedControlnetCache) {
       try {
         const base = String(endpoint || 'http://127.0.0.1:8188').replace(/\/+$/, '');
         const data = await (await fetch(base + '/object_info/ControlNetLoader', { signal })).json();
@@ -960,23 +1441,25 @@
         sharedControlnetCache = names.find(name => /scribble|lineart|line[_-]art/i.test(name)) || names[0] || '';
       } catch { sharedControlnetCache = ''; }
     }
-    if (structureLocked && !controlnet) controlnet = sharedControlnetCache;
-    // 结构锁定时几何以投影线稿为准：条件图换成结构线稿（草图只作背景参考不再控形）
-    const conditionSource = structureLocked ? options.structureImage : source;
+    if (needAutoControl && !controlnet) controlnet = sharedControlnetCache;
+    // 结构锁定时：若选用 Depth ControlNet 且带深度图则喂深度图，否则喂三维结构投影线稿。
+    const useDepthGuide = structureLocked && /depth/i.test(controlnet) && isPng(options.depthImage);
+    const conditionSource = useDepthGuide ? options.depthImage : (structureLocked ? options.structureImage : source);
+    const frame=modelFrameFor(options.size);
     const tier=['speed','balanced','quality'].includes(options.liveTier)?options.liveTier:'balanced';
     const latentScale=tier==='speed'?.5:tier==='quality'?.75:.625;
-    const latentWidth=Math.round(modelWidth*latentScale/8)*8, latentHeight=Math.round(modelHeight*latentScale/8)*8;
+    const latentWidth=Math.max(64,Math.round(frame.width*latentScale/8)*8), latentHeight=Math.max(64,Math.round(frame.height*latentScale/8)*8);
     const nativeSketch=!!(plan && options.live && sketch);
     const { image, guide, bounds, margins } = await alignedInput(conditionSource, !!controlnet, signal,
-      nativeSketch?latentWidth:modelWidth,nativeSketch?latentHeight:modelHeight,nativeSketch && plan.id!=='loose');
+      nativeSketch?latentWidth:frame.width,nativeSketch?latentHeight:frame.height,nativeSketch && plan.id!=='loose');
     signal?.throwIfAborted();
     let strength = amount;
     let endPercent;
     let controlStrength;
     let denoiseOverride=options.moldSheet ? .28 : undefined;
     if (structureLocked) {
-      // 视角生成必须贴合造型：ControlNet 全程控制（strength ≥ .8，end_percent = 1）
-      strength = Math.max(amount, .82);
+      // 视角生成必须贴合角度球投影结构：ControlNet 全程强控（strength ≥ .88，end_percent = 1）
+      strength = Math.max(amount, .88);
       endPercent = 1;
     } else if (plan && sketch) {
       // 造型探索：三档直接给 ControlNet 强度、重画力度和控制截断点，
@@ -998,13 +1481,13 @@
       strength = maximum - (maximum - minimum) * (amount - .25) / .7;
     }
     const sharedWithPrompt = structureLocked ? { ...shared, prompt: finalPrompt } : shared;
-    // 实时分辨率跟随档位：始终是 1280×1024 的等比缩放并 8 对齐，裁切坐标系不变。
+    // 实时与最终分辨率跟随画布比例（等比缩放并 8 对齐），裁切坐标系不变。
     const { blob } = await comfy.renderLive({ ...sharedWithPrompt, input:sketch ? 'sketch' : 'image',
       quality:options.live?'live':options.preview?'preview':'final', sourceImage:image, colorGuideImage:guide, controlnet, strength,
       ...(controlStrength !== undefined ? { controlStrength } : {}),
       ...(denoiseOverride !== undefined ? { denoiseOverride } : {}),
       ...(endPercent !== undefined ? { endPercent } : {}),
-      latentWidth,latentHeight,tier,sketchPreview:nativeSketch,
+      latentWidth,latentHeight,finalWidth:frame.width,finalHeight:frame.height,tier,sketchPreview:nativeSketch,
       onPreview:nativeSketch?options.onPreview:undefined,
       negative:plan ? plan.negative
         : 'lowres, worst quality, low quality, jpeg artifacts, blurry, out of focus, watermark, unwanted text, duplicate objects, clutter, bad anatomy, deformed, oversaturated'
@@ -1040,8 +1523,33 @@
     return direction + ' Keep the sketched product as the fixed main subject: preserve its product category, silhouette, proportions, parts and camera angle. Apply this direction only to styling, materials, colors, lighting and scene context; never change the product structure.';
   }
 
-  window.WuyingWorkspaceRender = { generate, cloudPrompt, detailBox, looksLikeSketch, imagePalette, createLatestPreview, liveSnapshot, themeDirective, influenceMapping,
-    canonicalViewAngles, resolveViewAngle, structureSketchBlob, orthoSnapshot, orthographicDrawing, qwenResolution, qwenDirective, qwenNegative,
-    renderSceneBoard, sceneBoardDefaults,
-    exploreTiers, exploreTier, exploreTendencies, tendencySelection, sketchTendencyDirective, sketchStyleDirective, sketchNegative, explorePlan };
+  // 根据画布宽高计算 8 对齐的模型工作帧，保持约 1280×1024 像素预算；缺省返回 1280×1024。
+  function modelFrameFor(size) {
+    const w = Number(size?.width), h = Number(size?.height);
+    if (!(Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0)) return { width: modelWidth, height: modelHeight };
+    const maxLong = 2048;
+    const minRatio = 64 / maxLong, maxRatio = maxLong / 64;
+    const norm = Math.max(w, h);
+    const nw = w / norm, nh = h / norm;
+    const rawRatio = nh === 0 ? maxRatio : nw === 0 ? minRatio : nw / nh;
+    const ratio = Math.min(maxRatio, Math.max(minRatio, rawRatio));
+    const area = modelWidth * modelHeight;
+    let rawW = Math.sqrt(area * ratio);
+    let rawH = Math.sqrt(area / ratio);
+    if (Math.max(rawW, rawH) > maxLong) {
+      const cap = maxLong / Math.max(rawW, rawH);
+      rawW *= cap;
+      rawH *= cap;
+    }
+    const align8 = v => Math.max(64, Math.round(v / 8) * 8);
+    return { width: align8(rawW), height: align8(rawH) };
+  }
+
+  const api = { generate, cloudPrompt, deliverCloudWithQwenFallback, detailBox, looksLikeSketch, imagePalette, createLatestPreview, liveSnapshot, themeDirective, influenceMapping, modelFrameFor,
+    canonicalViewAngles, resolveViewAngle, cameraAnglePrompt, buildQwenViewPrompt, structureSketchBlob, orthoSnapshot, orthographicDrawing, qwenResolution, qwenDirective, qwenNegative,
+    renderSceneBoard, renderKreaScene, sceneBoardDefaults,
+    exploreTiers, fidelityPresets, exploreTier, computeStrokeDirtyBounds, planSketchLocalStability, exploreTendencies, tendencySelection, sketchTendencyDirective, sketchStyleDirective, sketchNegative, explorePlan,
+    qwenLiveConfig, prepareQwenSketch, buildQwenLivePrompt, normalizeExploreStyle, rationalizeSource };
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (typeof window !== 'undefined') window.WuyingWorkspaceRender = api;
 })();

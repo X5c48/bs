@@ -1,4 +1,8 @@
-(() => {
+(function (root, factory) {
+  const api = factory(root);
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.WuyingWorkspaceComposite = api;
+})(globalThis, function (root) {
   'use strict';
   const clamp = (n,min,max) => Math.min(max,Math.max(min,n));
   const blendModes={
@@ -34,7 +38,7 @@
     ctx.fillStyle='#f7f7f8';
     ctx.strokeStyle='#272833';
     for(const part of draft.parts||[]){
-      const points=window.WuyingShapeModel.polygon(part);
+      const points=root.WuyingShapeModel.polygon(part);
       if(!points.length) continue;
       ctx.beginPath();
       ctx.moveTo(points[0].x,points[0].y);
@@ -45,14 +49,15 @@
     }
   }
 
-  async function draw(asset, store, target) {
+  async function draw(asset, store, target, options = {}) {
     const width = clamp(Math.round(Number(asset.width)||1024),1,4096);
     const height = clamp(Math.round(Number(asset.height)||768),1,4096);
     const flat = document.createElement('canvas');
     flat.width=width; flat.height=height;
     const ctx = flat.getContext('2d');
     if(!isTransparent(asset)){ctx.fillStyle='#fff';ctx.fillRect(0,0,width,height);}
-    if(asset.draft) drawDraft(ctx,asset.draft,width,height);
+    const includeDraft = options.includeDraft ?? (asset.flow?.stage !== 'sketch');
+    if(asset.draft && includeDraft) drawDraft(ctx,asset.draft,width,height);
     const images = new Map();
     try {
       for (const layer of asset.layers || []) {
@@ -82,10 +87,10 @@
     } finally {for (const bitmap of images.values()) bitmap.close();}
   }
 
-  async function toPng(asset,store) {
+  async function toPng(asset,store,options) {
     const canvas=document.createElement('canvas');
-    await draw(asset,store,canvas);
+    await draw(asset,store,canvas,options);
     return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('无法导出当前图层。')),'image/png'));
   }
-  window.WuyingWorkspaceComposite={draw,toPng,drawInk,blendModes,normalizeBlend,isTransparent};
-})();
+  return {draw,toPng,drawInk,blendModes,normalizeBlend,isTransparent};
+});

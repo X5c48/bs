@@ -35,11 +35,11 @@ test('native upscale uses the ComfyArt model when available and exact Lanczos ta
 
 test('native cutout uses the BiRefNet alpha graph and explains missing model before upload', async t=>{
   const {runImageTool}=require('./dist/comfy.js');
-  let installed=false, reachedPrompt=false;
+  let installed=false, reachedPrompt=false, modern=false;
   t.mock.method(global,'fetch',async (url,init)=>{
     const {pathname}=new URL(url);
     if(pathname==='/object_info/LoadBackgroundRemovalModel'){
-      return Response.json({LoadBackgroundRemovalModel:{input:{required:{bg_removal_name:[installed?['birefnet.safetensors']:[]]}}}});
+      return Response.json({LoadBackgroundRemovalModel:{input:{required:{bg_removal_name:modern?['COMBO',{options:['birefnet.safetensors']}]:[installed?['birefnet.safetensors']:[]]}}}});
     }
     if(pathname==='/upload/image') return Response.json({name:'lamp.png',type:'temp'});
     if(pathname==='/prompt'){
@@ -57,6 +57,10 @@ test('native cutout uses the BiRefNet alpha graph and explains missing model bef
   await assert.rejects(runImageTool(request),/BiRefNet/);
   assert.equal(reachedPrompt,false);
   installed=true;
+  assert.equal((await runImageTool(request)).blob.type,'image/png');
+  assert.equal(reachedPrompt,true);
+  modern=true;
+  reachedPrompt=false;
   assert.equal((await runImageTool(request)).blob.type,'image/png');
   assert.equal(reachedPrompt,true);
 });
@@ -743,4 +747,20 @@ test('qwenSigmas：默认 8 步曲线不变，12 步按原曲线插值且末步�
   for (let i = 1; i < values.length; i++) assert.ok(values[i] <= values[i - 1], 'sigma 必须单调下降');
   // 非法步数回落到默认曲线
   assert.equal(qwenWorkflow({ checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors', prompt:'x', steps:2 })['9'].inputs.sigmas.split(',').length, 9);
+});
+
+test('Qwen-Image-2.1 双图参考：产品原图接 image_1，角度球三维结构投影接 image_2', () => {
+  const { qwenWorkflow } = require('./dist/comfy.js');
+  const graph = qwenWorkflow({
+    checkpoint: 'qwen_image_2.1_turbo_int8_convrot.safetensors',
+    prompt: 'strict view match',
+    reference: 'product.png [temp]',
+    reference2: 'angle-guide.png [temp]',
+    steps: 16
+  });
+  assert.equal(graph['14'].inputs.image, 'product.png [temp]');
+  assert.equal(graph['15'].inputs.image, 'angle-guide.png [temp]');
+  assert.deepEqual(graph['5'].inputs['images.image_1'], ['14', 0]);
+  assert.deepEqual(graph['5'].inputs['images.image_2'], ['15', 0]);
+  assert.equal(graph['9'].inputs.sigmas.split(',').length, 17);
 });

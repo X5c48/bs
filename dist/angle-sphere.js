@@ -40,6 +40,58 @@
     return { azimuth: az, elevation: el };
   }
 
+  // 将球面精确坐标（azimuth 0–360°、elevation -85–+85°）翻译为无歧义的相机方位、主体朝向与透视指令。
+  // 约定与球体 3D 预览及 structureSketchBlob 完全一致：
+  //   azimuth 0° = 正视；+45° = 相机向右前旋转 45°（看到正面与右侧面，主体前端朝画面左下方）；
+  //   azimuth 90° = 右侧正视（主体朝左）；180° = 后视；270° = 左侧正视（主体朝右）；315° = 左前；
+  //   elevation > 0° = 高机位俯拍（可见顶面）；0° = 严格平视；< 0° = 低机位仰拍（可见底面）。
+  function describeCameraAngle(azimuth, elevation, { lang = 'zh' } = {}) {
+    const az = Math.round(wrapAngle(azimuth));
+    const el = clampEl(elevation);
+    const signedAz = az > 180 ? az - 360 : az; // -180..+180，正值=相机偏右，负值=相机偏左
+    const absAz = Math.abs(signedAz);
+    const absEl = Math.abs(el);
+    if (lang === 'en') {
+      let horiz;
+      if (absAz <= 8) horiz = 'straight-on front view (azimuth 0 deg), camera directly in front of the product, symmetrical front face';
+      else if (absAz >= 172) horiz = 'straight-on rear view (azimuth 180 deg), camera directly behind the product facing its back';
+      else if (signedAz > 0 && absAz < 78) horiz = `front-right three-quarter view (camera orbited ${absAz} deg to the viewer's right of front, azimuth ${az} deg), showing both the front face and the right flank, with the product front angled toward the lower-left of the frame (do NOT mirror to the left side)`;
+      else if (signedAz > 0 && absAz <= 102) horiz = `pure right-side profile view (camera at azimuth ${az} deg on the viewer's right), showing the full right profile with the product facing left`;
+      else if (signedAz > 0) horiz = `rear-right three-quarter view (camera orbited ${az} deg to the rear-right), showing the back and right flank of the product`;
+      else if (absAz < 78) horiz = `front-left three-quarter view (camera orbited ${absAz} deg to the viewer's left of front, azimuth ${az} deg), showing both the front face and the left flank, with the product front angled toward the lower-right of the frame (do NOT mirror to the right side)`;
+      else if (absAz <= 102) horiz = `pure left-side profile view (camera at azimuth ${az} deg on the viewer's left), showing the full left profile with the product facing right`;
+      else horiz = `rear-left three-quarter view (camera orbited to azimuth ${az} deg on the rear-left), showing the back and left flank of the product`;
+
+      let pitch;
+      if (absEl <= 6) pitch = 'strictly eye-level camera (elevation 0 deg), horizontal camera axis, zero upward or downward tilt';
+      else if (el >= 65) pitch = `direct high overhead top-down view (camera elevated +${el} deg looking steeply down onto the top plane)`;
+      else if (el > 6) pitch = `elevated high-angle camera (elevation +${el} deg above eye level looking downward), clearly revealing the top surfaces with realistic downward perspective convergence`;
+      else if (el <= -65) pitch = `direct low underside view (camera at elevation ${el} deg looking steeply upward at the bottom surface without inverting the subject)`;
+      else pitch = `low-angle camera (elevation ${el} deg below eye level looking upward), revealing lower surfaces with natural upward perspective`;
+
+      return `Strict camera match — ${horiz}; ${pitch}. Exact spherical coordinates: azimuth ${az} deg, elevation ${el >= 0 ? '+' + el : el} deg, zero camera roll, consistent 70mm industrial studio lens perspective and ground plane.`;
+    }
+
+    let horizZh;
+    if (absAz <= 8) horizZh = '正视机位（水平方位 0°），相机正对产品正面居中拍摄，左右严格对称';
+    else if (absAz >= 172) horizZh = '后视机位（水平方位 180°），相机位于产品正后方，完整展示产品背面结构';
+    else if (signedAz > 0 && absAz < 78) horizZh = `右前视角（相机向右水平旋转 ${absAz}°，方位角 ${az}°），同时展示产品正面与右侧面，产品前端朝向画面左下方，严禁左右镜像翻转`;
+    else if (signedAz > 0 && absAz <= 102) horizZh = `右侧正侧视（水平方位 ${az}°），垂直展示产品完整右侧轮廓，产品前端朝左`;
+    else if (signedAz > 0) horizZh = `右后视角（相机绕至右后方，水平方位 ${az}°），展示产品背面与右侧面`;
+    else if (absAz < 78) horizZh = `左前视角（相机向左水平旋转 ${absAz}°，方位角 ${az}°），同时展示产品正面与左侧面，产品前端朝向画面右下方，严禁左右镜像翻转`;
+    else if (absAz <= 102) horizZh = `左侧正侧视（水平方位 ${az}°），垂直展示产品完整左侧轮廓，产品前端朝右`;
+    else horizZh = `左后视角（相机绕至左后方，水平方位 ${az}°），展示产品背面与左侧面`;
+
+    let pitchZh;
+    if (absEl <= 6) pitchZh = '严格平视高度（俯仰角 0°），视平线水平无俯仰倾斜';
+    else if (el >= 65) pitchZh = `高空正俯拍视角（俯仰角 +${el}°），近乎垂直向下俯视产品顶面布局`;
+    else if (el > 6) pitchZh = `高机位俯拍视角（俯仰角 +${el}° 向下俯视），清晰展现产品顶面与上方结构，呈现自然真实的俯视透视汇聚`;
+    else if (el <= -65) pitchZh = `正仰拍底视视角（俯仰角 ${el}°），由正下方垂直向上观察产品底面且不倒置主体`;
+    else pitchZh = `低机位仰拍视角（俯仰角 ${el}° 向上仰视），展现产品下部轮廓与仰视透视张力`;
+
+    return `严格匹配指定相机机位（水平 ${az}°、俯仰 ${el >= 0 ? '+' + el : el}°）：${horizZh}；${pitchZh}。机身零滚转倾斜，采用专业 70mm 工业产品摄影透视与稳定地面透视关系，主体朝向、旋转角度与俯仰关系必须与目标角度完全一致。`;
+  }
+
   // 球面正交投影：把手 x = cx + R·cos(el)·sin(az)，y = cy − R·sin(el)。
   // 正视（az 0）与后视（az 180）投影都落在圆心，用朝向深度区分把手大小。
   function handlePoint(azimuth, elevation, size) {
@@ -163,5 +215,5 @@
     return { root: svg, read, set };
   }
 
-  window.WuyingAngleSphere = { create, mapToView, normalize, handlePoint, facing, directions, elevationBands };
+  window.WuyingAngleSphere = { create, mapToView, normalize, handlePoint, facing, describeCameraAngle, directions, elevationBands };
 })();

@@ -83,7 +83,8 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     }));
     check('微调页出现「规整化」区块并给出建议', /建议规整为圆/.test(tidyCopy.suggest) && !tidyCopy.disabled,
       tidyCopy.suggest);
-    check('提供四个手动标准形入口', tidyCopy.manual.join('/') === '圆/椭圆/矩形/圆角矩形', tidyCopy.manual.join('/'));
+    check('提供手动规整标准形入口（含复合矩形与平滑曲线）',
+      tidyCopy.manual.join('/') === '圆/椭圆/矩形/圆角矩形/复合矩形/平滑曲线', tidyCopy.manual.join('/'));
 
     await page.click('#tidySuggest');
     await page.waitForFunction(async pid => {

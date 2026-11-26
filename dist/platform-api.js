@@ -35,6 +35,17 @@
     return profile;
   }
 
+  async function getApilioProfile(preferred,options){
+    const hosts=new Set(['apilio.ai','api.apilio.ai','apicn.apilio.ai']);
+    const profiles=(await list(options)).filter(profile=>{
+      if(!profile.ready||!profile.edit) return false;
+      try{const url=new URL(profile.baseUrl);return url.protocol==='https:'&&hosts.has(url.hostname);}catch{return false;}
+    });
+    const profile=profiles.find(item=>item.id===preferred)||profiles[0];
+    if(!profile) throw new Error('请在出图后台保存已启用图片编辑的 apilio.ai 接口与有效密钥。');
+    return profile;
+  }
+
   async function fillSelect(select,preferred,options){
     const profiles=await list(options);
     options?.signal?.throwIfAborted();
@@ -51,6 +62,6 @@
     return profiles;
   }
 
-  window.WuyingPlatformApi={origin,request,list,getProfile,fillSelect};
+  window.WuyingPlatformApi={origin,request,list,getProfile,getApilioProfile,fillSelect};
 })();
 

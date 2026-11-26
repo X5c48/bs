@@ -193,7 +193,59 @@
     return previous;
   }
 
-  function liveWorkflow({input,quality,checkpoint,controlnet,strength,prompt,negative='',inputImage,colorGuide,seed,latentWidth=640,latentHeight=512,tier='balanced',endPercent,controlStrength,denoiseOverride,sketchPreview}) {
+  // P9 蒸馏少步数底模自动识别：兼容 FLUX.2-klein-4B、SDXL-Lightning、Hyper-SD、SDXL/SD-Turbo、LCM 与标准 SD1.5。
+  function distilledProfile(checkpoint) {
+    const name = String(checkpoint || '');
+    if (/(?:^|[._ -])(?:flux|klein)(?:[._ -]|$)/i.test(name)) {
+      return {
+        family: 'flux', distilled: true,
+        steps: { speed: 4, balanced: 4, quality: 6, final: 8 },
+        cfg: 1, sampler: 'euler', scheduler: 'simple',
+        longEdge: { speed: 768, balanced: 896, quality: 1024 }
+      };
+    }
+    if (/(?:^|[._ -])lightning(?:[._ -]|$)/i.test(name)) {
+      return {
+        family: 'lightning', distilled: true,
+        steps: { speed: 4, balanced: 4, quality: 8, final: 8 },
+        cfg: 1.5, sampler: 'euler', scheduler: 'sgm_uniform',
+        longEdge: { speed: 768, balanced: 896, quality: 1024 }
+      };
+    }
+    if (/(?:^|[._ -])hyper(?:[._ -]|$)/i.test(name)) {
+      return {
+        family: 'hyper', distilled: true,
+        steps: { speed: 4, balanced: 4, quality: 8, final: 8 },
+        cfg: 1.5, sampler: 'euler', scheduler: 'sgm_uniform',
+        longEdge: { speed: 640, balanced: 768, quality: 896 }
+      };
+    }
+    if (/(?:^|[._ -])turbo(?:[._ -]|$)/i.test(name)) {
+      return {
+        family: 'turbo', distilled: true,
+        steps: { speed: 4, balanced: 4, quality: 6, final: 6 },
+        cfg: 1, sampler: 'euler', scheduler: 'sgm_uniform',
+        longEdge: { speed: 512, balanced: 640, quality: 768 }
+      };
+    }
+    if (/(?:^|[._ -])lcm(?:[._ -]|$)/i.test(name)) {
+      return {
+        family: 'lcm', distilled: true,
+        steps: { speed: 4, balanced: 5, quality: 8, final: 8 },
+        cfg: 1.8, sampler: 'lcm', scheduler: 'normal',
+        longEdge: { speed: 512, balanced: 640, quality: 768 }
+      };
+    }
+    return {
+      family: /cyberrealistic/i.test(name) ? 'cyberrealistic' : 'sd15',
+      distilled: false,
+      steps: { speed: 6, balanced: 10, quality: 16, final: 12 },
+      cfg: 6.3, sampler: 'dpmpp_2m', scheduler: 'karras',
+      longEdge: { speed: 512, balanced: 576, quality: 640 }
+    };
+  }
+
+  function liveWorkflow({input,quality,checkpoint,controlnet,strength,prompt,negative='',inputImage,colorGuide,seed,latentWidth=640,latentHeight=512,finalWidth=1280,finalHeight=1024,tier='balanced',endPercent,controlStrength,denoiseOverride,sketchPreview}) {
     const node=(class_type,inputs)=>({class_type,inputs});
     const graph={
       1:node('CheckpointLoaderSimple',{ckpt_name:checkpoint})
@@ -210,7 +262,7 @@
     if(lineControl){
       if(/canny/i.test(controlnet)){
         graph[5]=node('Canny',{image:['4',0],low_threshold:.2,high_threshold:.5});
-      }else if(!/line[ _-]?art|misto[ _-]?line/i.test(controlnet)){
+      }else if(!/misto[ _-]?line|depth/i.test(controlnet)){
         graph[5]=node('ImageInvert',{image:['4',0]});
       }
       graph[6]=node('ControlNetLoader',{control_net_name:controlnet});
@@ -237,28 +289,38 @@
       // 档位显式给的力度优先：贴线档要低到 .4 左右，公式下限是 .58，达不到。
       if(Number.isFinite(denoiseOverride))denoise=Math.min(.95,Math.max(.15,denoiseOverride));
     }
-    const turbo=/(?:^|[._ -])turbo(?:[._ -]|$)/i.test(checkpoint);
-    const lcm=/(?:^|[._ -])lcm(?:[._ -]|$)/i.test(checkpoint);
-    const cyberRealistic=/cyberrealistic/i.test(checkpoint)&&!turbo&&!lcm;
-    // live 三档：speed 抢时间、balanced 默认、quality 堆细节。SD1.5 在 live 下同样用 dpmpp_2m + karras。
-    const liveSteps=turbo?(tier==='quality'?6:4):lcm?(tier==='quality'?8:tier==='speed'?4:5)
-      :cyberRealistic?(tier==='speed'?8:tier==='quality'?20:sketchPreview?11:12)
-      :(tier==='speed'?6:tier==='quality'?16:10);
-    const liveSample=quality==='live';
-    const sample={model:['1',0],positive,negative:negativeInput,seed,
-      steps:liveSample?liveSteps:turbo?6:lcm?8:cyberRealistic&&quality==='final'?26:12,cfg:turbo?1:lcm?1.8:cyberRealistic?7:6.3,
-      sampler_name:lcm?'lcm':(cyberRealistic||liveSample)?'dpmpp_2m':'euler',
-      scheduler:turbo?'sgm_uniform':(cyberRealistic||liveSample)?'karras':'normal'};
+    const profile = distilledProfile(checkpoint);
+    const turbo = profile.family === 'turbo';
+    const lcm = profile.family === 'lcm';
+    const fastDistilled = profile.distilled && !turbo && !lcm;
+    const cyberRealistic = profile.family === 'cyberrealistic';
+    // live 三档：speed 抢时间、balanced 默认、quality 堆细节；蒸馏模型（Flux/Lightning/Hyper/Turbo/LCM）自动走少步数与低 CFG。
+    const liveSteps = fastDistilled ? (profile.steps[tier] || profile.steps.balanced)
+      : turbo ? (tier === 'quality' ? 6 : 4)
+      : lcm ? (tier === 'quality' ? 8 : tier === 'speed' ? 4 : 5)
+      : cyberRealistic ? (tier === 'speed' ? (sketchPreview ? 10 : 8) : tier === 'quality' ? 20 : sketchPreview ? 14 : 12)
+      : sketchPreview ? (tier === 'speed' ? 10 : tier === 'quality' ? 18 : 14)
+      : (tier === 'speed' ? 6 : tier === 'quality' ? 16 : 10);
+    const liveSample = quality === 'live';
+    const sample = {
+      model: ['1', 0], positive, negative: negativeInput, seed,
+      steps: liveSample ? liveSteps : fastDistilled ? profile.steps.final : turbo ? 6 : lcm ? 8 : cyberRealistic && quality === 'final' ? 26 : 12,
+      cfg: fastDistilled ? profile.cfg : turbo ? 1 : lcm ? 1.8 : cyberRealistic ? (sketchPreview ? 6.5 : 7) : 6.3,
+      sampler_name: fastDistilled ? profile.sampler : lcm ? 'lcm' : (cyberRealistic || liveSample || (!turbo && !lcm)) ? 'dpmpp_2m' : 'euler',
+      scheduler: fastDistilled ? profile.scheduler : turbo ? 'sgm_uniform' : (cyberRealistic || liveSample || (!turbo && !lcm)) ? 'karras' : 'normal'
+    };
     graph[9]=node('KSampler',{...sample,latent_image:['8',0],denoise});
     if(quality==='final'){
+      const outW=Number.isFinite(finalWidth)&&finalWidth>=64?Math.max(64,Math.round(finalWidth/8)*8):1280;
+      const outH=Number.isFinite(finalHeight)&&finalHeight>=64?Math.max(64,Math.round(finalHeight/8)*8):1024;
       if(cyberRealistic){
         graph[16]=node('VAEDecode',{samples:['9',0],vae:['1',2]});
-        graph[17]=node('ImageScale',{image:['16',0],upscale_method:'lanczos',width:1280,height:1024,crop:'disabled'});
+        graph[17]=node('ImageScale',{image:['16',0],upscale_method:'lanczos',width:outW,height:outH,crop:'disabled'});
         graph[12]=node('VAEEncode',{pixels:['17',0],vae:['1',2]});
       }else{
-        graph[12]=node('LatentUpscale',{samples:['9',0],upscale_method:'bilinear',width:1280,height:1024,crop:'disabled'});
+        graph[12]=node('LatentUpscale',{samples:['9',0],upscale_method:'bilinear',width:outW,height:outH,crop:'disabled'});
       }
-      graph[13]=node('KSampler',{...sample,latent_image:['12',0],steps:turbo?10:lcm?12:20,denoise:cyberRealistic?.34:.30});
+      graph[13]=node('KSampler',{...sample,latent_image:['12',0],steps:turbo?10:lcm?12:24,denoise:cyberRealistic?.34:.32});
     }
     graph[10]=node('VAEDecode',{samples:[quality==='final'?'13':'9',0],vae:['1',2]});
     graph[SAVE_NODE_ID]=quality==='final'
@@ -321,50 +383,67 @@
   }
 
   // A separate client ID isolates preview traffic from other ComfyUI jobs.
-  function openSamplingPreview(base, onPreview, signal) {
-    if(!onPreview || typeof WebSocket==='undefined') return null;
-    const url=new URL(base+'/ws');
-    if(!['localhost','127.0.0.1','[::1]'].includes(url.hostname)) return null;
-    url.protocol=url.protocol==='https:'?'wss:':'ws:';
-    const clientId=crypto.randomUUID();
-    url.searchParams.set('clientId',clientId);
+  // P9 升级：支持持续逐帧推送 TAESD 采样预览（不再发完第一帧就截断）并透传采样步数进度。
+  function openSamplingPreview(base, onPreview, signal, onProgress) {
+    if ((!onPreview && !onProgress) || typeof WebSocket === 'undefined') return null;
+    const url = new URL(base + '/ws');
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return null;
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const clientId = crypto.randomUUID();
+    url.searchParams.set('clientId', clientId);
     let socket;
-    try{socket=new WebSocket(url);}catch{return null;}
-    socket.binaryType='arraybuffer';
-    let ready=false, sent=false;
-    socket.addEventListener('message',event=>{
-      const bytes=event.data;
-      if(sent || signal.aborted || !(bytes instanceof ArrayBuffer) || bytes.byteLength<=8) return;
-      const header=new DataView(bytes),type=header.getUint32(0);
-      let offset=8,mime;
-      if(type===1) mime=header.getUint32(4)===2?'image/png':'image/jpeg';
-      else if(type===4){
-        offset+=header.getUint32(4);
-        if(offset>=bytes.byteLength) return;
-        try{mime=JSON.parse(new TextDecoder().decode(bytes.slice(8,offset))).image_type;}catch{return;}
+    try { socket = new WebSocket(url); } catch { return null; }
+    socket.binaryType = 'arraybuffer';
+    let ready = false, lastEmit = 0;
+    socket.addEventListener('message', event => {
+      if (signal.aborted) return;
+      const bytes = event.data;
+      if (typeof bytes === 'string') {
+        if (!onProgress) return;
+        try {
+          const msg = JSON.parse(bytes);
+          if (msg?.type === 'progress' && Number.isFinite(msg.data?.value) && Number.isFinite(msg.data?.max) && msg.data.max > 0) {
+            onProgress(msg.data.value, msg.data.max);
+          }
+        } catch {}
+        return;
       }
-      if(!['image/jpeg','image/png'].includes(mime)) return;
-      sent=true;
-      onPreview(new Blob([bytes.slice(offset)],{type:mime}));
+      if (!onPreview || !(bytes instanceof ArrayBuffer) || bytes.byteLength <= 8) return;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastEmit < 45) return;
+      const header = new DataView(bytes), type = header.getUint32(0);
+      let offset = 8, mime;
+      if (type === 1) mime = header.getUint32(4) === 2 ? 'image/png' : 'image/jpeg';
+      else if (type === 4) {
+        offset += header.getUint32(4);
+        if (offset >= bytes.byteLength) return;
+        try { mime = JSON.parse(new TextDecoder().decode(bytes.slice(8, offset))).image_type; } catch { return; }
+      }
+      if (!['image/jpeg', 'image/png'].includes(mime)) return;
+      lastEmit = now;
+      onPreview(new Blob([bytes.slice(offset)], { type: mime }));
     });
-    const opened=new Promise(resolve=>{
-      socket.addEventListener('open',()=>{ready=true;resolve();},{once:true});
-      socket.addEventListener('error',resolve,{once:true});
-      socket.addEventListener('close',resolve,{once:true});
+    const opened = new Promise(resolve => {
+      socket.addEventListener('open', () => { ready = true; resolve(); }, { once: true });
+      socket.addEventListener('error', resolve, { once: true });
+      socket.addEventListener('close', resolve, { once: true });
     });
-    return {clientId,async ready(){await Promise.race([opened,delay(signal,100)]);return ready&&socket.readyState===1;},
-      close(){socket.close();}};
+    return {
+      clientId,
+      async ready() { await Promise.race([opened, delay(signal, 100)]); return ready && socket.readyState === 1; },
+      close() { socket.close(); }
+    };
   }
 
   async function runWorkflow({
-    endpoint,inputBlob,guideBlob,maskBlob,signal,onStatus,build,slot,cancelPending=false,pollInterval=POLL_INTERVAL_MS,onPreview,previewMethod='latent2rgb'
+    endpoint,inputBlob,guideBlob,maskBlob,signal,onStatus,build,slot,cancelPending=false,pollInterval=POLL_INTERVAL_MS,onPreview,previewMethod='auto'
   }){
     signal?.throwIfAborted();
     const base=endpointBase(endpoint),deadline=AbortSignal.timeout(GENERATION_TIMEOUT_MS);
     const generationSignal=signal?AbortSignal.any([signal,deadline]):deadline;
     const liveSlot=typeof slot==='string'&&/^[a-z0-9-]{1,100}$/i.test(slot);
     let promptId;
-    const sampling=openSamplingPreview(base,onPreview,generationSignal);
+    const sampling=openSamplingPreview(base,onPreview,generationSignal,onPreview?(step,total)=>onStatus?.('采样中 '+step+'/'+total+' 步…'):null);
     async function uploadImage(blob,label){
       // 实时帧（liveSlot）用固定文件名 + overwrite：每帧一个随机名会让 temp 无限增长，
       // 攒到一定数量会触发 ComfyUI 的批量删除确认闸门并直接退出（历史上出现过整机渲染全挂）。
@@ -462,8 +541,8 @@
     const strength=Math.min(1.5,Math.max(0,Number(options.strength)||0));
     const seed=Number.isInteger(options.seed)&&options.seed>=0?options.seed:crypto.getRandomValues(new Uint32Array(1))[0];
     return runWorkflow({endpoint,inputBlob:input==='text'?null:sourceImage,guideBlob:colorGuideImage,slot,signal,onStatus,
-      cancelPending:true,pollInterval:quality==='live'?200:600,onPreview:quality==='live'?options.onPreview:undefined,
-      previewMethod:options.sketchPreview&&options.tier==='quality'?'taesd':'latent2rgb',
+      cancelPending:true,pollInterval:quality==='live'?180:600,onPreview:quality==='live'?options.onPreview:undefined,
+      previewMethod:options.previewMethod||'auto',
       build:(inputImage,colorGuide)=>liveWorkflow({...options,inputImage,colorGuide,strength,seed})});
   }
 
@@ -493,7 +572,7 @@
     out[out.length - 1] = 0;
     return out.map(value => Math.round(value * 1e6) / 1e6).join(', ');
   }
-  function qwenWorkflow({ checkpoint, clip = 'qwen3vl_8b_int8_convrot.safetensors', vae = 'qwen_image_2.1_vae_bf16.safetensors', prompt, negative = '', reference, seed = 0, resolution = 1024, steps = 8 }) {
+  function qwenWorkflow({ checkpoint, clip = 'qwen3vl_8b_int8_convrot.safetensors', vae = 'qwen_image_2.1_vae_bf16.safetensors', prompt, negative = '', reference, reference2, seed = 0, resolution = 1024, steps = 8 }) {
     const node = (class_type, inputs) => ({ class_type, inputs });
     const graph = {
       '1': node('UNETLoader', { unet_name: checkpoint, weight_dtype: 'default' }),
@@ -513,18 +592,27 @@
       graph['14'] = node('LoadImage', { image: reference });
       graph['5'].inputs['images.image_1'] = ['14', 0];
     }
+    if (reference2) {
+      graph['15'] = node('LoadImage', { image: reference2 });
+      graph['5'].inputs[reference ? 'images.image_2' : 'images.image_1'] = ['15', 0];
+    }
     return graph;
   }
 
   async function renderQwen(options) {
-    const { endpoint, checkpoint, prompt, negative = '', sourceImage, slot, signal, onStatus } = options;
+    const { endpoint, checkpoint, prompt, negative = '', sourceImage, guideImage, images, slot, signal, onStatus } = options;
+    const primaryBlob = sourceImage || images?.image_1 || null;
+    const secondaryBlob = guideImage || images?.image_2 || null;
     if (typeof endpoint !== 'string' || !endpoint.trim()) throw new Error('请先连接 ComfyUI。');
     if (typeof checkpoint !== 'string' || !/^qwen[_ ]?image[_ ]?2\.?1/i.test(checkpoint.trim())) {
       throw new Error('请选择 Qwen-Image-2.1 系列模型。');
     }
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('请先输入画面描述。');
-    if (sourceImage && (!(sourceImage instanceof Blob) || !sourceImage.size || sourceImage.type !== 'image/png')) {
+    if (primaryBlob && (!(primaryBlob instanceof Blob) || !primaryBlob.size || primaryBlob.type !== 'image/png')) {
       throw new Error('参考图需要有效的 PNG 数据。');
+    }
+    if (secondaryBlob && (!(secondaryBlob instanceof Blob) || !secondaryBlob.size || secondaryBlob.type !== 'image/png')) {
+      throw new Error('第二张结构参考图需要有效的 PNG 数据。');
     }
     const resolution = Number.isInteger(options.resolution) && options.resolution >= 256 && options.resolution <= 4096
       ? options.resolution : 1024;
@@ -533,18 +621,22 @@
     // 质量档加步是唯一还能挖的画质余量（Turbo 默认 8 步）；实时帧固定 8 步保响应。
     const steps = Number.isInteger(options.steps) && options.steps >= 4 && options.steps <= 24 ? options.steps : 8;
     return runWorkflow({
-      endpoint, inputBlob: sourceImage || null, slot, signal, onStatus, pollInterval: 600,
+      endpoint, inputBlob: primaryBlob, guideBlob: secondaryBlob, slot, signal, onStatus, pollInterval: options.cancelPending ? 300 : 600,
+      onPreview: options.onPreview,
+      previewMethod: options.previewMethod || 'latent2rgb',
       // 实时通道（Qwen 慢速预览）需要取消挂起任务；默认保持旧行为。
       cancelPending: options.cancelPending === true,
-      build: reference => qwenWorkflow({ checkpoint: checkpoint.trim(), prompt, negative, reference, seed, resolution, steps })
+      build: (reference, reference2) => qwenWorkflow({ checkpoint: checkpoint.trim(), prompt, negative, reference, reference2, seed, resolution, steps })
     });
   }
 
   // guide + controlnet：情境渲染时用草图约束选区内的造型（Scribble 需黑底白线，故反相）。
   function regionWorkflow({ checkpoint, prompt, negative, denoise, seed, image, mask, guide, controlnet, liveTier, controlStrength = .9 }) {
     const node = (class_type, inputs) => ({ class_type, inputs });
-    const turbo = /(?:^|[._ -])turbo(?:[._ -]|$)/i.test(checkpoint);
-    const lcm = /(?:^|[._ -])lcm(?:[._ -]|$)/i.test(checkpoint);
+    const profile = distilledProfile(checkpoint);
+    const turbo = profile.family === 'turbo';
+    const lcm = profile.family === 'lcm';
+    const fastDistilled = profile.distilled && !turbo && !lcm;
     const graph = {
       1: node('CheckpointLoaderSimple', { ckpt_name: checkpoint })
     };
@@ -559,8 +651,12 @@
     graph[8] = node('SetLatentNoiseMask', { samples: ['7', 0], mask: ['6', 0] });
     graph[9] = node('KSampler', {
       model: ['1', 0], positive, negative: negativeInput, latent_image: ['8', 0], seed, denoise,
-      steps: liveTier ? (turbo||lcm?5:liveTier==='speed'?6:12) : turbo ? 9 : lcm ? 10 : 26, cfg: turbo ? 1 : lcm ? 1.8 : 6.5,
-      sampler_name: lcm ? 'lcm' : 'dpmpp_2m', scheduler: turbo ? 'sgm_uniform' : 'karras'
+      steps: liveTier
+        ? (fastDistilled ? (profile.steps[liveTier] || profile.steps.balanced) : (turbo || lcm ? 5 : liveTier === 'speed' ? 6 : 12))
+        : (fastDistilled ? profile.steps.final : turbo ? 9 : lcm ? 10 : 26),
+      cfg: fastDistilled ? profile.cfg : turbo ? 1 : lcm ? 1.8 : 6.5,
+      sampler_name: fastDistilled ? profile.sampler : lcm ? 'lcm' : 'dpmpp_2m',
+      scheduler: fastDistilled ? profile.scheduler : turbo ? 'sgm_uniform' : 'karras'
     });
     graph[10] = node('VAEDecode', { samples: ['9', 0], vae: ['1', 2] });
     graph[SAVE_NODE_ID] = node('PreviewImage', { images: ['10', 0] });
@@ -641,7 +737,8 @@
       if(error.status===404) return {};
       throw error;
     });
-    const models=schema?.[loader]?.input?.required?.[field]?.[0];
+    const input=schema?.[loader]?.input?.required?.[field];
+    const models=Array.isArray(input?.[0])?input[0]:input?.[1]?.options;
     const model=Array.isArray(models)?models.find(name=>typeof name==='string'&&pattern.test(name)):undefined;
     if(cutout&&!model) throw new Error('去除背景需要本机 ComfyUI 的 BiRefNet 模型与背景移除节点。');
     onStatus?.(cutout?'使用 BiRefNet 去除背景…':model?'使用 UltraSharp 放大…':'使用 Lanczos 放大…');
@@ -649,7 +746,7 @@
       pollInterval:600,build:image=>imageToolWorkflow({kind,image,model,size})});
   }
 
-  const api = { testConnection, testKreaConnection, generate, renderLive, renderQwen, renderKrea, renderRegion, liveWorkflow, qwenWorkflow, kreaWorkflow, runImageTool, workflow };
+  const api = { testConnection, testKreaConnection, generate, renderLive, renderQwen, renderKrea, renderRegion, liveWorkflow, distilledProfile, qwenWorkflow, kreaWorkflow, runImageTool, workflow };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof window !== 'undefined') window.WuyingComfy = api;
 }());

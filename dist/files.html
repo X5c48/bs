@@ -75,10 +75,29 @@
     </main>
   </div>
   <dialog class="file-dialog" id="file-dialog" aria-labelledby="file-dialog-title">
-    <form id="file-form">
+    <form id="file-form" novalidate>
       <h2 id="file-dialog-title">新建文件</h2>
       <label for="file-name">文件名称</label>
       <input id="file-name" name="name" required maxlength="80" autocomplete="off" placeholder="未命名文件">
+      <div id="canvas-fields" hidden>
+        <label for="canvas-aspect">画布比例</label>
+        <select id="canvas-aspect">
+          <option value="4:3" selected>4:3 横屏（1024×768 · 默认）</option>
+          <option value="1:1">1:1 方形（1024×1024）</option>
+          <option value="16:9">16:9 宽屏（1024×576）</option>
+          <option value="3:4">3:4 竖屏（768×1024）</option>
+          <option value="9:16">9:16 竖屏（576×1024）</option>
+          <option value="custom">自定义尺寸…</option>
+        </select>
+        <div id="canvas-custom" class="canvas-custom" hidden>
+          <label class="sr-only" for="canvas-width">画布宽度</label>
+          <input id="canvas-width" type="number" step="1" inputmode="numeric" value="1024" placeholder="宽 64–4096">
+          <span aria-hidden="true">×</span>
+          <label class="sr-only" for="canvas-height">画布高度</label>
+          <input id="canvas-height" type="number" step="1" inputmode="numeric" value="768" placeholder="高 64–4096">
+        </div>
+        <p class="dialog-hint" id="canvas-size-hint">画布尺寸：1024 × 768 px</p>
+      </div>
       <div id="brief-fields" hidden>
         <label for="brief-category">产品类别</label>
         <select id="brief-category">

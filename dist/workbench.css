@@ -52,6 +52,8 @@ button.wb-primary:hover:not(:disabled),a.wb-primary:hover{background:#7b70ff}
 .wb-empty h1{font-size:clamp(23px,3vw,34px);font-weight:650;letter-spacing:-.02em;margin:0}
 .wb-empty p,.wb-status{font-size:12px;color:var(--quiet);line-height:1.55;margin:0}
 .wb-empty>div{display:flex;gap:7px;pointer-events:auto}
+.wb-empty-canvas{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--quiet);pointer-events:auto}
+.wb-empty-canvas select{min-height:30px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);font-size:12px}
 .wb-empty button{margin-top:8px}
 .wb-toolbar,.wb-zoom{position:absolute;display:flex;align-items:center;gap:4px;padding:4px;border:1px solid var(--line);border-radius:8px;background:#242427;box-shadow:0 7px 30px #08080840;z-index:3}
 .wb-toolbar{top:50%;left:12px;translate:0 -50%;flex-direction:column;width:var(--rail-w);padding:4px}
@@ -186,6 +188,6 @@ dialog::backdrop{background:#101015b8}
 .sketch-pad-bar #padStatus{font-size:11px;color:var(--quiet);flex:1;min-width:80px}
 .sketch-pad-bar #padStatus[data-error=true]{color:var(--danger,#c0392b)}
 .sketch-pad-save{min-height:30px;padding:0 16px;border:0;border-radius:6px;background:var(--active);color:#fff;font-size:12px;cursor:pointer}
-.sketch-pad-stage{display:grid;place-items:center;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--sunken);padding:12px}
+.sketch-pad-stage{min-height:0;min-width:0;display:grid;place-items:center;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--sunken);padding:12px}
 .sketch-pad-stage canvas{max-width:100%;max-height:100%;background:#fff;border-radius:4px;box-shadow:0 6px 24px rgb(0 0 0/.14);touch-action:none;cursor:crosshair}
 .sketch-pad-stage canvas[data-tool=erase]{cursor:cell}

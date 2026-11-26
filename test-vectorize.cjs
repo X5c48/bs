@@ -85,3 +85,132 @@ test('接触线与一像素断口仍生成两个独立的可编辑区域',()=>{
   assert.equal(parts.length,2);
   assert.ok(parts.every(p=>p.bounds.width<50&&p.bounds.height<50));
 });
+
+test('未完全闭合的手绘阶梯矩形（带 10px 开口）自动桥接找回完整主体轮廓',()=>{
+  const ctx=blank();
+  // 画一个带顶部 10px 缺口的 L 形车身（模拟手绘未收口）
+  rect(ctx,30,20,75,20); // 顶部右侧
+  // 故意留出 x=20..30 的 10px 开口！
+  rect(ctx,20,30,20,120); // 左侧竖墙
+  rect(ctx,20,120,145,120); // 底部底盘
+  rect(ctx,145,70,145,120); // 前机舱右墙
+  rect(ctx,75,70,145,70); // 机舱顶盖
+  rect(ctx,75,20,75,70); // 驾驶室前墙
+  const parts=vectorize.detectParts(ctx.grid,W,H);
+  assert.equal(parts.length,1,'桥接缺口后应找回完整主体部件');
+  assert.ok(parts[0].bounds.width>=115&&parts[0].bounds.height>=90,
+    '轮廓应还原完整阶梯主体尺寸：'+JSON.stringify(parts[0].bounds));
+  // 面积应明显小于外接矩形（说明保留了 L 形阶梯，而不是变成实心大矩形）
+  const fill=parts[0].area/(parts[0].bounds.width*parts[0].bounds.height);
+  assert.ok(fill>.5&&fill<.82,'应保留 L 形阶梯特征而非压平为整块矩形，fill='+fill.toFixed(2));
+});
+
+test('detectFromImage：带明暗的三维渲染图自动提取产品主体外轮廓与深色轮胎部件',()=>{
+  const w=160,h=120,rgba=new Uint8ClampedArray(w*h*4);
+  // 浅灰影棚背景 (236,238,240)
+  for(let i=0;i<w*h;i++){ rgba[i*4]=236; rgba[i*4+1]=238; rgba[i*4+2]=240; rgba[i*4+3]=255; }
+  const paintRect=(x1,y1,x2,y2,r,g,b)=>{
+    for(let y=y1;y<=y2;y++) for(let x=x1;x<=x2;x++){
+      const p=(y*w+x)*4; rgba[p]=r; rgba[p+1]=g; rgba[p+2]=b; rgba[p+3]=255;
+    }
+  };
+  const paintCircle=(cx,cy,rad,r,g,b)=>{
+    for(let y=Math.floor(cy-rad);y<=Math.ceil(cy+rad);y++) for(let x=Math.floor(cx-rad);x<=Math.ceil(cx+rad);x++){
+      if((x-cx)**2+(y-cy)**2<=rad*rad){
+        const p=(y*w+x)*4; rgba[p]=r; rgba[p+1]=g; rgba[p+2]=b; rgba[p+3]=255;
+      }
+    }
+  };
+  // 哑光蓝灰机身（带色度/明暗的 3D 渲染主体）
+  paintRect(32,28,128,88,125,148,176);
+  // 深色橡胶轮胎
+  paintCircle(54,88,16,38,40,44);
+  paintCircle(108,88,13,38,40,44);
+
+  const detected=vectorize.detectFromImage(rgba,w,h,{minPixels:24,minArea:160,maxParts:8});
+  assert.equal(detected.mode,'render','应自动识别为带明暗的三维渲染图');
+  assert.ok(detected.parts.length>=2,'应同时提取主体外轮廓与深色轮胎部件，实际 '+detected.parts.length);
+  assert.ok(detected.parts[0].bounds.width>=85,'主轮廓宽度应覆盖整个车身');
+});
+
+test('detectFromImage：无黑线勾边的多材质三维渲染台灯（灯罩+支架+底座紧贴），按轮廓线精准拆分为 3 个独立部件',()=>{
+  const w=200,h=160,rgba=new Uint8ClampedArray(w*h*4);
+  // 浅灰影棚背景
+  for(let i=0;i<w*h;i++){ rgba[i*4]=240; rgba[i*4+1]=241; rgba[i*4+2]=243; rgba[i*4+3]=255; }
+  const paint=(x1,y1,x2,y2,r,g,b)=>{
+    for(let y=y1;y<=y2;y++) for(let x=x1;x<=x2;x++){
+      const p=(y*w+x)*4; rgba[p]=r; rgba[p+1]=g; rgba[p+2]=b; rgba[p+3]=255;
+    }
+  };
+  // 三个紧贴、不同颜色/明暗材质的部件（彼此之间没有任何黑色描边线！）
+  paint(52,20,148,66, 205,152,102);  // 暖陶土灯罩
+  paint(88,67,112,118, 120,132,146); // 拉丝铝支架（直接紧贴灯罩底边与底座顶边）
+  paint(46,119,154,142, 72,56,46);   // 胡桃木底座
+
+  const detected=vectorize.detectFromImage(rgba,w,h,{minPixels:24,minArea:150,maxParts:8});
+  assert.equal(detected.mode,'render');
+  assert.equal(detected.parts.length,3,'应按材质分界轮廓线精准拆出 3 个独立部件，实际 '+detected.parts.length);
+  // 按纵向中心排序应依次为灯罩、支架、底座，且互不吞并
+  const ordered=[...detected.parts].sort((a,b)=>(a.bounds.y+a.bounds.height/2)-(b.bounds.y+b.bounds.height/2));
+  assert.ok(ordered[0].bounds.width>=80,'部件 1 应为灯罩');
+  assert.ok(ordered[1].bounds.width<=36,'部件 2 应为细支架');
+  assert.ok(ordered[2].bounds.width>=90,'部件 3 应为宽底座');
+});
+
+test('内部隔墙存在 4px 细断口的手绘线稿仍拆分为两个独立部件',()=>{
+  const ctx=blank();
+  // 外框闭合，中间竖向隔墙故意在 y=68..71 留出 4px 细断口（手绘常见未接严）
+  rect(ctx,20,30,150,31);
+  rect(ctx,20,110,150,111);
+  rect(ctx,20,30,21,111);
+  rect(ctx,149,30,150,111);
+  rect(ctx,84,30,85,67);
+  rect(ctx,84,72,85,111);
+  const parts=vectorize.detectParts(ctx.grid,W,H);
+  assert.equal(parts.length,2,'4px 内部隔墙断口应被识别并拆成左右两个部件，实际 '+parts.length);
+  const sorted=[...parts].sort((a,b)=>a.bounds.x-b.bounds.x);
+  assert.ok(sorted[0].bounds.x+sorted[0].bounds.width<=90,'左部件边界应停在隔墙附近');
+  assert.ok(sorted[1].bounds.x>=80,'右部件应从隔墙右侧开始');
+});
+
+test('三维渲染接缝遇高光穿透断口及边缘淡出时，闭运算+封口+边缘分水岭仍精准分件',()=>{
+  const w=180,h=130,rgba=new Uint8ClampedArray(w*h*4);
+  for(let i=0;i<w*h;i++){ rgba[i*4]=242; rgba[i*4+1]=242; rgba[i*4+2]=244; rgba[i*4+3]=255; }
+  const paint=(x1,y1,x2,y2,r,g,b)=>{
+    for(let y=y1;y<=y2;y++) for(let x=x1;x<=x2;x++){
+      const p=(y*w+x)*4; rgba[p]=r; rgba[p+1]=g; rgba[p+2]=b; rgba[p+3]=255;
+    }
+  };
+  // 同色系哑光灰机身，中间一条分模暗缝：但在顶部留 3px 边缘淡出、在中部留 2px 高光断口
+  paint(26,24,154,104, 152,158,166);
+  paint(88,27,90,60, 62,66,72);   // 上段分模缝（距顶边 3px 淡出）
+  paint(88,63,90,101, 62,66,72);  // 下段分模缝（中部 2px 高光断口 + 距底边 3px 淡出）
+
+  const detected=vectorize.detectFromImage(rgba,w,h,{minPixels:24,minArea:160,granularity:'standard'});
+  assert.equal(detected.mode,'render');
+  assert.equal(detected.parts.length,2,'带边缘淡出与高光断口的分模缝应仍拆出左右 2 个部件，实际 '+detected.parts.length);
+});
+
+test('白底带灰调阴影与黑线的马克笔/油泥概念图自动拆分为多个独立部件',()=>{
+  const w=200,h=150,rgba=new Uint8ClampedArray(w*h*4);
+  for(let i=0;i<w*h;i++){ rgba[i*4]=252; rgba[i*4+1]=252; rgba[i*4+2]=252; rgba[i*4+3]=255; }
+  const paint=(x1,y1,x2,y2,r,g,b)=>{
+    for(let y=y1;y<=y2;y++) for(let x=x1;x<=x2;x++){
+      const p=(y*w+x)*4; rgba[p]=r; rgba[p+1]=g; rgba[p+2]=b; rgba[p+3]=255;
+    }
+  };
+  const outlineRect=(x1,y1,x2,y2,r=45,g=45,b=48)=>{
+    paint(x1,y1,x2,y1+1,r,g,b); paint(x1,y2-1,x2,y2,r,g,b);
+    paint(x1,y1,x1+1,y2,r,g,b); paint(x2-1,y1,x2,y2,r,g,b);
+  };
+  // 白色主体 + 浅灰底部阴影（类似 Qwen 实时概念草图）+ 黑色轮廓线分隔机身与前舱
+  paint(26,34,104,106, 245,245,247);
+  paint(28,88,102,104, 198,200,206); // 浅灰体积阴影
+  paint(105,62,168,106, 242,243,245);
+  paint(107,90,166,104, 192,194,200);
+  outlineRect(26,34,104,106);
+  outlineRect(105,62,168,106);
+
+  const detected=vectorize.detectFromImage(rgba,w,h,{minPixels:24,minArea:180});
+  assert.ok(detected.parts.length>=2,'白底马克笔渲染应拆出主机身与前舱 2 个以上部件，实际 '+detected.parts.length);
+});

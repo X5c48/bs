@@ -74,23 +74,15 @@ function check(name, ok, detail = '') {
         briefVis: vis('#studioFlowBrief'),
         themeVis: vis('#studioThemeBrief'),
         lineartVis: vis('#studioToLineart'),
-        conceptOpen: document.querySelector('#conceptMore')?.open,
-        moreOpen: document.querySelector('#studioMoreTools')?.open,
-        moreSummary: document.querySelector('#studioMoreSummary')?.textContent?.trim(),
-        sceneHidden: document.querySelector('#sceneGroup')?.hidden
+        moreHidden: !vis('#studioMoreTools'),
+        hasSceneGroup: !!document.querySelector('#sceneGroup')
       };
     });
     check('图像工作室轨道为三格', sketch.steps.join('→') === '草图造型→精细微调→产品渲染', sketch.steps.join('→'));
     check('草图阶段产品方向与主题描述直接露出', sketch.briefVis && sketch.themeVis);
     check('草图阶段「一键转线稿」直接露出', sketch.lineartVis);
-    check('草图阶段概念探索与更多工具默认折叠', sketch.conceptOpen === false && sketch.moreOpen === false);
-    check('草图阶段更多工具文案准确', /改图/.test(sketch.moreSummary || ''), sketch.moreSummary);
-    check('草图阶段场景板隐藏', sketch.sceneHidden === true);
-
-    // 展开更多工具后，#studioKind 可见可用
-    await page.click('#studioMoreSummary');
-    const kindVisAfterOpen = await page.locator('#studioKind').isVisible();
-    check('展开「更多工具」后生成表单可见', kindVisAfterOpen);
+    check('草图阶段更多工具收起不干扰主线', sketch.moreHidden === true);
+    check('图像工作室不再包含场景板（已移至精细微调）', sketch.hasSceneGroup === false);
 
     // 2. 产品渲染阶段
     await page.goto(origin + '/image-studio.html?project=' + projectId + '&asset=' + assetId + '&stage=render');
@@ -102,7 +94,6 @@ function check(name, ok, detail = '') {
       const order = groups.map(g => g.id || (g.classList.contains('showcase') ? 'showcase' : 'other'));
       return {
         order,
-        sceneOpen: document.querySelector('#sceneMore')?.open,
         moreOpen: document.querySelector('#studioMoreTools')?.open,
         moreSummary: document.querySelector('#studioMoreSummary')?.textContent?.trim()
       };
@@ -110,29 +101,30 @@ function check(name, ok, detail = '') {
     const angleIdx = render.order.indexOf('angleGroup');
     const flowIdx = render.order.indexOf('renderFlow');
     const showIdx = render.order.indexOf('showcase');
-    const sceneIdx = render.order.indexOf('sceneGroup');
-    check('渲染主线顺序为 角度 → 白模/精修 → 展示，场景板不截断主线',
-      angleIdx >= 0 && angleIdx < flowIdx && flowIdx < showIdx && showIdx < sceneIdx,
+    check('渲染主线顺序为 角度 → 白模/精修 → 展示',
+      angleIdx >= 0 && angleIdx < flowIdx && flowIdx < showIdx,
       render.order.join(' → '));
-    check('渲染阶段场景板设置与更多工具默认折叠', render.sceneOpen === false && render.moreOpen === false);
+    check('渲染阶段更多工具默认折叠', render.moreOpen === false);
     check('渲染阶段更多工具文案准确', /高品质呈现/.test(render.moreSummary || ''), render.moreSummary);
-
-    await page.click('#sceneToggle');
-    const sceneOpened = await page.evaluate(() => ({
-      moreOpen: document.querySelector('#sceneMore')?.open,
-      boardHidden: document.querySelector('#studioSceneBoard')?.hidden
-    }));
-    check('点击「打开场景板」自动展开场景设置', sceneOpened.moreOpen === true && sceneOpened.boardHidden === false);
 
     // 3. 精细微调阶段
     await page.goto(origin + '/shape-studio.html?project=' + projectId + '&asset=' + assetId);
     await page.waitForSelector('#shapeShell:not([hidden])', { timeout: 15000 });
     const shape = await page.evaluate(() => ({
       steps: [...document.querySelectorAll('#shapeFlowRail .flow-step b')].map(n => n.textContent.trim()),
+      sceneOpen: document.querySelector('#sceneMore')?.open,
       moreOpen: document.querySelector('#shapeMoreTools')?.open
     }));
     const variantVisibleBefore = await page.locator('#variantForm').isVisible();
     check('精细微调轨道为三格', shape.steps.join('→') === '草图造型→精细微调→产品渲染', shape.steps.join('→'));
+    check('精细微调实物实时辅助设置默认折叠', shape.sceneOpen === false);
+    await page.click('#sceneToggle');
+    const sceneOpened = await page.evaluate(() => ({
+      moreOpen: document.querySelector('#sceneMore')?.open,
+      boardHidden: document.querySelector('#studioSceneBoard')?.hidden
+    }));
+    check('精细微调点击「开启实时预览」自动展开场景设置', sceneOpened.moreOpen === true && sceneOpened.boardHidden === false);
+    await page.click('#sceneToggle');
     check('精细微调「规则推敲」默认折叠在更多工具里', shape.moreOpen === false && variantVisibleBefore === false,
       `open=${shape.moreOpen}, visible=${variantVisibleBefore}`);
 

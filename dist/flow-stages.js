@@ -78,5 +78,20 @@
     return ORDER.includes(stage)?stage:'sketch';
   }
 
-  return {ORDER,STAGE_NAMES,layersSig,sigMatches,strokeSig,markStale,capture,staleOf,normalizeStage};
+  // 一键转线稿：保留原有草图笔迹并自动降低可见非线稿图层的不透明度，新增「整理线稿」正片叠底图层置顶。
+  function applyLineartLayers(layers,{id,blobId,name='整理线稿',sketchOpacity=.35}={}){
+    if(!id||!blobId) throw new Error('缺少线稿图层标识或图像编号。');
+    const target=sketchOpacity!=null&&(typeof sketchOpacity!=='string'||sketchOpacity.trim()!=='')&&Number.isFinite(Number(sketchOpacity))?Math.min(1,Math.max(0,Number(sketchOpacity))):.35;
+    const next=(layers||[]).map(layer=>{
+      if(layer.visible===false||layer.lineart) return {...layer};
+      const raw=Number.isFinite(layer.opacity)?Math.min(1,Math.max(0,layer.opacity)):1;
+      return {...layer,opacity:Math.min(raw,target)};
+    });
+    next.push({
+      id,name,kind:'image',blobId,visible:true,opacity:1,blendMode:'multiply',lineart:true
+    });
+    return next;
+  }
+
+  return {ORDER,STAGE_NAMES,layersSig,sigMatches,strokeSig,markStale,capture,staleOf,normalizeStage,applyLineartLayers};
 });

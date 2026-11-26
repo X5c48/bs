@@ -34,6 +34,12 @@
   const deleteMessage = document.getElementById('delete-message');
   const deleteError = document.getElementById('delete-error');
   const confirmDelete = document.getElementById('confirm-delete');
+  const canvasFields = document.getElementById('canvas-fields');
+  const canvasAspect = document.getElementById('canvas-aspect');
+  const canvasCustom = document.getElementById('canvas-custom');
+  const canvasWidth = document.getElementById('canvas-width');
+  const canvasHeight = document.getElementById('canvas-height');
+  const canvasHint = document.getElementById('canvas-size-hint');
   const date = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' });
   const compareNames = new Intl.Collator('zh-CN', { numeric: true }).compare;
   const imageUrls = new Set();
@@ -60,6 +66,23 @@
     }
   }
 
+  function syncCanvasFields() {
+    if (!canvasAspect) return;
+    const aspect = canvasAspect.value;
+    if (canvasCustom) canvasCustom.hidden = aspect !== 'custom';
+    formError.hidden = true;
+    try {
+      const resolved = store.resolveCanvasSize({
+        aspect,
+        width: canvasWidth?.value,
+        height: canvasHeight?.value
+      });
+      if (canvasHint) canvasHint.textContent = '画布尺寸：' + resolved.width + ' × ' + resolved.height + ' px';
+    } catch (error) {
+      if (canvasHint) canvasHint.textContent = error.message;
+    }
+  }
+
   function showForm(project, trigger) {
     editing = project;
     previousFocus = trigger;
@@ -68,7 +91,14 @@
     exportFile.hidden = !project;
     nameInput.required = Boolean(project);
     nameInput.value = project?.name || '';
-    // 产品方向只在新建时填写，随画布进入造型流程。
+    // 产品方向与画布比例只在新建时填写，随画布进入造型流程。
+    if (canvasFields) canvasFields.hidden = !!project;
+    if (!project && canvasAspect) {
+      canvasAspect.value = '4:3';
+      if (canvasWidth) canvasWidth.value = '1024';
+      if (canvasHeight) canvasHeight.value = '768';
+      syncCanvasFields();
+    }
     document.getElementById('brief-fields').hidden = !!project;
     formError.hidden = true;
     dialog.showModal();
@@ -294,6 +324,9 @@
     }
     previousFocus = null;
   });
+  canvasAspect?.addEventListener('change', syncCanvasFields);
+  canvasWidth?.addEventListener('input', syncCanvasFields);
+  canvasHeight?.addEventListener('input', syncCanvasFields);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const name = nameInput.value.trim();
@@ -304,15 +337,37 @@
       return;
     }
 
+    let canvasSpec = null;
+    if (!editing) {
+      const aspect = canvasAspect ? canvasAspect.value : '4:3';
+      try {
+        canvasSpec = store.resolveCanvasSize({
+          aspect,
+          width: canvasWidth?.value,
+          height: canvasHeight?.value
+        });
+      } catch (error) {
+        formError.textContent = error.message || '请检查画布尺寸。';
+        formError.hidden = false;
+        if (aspect === 'custom') {
+          const w = Number(canvasWidth?.value?.trim());
+          const widthValid = Number.isInteger(w) && w >= 64 && w <= 4096;
+          (widthValid && canvasHeight ? canvasHeight : canvasWidth)?.focus();
+        }
+        return;
+      }
+    }
+
     confirm.disabled = true;
     try {
       if (!editing) {
         const project = await store.create(name || '未命名文件');
-        // 产品方向通过地址一次性带给工作台，由第一张画布继承。
+        // 产品方向与画布尺寸通过地址一次性带给工作台，由第一张画布继承。
         const category = document.getElementById('brief-category').value.trim();
         const text = document.getElementById('brief-text').value.trim();
         const brief = (category || text) ? '&brief=' + encodeURIComponent(JSON.stringify({ category, text })) : '';
-        window.location.assign(fileLink(project.id) + brief);
+        const canvasParam = canvasSpec ? '&canvas=' + encodeURIComponent(JSON.stringify(canvasSpec)) : '';
+        window.location.assign(fileLink(project.id) + brief + canvasParam);
         return;
       }
       if (!await store.rename(editing.id, name)) throw new Error('这个文件已不存在。');

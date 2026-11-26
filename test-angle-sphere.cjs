@@ -68,3 +68,22 @@ test('保留映射的方位与角度，供 UI 显示与提示词使用',()=>{
   assert.equal(mapped.azimuth,315);
   assert.equal(mapped.elevation,10);
 });
+
+test('describeCameraAngle 精确描述水平方位、俯仰、主体朝向与防镜像约束',()=>{
+  const zh=sphere.describeCameraAngle(42,23,{lang:'zh'});
+  assert.match(zh,/水平 42°/);
+  assert.match(zh,/俯仰 \+23°/);
+  assert.match(zh,/右前视角/);
+  assert.match(zh,/严禁左右镜像/);
+  assert.match(zh,/俯拍/);
+
+  const en=sphere.describeCameraAngle(315,-18,{lang:'en'});
+  assert.match(en,/azimuth 315 deg/);
+  assert.match(en,/elevation -18 deg/);
+  assert.match(en,/front-left three-quarter/);
+  assert.match(en,/low-angle/);
+
+  const level=sphere.describeCameraAngle(0,0,{lang:'zh'});
+  assert.match(level,/正视机位/);
+  assert.match(level,/严格平视/);
+});

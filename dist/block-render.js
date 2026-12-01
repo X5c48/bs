@@ -43,6 +43,7 @@
           partId: part.id,
           partName: part.name || part.id,
           partIndex,
+          depthLayer: Number(part.depthLayer) || (/内嵌/.test(part.name || '') ? 1 : 0),
           locked: !!part.locked,
           avgD
         });
@@ -63,9 +64,13 @@
     const oblique = Math.abs(Math.sin(az)) > 0.05 || (Math.abs(el) > 0.05 && Math.abs(el) < 1.45);
     const fov = radius * 6.5;
 
-    // 画家算法：由远到近（avgD 越大越远）
+    // 画家算法：由远到近（avgD 越大越远）；近深度（<=1.5）时按 depthLayer 由浅到深避免内嵌件与父表面 Z-fighting
     const faces = rawFaces
-      .sort((a, b) => b.avgD - a.avgD)
+      .sort((a, b) => {
+        const diff = b.avgD - a.avgD;
+        if (Math.abs(diff) <= 1.5 && a.depthLayer !== b.depthLayer) return a.depthLayer - b.depthLayer;
+        return diff;
+      })
       .map(f => {
         // depthNorm: 1 = 最近（白），0 = 最远（深灰），对齐 ControlNet Depth 约定
         const depthNorm = clamp(1 - (f.avgD - minD) / spanD, 0, 1);
@@ -205,10 +210,15 @@
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     for (const f of proj.faces) {
-      const tone = Math.round(148 + 86 * f.shade);
-      ctx.fillStyle = `rgb(${tone},${tone},${Math.max(0, tone - 4)})`;
-      ctx.strokeStyle = 'rgba(42,44,52,0.42)';
-      ctx.lineWidth = Math.max(1, Math.min(2, canvas.width / 420));
+      const k = 0.86 + 0.16 * f.depthNorm;
+      const base = 112 + 122 * f.shade * k;
+      const cool = (1 - f.shade) * 12;
+      const r = Math.min(250, Math.max(30, Math.round(base + f.shade * 6)));
+      const g = Math.min(250, Math.max(30, Math.round(base + f.shade * 4)));
+      const b = Math.min(250, Math.max(30, Math.round(base + cool)));
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.strokeStyle = f.id === 'front' ? 'rgba(255,255,255,0.22)' : 'rgba(28,32,42,0.30)';
+      ctx.lineWidth = Math.max(0.8, Math.min(1.6, canvas.width / 460));
       ctx.lineJoin = 'round';
       drawFacePath(ctx, f.points);
       ctx.fill();

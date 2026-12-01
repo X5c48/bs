@@ -22,6 +22,8 @@
   <script src="angle-sphere.js" defer></script>
   <script src="block-render.js" defer></script>
   <script src="scene-board.js" defer></script>
+  <script src="shape-scene-controller.js" defer></script>
+  <script src="shape-peek.js" defer></script>
   <script src="platform-api.js" defer></script>
   <script src="vectorize.js" defer></script>
   <script src="shape-studio.js" defer></script>
@@ -107,7 +109,7 @@
             <button type="button" id="sceneToRender" disabled title="把当前实时辅助生成的实景图带入「产品渲染」阶段">以此图进渲染</button>
           </figcaption>
         </figure>
-        <div class="scene-dock" id="sceneDock" hidden aria-label="Krea 实时场景工具坞">
+        <div class="scene-dock" id="sceneDock" hidden aria-label="实时场景工具坞">
           <div class="scene-brush-pop" id="sceneBrushPop" hidden role="dialog" aria-label="画笔颜色与参数">
             <div class="scene-swatches" id="sceneSwatches" aria-label="常用场景色板"></div>
             <div class="scene-pop-row">
@@ -161,7 +163,7 @@
         </aside>
         <section class="shape-controls scene-group" id="sceneGroup" aria-labelledby="sceneHeading">
           <header class="scene-group-head">
-            <div><h2 id="sceneHeading">实物实时辅助</h2><p class="shape-muted">Krea 式拼贴手绘，实时生成实景</p></div>
+            <div><h2 id="sceneHeading">实物实时辅助</h2><p class="shape-muted">拼贴手绘实时联动，同步生成实景</p></div>
             <button type="button" id="sceneToggle" aria-pressed="false">开启实时预览</button>
           </header>
           <details class="shape-more" id="sceneMore">

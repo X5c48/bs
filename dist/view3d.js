@@ -242,7 +242,9 @@
         const href = URL.createObjectURL(new Blob([buffer], { type: 'model/gltf-binary' }));
         const a = document.createElement('a');
         a.href = href;
-        a.download = (source?.name || '物映体块').replace(/[<>:"/\\|?*]/g, '-') + '.glb';
+        const rawName = String(source?.name || '').trim().replace(/[<>:"/\\|?*]/g, '-');
+        const safeName = (!rawName || /^[0-9a-f_-]{16,}$/i.test(rawName)) ? '物映体块' : rawName;
+        a.download = safeName + '.glb';
         a.click();
         setTimeout(() => URL.revokeObjectURL(href), 1000);
         status('已导出 GLB（' + Math.round(check.bytes / 1024) + ' KB，读回校验通过，' + check.triangles.toLocaleString() + ' 个三角面）。');

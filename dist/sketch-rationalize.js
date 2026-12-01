@@ -601,7 +601,7 @@
     });
 
     for (const s of ordered) {
-      ctx.strokeStyle = '#1b1d24';
+      ctx.strokeStyle = s.color || '#1b1d24';
       ctx.lineWidth = clamp(s.size ? Math.max(baseLine, s.size * .85) : baseLine, 2, 10);
 
       if (s.kind === 'circle') {
@@ -663,10 +663,11 @@
     // SD ControlNet 需要高对比度锐利黑线；Qwen 按「贴线/推敲/发散」做适度柔化以平衡忠实度与造型发散自由度
     if (target !== 'qwen') return base;
     const soft = {
-      tight: { blur: .4, alpha: .92 },
-      balanced: { blur: 1.5, alpha: .76 },
-      loose: { blur: 3.4, alpha: .56 }
-    }[tier] || { blur: 1.5, alpha: .76 };
+      strict: { blur: .2, alpha: .98 },
+      tight: { blur: .4, alpha: .94 },
+      balanced: { blur: .9, alpha: .85 },
+      loose: { blur: 2.2, alpha: .68 }
+    }[tier] || { blur: .9, alpha: .85 };
     const out = make(width, height);
     const octx = out.getContext('2d');
     octx.fillStyle = '#fff';

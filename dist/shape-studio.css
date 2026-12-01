@@ -324,8 +324,8 @@ fieldset{min-width:0;border:0;margin:0;padding:0}
   box-shadow:0 12px 36px #0009;
   overflow:hidden;
 }
-.scene-preview-frame img{display:block;width:100%;height:100%;object-fit:contain}
-#sceneSamplingImage{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2}
+.scene-preview-frame img{display:block;width:100%;height:100%;object-fit:contain;transition:opacity .16s ease-out}
+#sceneSamplingImage{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;z-index:2;pointer-events:none}
 #sceneSamplingImage[hidden],#scenePreviewImage[hidden]{display:none}
 .scene-preview-progress{
   position:absolute;

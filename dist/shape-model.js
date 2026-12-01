@@ -143,17 +143,23 @@
   const TAU=Math.PI*2;
   function measureOutline(points){
     const n=points.length;
-    let area=0,perimeter=0,minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity,cx=0,cy=0;
+    let signedArea2=0,cxSum=0,cySum=0,perimeter=0,minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
     for(let i=0;i<n;i++){
       const a=points[i],b=points[(i+1)%n];
-      area+=a.x*b.y-b.x*a.y;
+      const cross=a.x*b.y-b.x*a.y;
+      signedArea2+=cross;
+      cxSum+=(a.x+b.x)*cross;
+      cySum+=(a.y+b.y)*cross;
       perimeter+=Math.hypot(b.x-a.x,b.y-a.y);
       minX=Math.min(minX,a.x);maxX=Math.max(maxX,a.x);
       minY=Math.min(minY,a.y);maxY=Math.max(maxY,a.y);
-      cx+=a.x;cy+=a.y;
     }
-    area=Math.abs(area)/2;cx/=n;cy/=n;
+    const area=Math.abs(signedArea2)/2;
     const width=maxX-minX,height=maxY-minY;
+    // 用多边形面积质心（而非顶点算术均值）计算中心，避免 RDP 节点分布不均导致圆/椭圆中心偏移与误判
+    const boxCx=(minX+maxX)/2,boxCy=(minY+maxY)/2;
+    const cx=Math.abs(signedArea2)>1e-6?cxSum/(3*signedArea2):boxCx;
+    const cy=Math.abs(signedArea2)>1e-6?cySum/(3*signedArea2):boxCy;
     let meanR=0;
     const radii=points.map(point=>Math.hypot(point.x-cx,point.y-cy));
     for(const radius of radii) meanR+=radius;
@@ -163,7 +169,7 @@
     variance/=n;
     // 归一化半径离散度：按包围盒把轮廓拉成单位框后，椭圆也会变成圆——
     // 用它判断「椭圆度」，避免 2:1 的长椭圆被当成自由形。
-    const normalizedRadii=points.map(point=>Math.hypot((point.x-cx)/(width||1),(point.y-cy)/(height||1)));
+    const normalizedRadii=points.map(point=>Math.hypot((point.x-boxCx)/(width||1),(point.y-boxCy)/(height||1)));
     let meanN=0;
     for(const radius of normalizedRadii) meanN+=radius;
     meanN/=n;
@@ -329,26 +335,46 @@
     return {target:null,score:0};
   }
 
-  // 平滑完整曲线拟合：保留明显结构尖角，对其余节点做轻度位置松弛并生成 C1 连续的 Catmull-Rom 贝塞尔手柄
+  // 平滑完整曲线拟合：先检测明显结构尖角并严格保留，再按弧长抽稀其余平滑段并生成 C1 连续的 Catmull-Rom 贝塞尔手柄
   function smoothCurvePoints(points,m){
     const minSide=Math.max(1,Math.min(m.width,m.height));
     let pts=simplifyClosedPoly(points,Math.max(4,minSide*.045),10);
     if(pts.length<3) return null;
-    // 节点过多时按弧长均匀抽稀到最多 20 个，保证每个锚点都清晰可拖
+    const turnAngleAt=(arr,i)=>{
+      const len=arr.length;
+      const a=arr[(i-1+len)%len],b=arr[i],c=arr[(i+1)%len];
+      const v1x=b.x-a.x,v1y=b.y-a.y,v2x=c.x-b.x,v2y=c.y-b.y;
+      const l1=Math.hypot(v1x,v1y),l2=Math.hypot(v2x,v2y);
+      if(l1<1e-3||l2<1e-3) return 0;
+      const cos=Math.max(-1,Math.min(1,(v1x*v2x+v1y*v2y)/(l1*l2)));
+      return Math.acos(cos)*180/Math.PI;
+    };
+    // 节点过多时优先保留结构尖角，再按累计弧长均匀保留其余节点（防止旧版按索引抽稀吞掉关键拐角）
     if(pts.length>20){
-      const step=pts.length/20;
-      pts=Array.from({length:20},(_,i)=>pts[Math.floor(i*step)%pts.length]);
+      const keep=new Set();
+      for(let i=0;i<pts.length;i++) if(turnAngleAt(pts,i)>=58) keep.add(i);
+      const cum=[0];
+      for(let i=1;i<=pts.length;i++){
+        const a=pts[i-1],b=pts[i%pts.length];
+        cum.push(cum[i-1]+Math.hypot(b.x-a.x,b.y-a.y));
+      }
+      const total=cum[pts.length]||1;
+      const target=20;
+      for(let k=0;k<target&&keep.size<target;k++){
+        const want=(k/target)*total;
+        let bestIdx=0,bestErr=Infinity;
+        for(let i=0;i<pts.length;i++){
+          const err=Math.abs(cum[i]-want);
+          if(err<bestErr){ bestErr=err; bestIdx=i; }
+        }
+        keep.add(bestIdx);
+      }
+      pts=[...keep].sort((a,b)=>a-b).map(i=>pts[i]);
     }
     const n=pts.length;
     const isCorner=new Array(n).fill(false);
     for(let i=0;i<n;i++){
-      const a=pts[(i-1+n)%n],b=pts[i],c=pts[(i+1)%n];
-      const v1x=b.x-a.x,v1y=b.y-a.y,v2x=c.x-b.x,v2y=c.y-b.y;
-      const l1=Math.hypot(v1x,v1y),l2=Math.hypot(v2x,v2y);
-      if(l1<1e-3||l2<1e-3) continue;
-      const cos=Math.max(-1,Math.min(1,(v1x*v2x+v1y*v2y)/(l1*l2)));
-      const turnDeg=Math.acos(cos)*180/Math.PI;
-      if(turnDeg>=62) isCorner[i]=true;
+      if(turnAngleAt(pts,i)>=62) isCorner[i]=true;
     }
     // 仅对非尖角平滑节点做一轮轻度拉普拉斯去锯齿
     const relaxed=pts.map((p,i)=>{
@@ -649,7 +675,12 @@
       const rx=nx*ca-nz*sa,rz=nx*sa+nz*ca;
       return {x:rx,y:ny*ce-rz*se,z:ny*se+rz*ce};
     };
-    const light=rotateNormal(-0.45,-0.72,-0.53);
+    // 观察系三点影棚布光（主光左上前 + 冷调侧轮廓光 + 地面漫反射 + Blinn-Phong 高光）：
+    // 拖拽旋转体块时，高光与明暗随法线实时流动，呈现出真实工业油泥白模的立体体积感！
+    const keyL=[-0.42,-0.68,-0.60];
+    const fillL=[0.64,-0.22,-0.73];
+    const bounceL=[0,0.85,-0.52];
+    const halfV=[-0.23,-0.38,-0.89];
     const faceOf=(id,normal,points3)=>{
       const projected=points3.map(([x,y,z])=>project(x,y,z));
       return {id,normal:rotateNormal(normal[0],normal[1],normal[2]),
@@ -668,20 +699,128 @@
     return faces
       .filter(face=>face.normal.z<0) // 法线朝向相机（观察系 z 分量为负）才可见
       .map(face=>{
-        const shade=Math.min(1,Math.max(0.3,
-          0.45+0.55*Math.max(0,face.normal.x*light.x+face.normal.y*light.y+face.normal.z*light.z)));
-        return {id:face.id,points:face.points,shade};
+        const nx=face.normal.x,ny=face.normal.y,nz=face.normal.z;
+        const key=Math.max(0,nx*keyL[0]+ny*keyL[1]+nz*keyL[2]);
+        const fill=Math.max(0,nx*fillL[0]+ny*fillL[1]+nz*fillL[2]);
+        const bounce=Math.max(0,nx*bounceL[0]+ny*bounceL[1]+nz*bounceL[2]);
+        const spec=Math.pow(Math.max(0,nx*halfV[0]+ny*halfV[1]+nz*halfV[2]),14)*0.18;
+        const shade=Math.min(1,Math.max(0.28,0.28+0.54*key+0.14*fill+0.07*bounce+spec));
+        return {id:face.id,points:face.points,shade,spec,depth:face.depth,normal:face.normal};
       })
       .sort((a,b)=>b.depth-a.depth);
   }
-  // 部件在观察系中的中心深度（多部件画家算法排序用：远的先画）
-  function blockDepth(part,az){
-    const ca=Math.cos(az),sa=Math.sin(az);
-    return part.x*sa+part.z*ca;
+  // 部件在观察系中的中心深度（兼容 2 参调用，传入 el 时精确计算三维俯仰深度，消除遮挡错乱）
+  function blockDepth(part,az,el=0){
+    const ca=Math.cos(az),sa=Math.sin(az),ce=Math.cos(el),se=Math.sin(el);
+    const z1=part.x*sa+part.z*ca;
+    return part.y*se+z1*ce;
+  }
+
+  // 复杂造型 3D 体积比例与空间装配求解器：
+  // 1) 按部件形态类别（body/plinth/canopy/stem/protrusion/inset）协调 3D 厚度，杜绝宽扁底座被压成纸片、细杆失衡；
+  // 2) 内嵌子部件（depthLayer > 0）严格装配在父部件前表面（-z 方向），向父体咬合 embed 消除旋转悬空，向前自然凸起；
+  // 3) 强制左右对称部件同厚度、同 Z 深度，确保 360° 多视角一致。
+  function harmonizeStructure(parts,layouts=[],size){
+    if(!Array.isArray(parts)||!parts.length) return [];
+    const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
+    const boxes=parts.map(p=>outlineBounds(p));
+    const metaOf=i=>(layouts&&layouts[i])||{};
+
+    // 1. 寻找主壳体参考深度（优先 proportionClass/role === 'body'，否则取面积最大的根部件）
+    let bodyIdx=-1,bodyArea=-1;
+    for(let i=0;i<parts.length;i++){
+      const m=metaOf(i);
+      if((m.depthLayer||0)>0) continue;
+      const area=boxes[i].width*boxes[i].height;
+      if(m.proportionClass==='body'||m.role==='body'){ bodyIdx=i; bodyArea=area; break; }
+      if(area>bodyArea){ bodyArea=area; bodyIdx=i; }
+    }
+    if(bodyIdx<0) bodyIdx=0;
+    const bodyBox=boxes[bodyIdx];
+    const bMin=Math.max(12,Math.min(bodyBox.width,bodyBox.height));
+    const bMax=Math.max(bMin,Math.max(bodyBox.width,bodyBox.height));
+    const bodyDepth=bMax/bMin>1.8
+      ? clamp(round(Math.max(bMin*0.78,bMax*0.46)),32,240)
+      : clamp(round(bMin*0.72),28,220);
+
+    // 2. 第一遍：为所有根部件（depthLayer === 0）计算协调厚度与对齐 Z 轴
+    const result=parts.map(p=>clone(p));
+    for(let i=0;i<result.length;i++){
+      const m=metaOf(i);
+      const depthLayer=m.depthLayer||0;
+      if(depthLayer>0) continue;
+      const box=boxes[i];
+      const w=Math.max(4,box.width),h=Math.max(4,box.height);
+      const minDim=Math.min(w,h),maxDim=Math.max(w,h);
+      const cls=m.proportionClass||(i===bodyIdx?'body':m.role==='support'?'plinth':m.role==='top'?'canopy':'part');
+      let nextDepth=bodyDepth;
+      if(i===bodyIdx||cls==='body'){
+        nextDepth=bodyDepth;
+      }else if(cls==='plinth'){
+        // 宽扁底座/托盘：深度与水平宽度和主体深度协调，不按极小高度压扁
+        nextDepth=clamp(round(Math.max(w*0.56,bodyDepth*0.82)),Math.max(24,round(bodyDepth*0.65)),Math.min(260,round(Math.max(w*0.80,bodyDepth*1.15))));
+      }else if(cls==='canopy'){
+        // 宽顶盖/灯罩：与水平宽度和主体深度协调
+        nextDepth=clamp(round(Math.max(w*0.56,bodyDepth*0.85)),Math.max(24,round(bodyDepth*0.68)),Math.min(260,round(Math.max(w*0.82,bodyDepth*1.12))));
+      }else if(cls==='stem'){
+        // 细长支架/连接杆/手柄：截面接近方/圆柱，居中于主轴
+        nextDepth=clamp(round(minDim*1.05),10,Math.max(16,round(bodyDepth*0.52)));
+      }else if(cls==='protrusion'){
+        // 顶部按键/旋钮/侧握把等小附着件
+        nextDepth=clamp(round(Math.min(maxDim*0.68,bodyDepth*0.72)),12,Math.max(16,round(bodyDepth*0.82)));
+      }else{
+        nextDepth=clamp(round(Math.max(minDim*0.68,bodyDepth*0.58)),18,Math.min(240,round(bodyDepth*1.05)));
+      }
+      result[i].depth=round(nextDepth);
+      result[i].z=0;
+      result[i].depthLayer=0;
+    }
+
+    // 3. 对称配对件强制同步厚度与 Z 深度
+    for(let i=0;i<result.length;i++){
+      const m=metaOf(i);
+      const pair=typeof m.symmetricPair==='number'?m.symmetricPair:-1;
+      if(pair>i&&pair<result.length&&(m.depthLayer||0)===0&&((metaOf(pair).depthLayer)||0)===0){
+        const avgD=round((result[i].depth+result[pair].depth)*0.5);
+        const avgZ=round((result[i].z+result[pair].z)*0.5);
+        result[i].depth=avgD; result[pair].depth=avgD;
+        result[i].z=avgZ; result[pair].z=avgZ;
+      }
+    }
+
+    // 4. 第二遍：按 depthLayer 由浅到深装配内嵌子部件到父部件前表面（-z 为正面）
+    const insetOrder=[];
+    for(let i=0;i<result.length;i++){
+      const dl=metaOf(i).depthLayer||0;
+      if(dl>0) insetOrder.push({i,dl});
+    }
+    insetOrder.sort((a,b)=>a.dl-b.dl);
+    for(const {i,dl} of insetOrder){
+      const m=metaOf(i);
+      const pIdx=(typeof m.parentIndex==='number'&&m.parentIndex>=0&&m.parentIndex<result.length)?m.parentIndex:bodyIdx;
+      const parent=result[pIdx]||result[bodyIdx];
+      const box=boxes[i];
+      const minDim=Math.max(6,Math.min(box.width,box.height));
+      const scaleCap=dl>=2?0.24:0.36;
+      const insetDepth=clamp(round(Math.min(minDim*0.42,parent.depth*scaleCap)),6,Math.max(10,round(parent.depth*0.42)));
+      // 向父部件前表面内部咬合 embed（防旋转缝隙），向前（-z）自然凸起
+      const embed=Math.min(5,Math.max(2,insetDepth*0.32));
+      const parentFront=parent.z-parent.depth/2;
+      const insetZ=round(parentFront+embed-insetDepth/2);
+      result[i].depth=insetDepth;
+      result[i].z=insetZ;
+      result[i].depthLayer=dl;
+      result[i].parentId=parent.id;
+    }
+
+    if(size){
+      for(const part of result) validate(part,size);
+    }
+    return result;
   }
 
   return {labels,shapeNames,caption,polygon,createPart,tracePart,updatePart,removePart,variants,diff,editRegion,snapshot,moveNode,editNode,nearestSegment,outline,world,
-    needsNormalize,normalizeParts,outlineBounds,sideRect,topRect,depthSpan,blockFaces,blockDepth,defaultDepth,
+    needsNormalize,normalizeParts,outlineBounds,sideRect,topRect,depthSpan,blockFaces,blockDepth,defaultDepth,harmonizeStructure,
     regularize,describeOutline,measureOutline,suggestShape,standardPoints};
 });
 

@@ -260,61 +260,43 @@
     renderPeek();
   }
 
-  // ── 体块预览小窗：部件包围盒挤出，与画布同步，可拖拽旋转 ──
+  // ── 三维体块预览小窗：投影与油泥着色在 shape-peek.js，这里只管取数与交互 ──
   const peekSvg=$('peekSvg');
-  function tint(hex,k){
-    const n=parseInt(hex.slice(1),16),c=v=>Math.round(v*k);
-    return 'rgb('+c(n>>16&255)+','+c(n>>8&255)+','+c(n&255)+')';
-  }
   function renderPeek(){
     const list=parts().map(part=>gesture?.kind==='move-multi'&&gesture.movedMap?.has(part.id)?gesture.movedMap.get(part.id):gesture?.part?.id===part.id?gesture.part:part);
     $('shapePeek').hidden=!list.length;
-    if(!list.length){peekSvg.replaceChildren();return;}
-    const drawn=[...list]
-      .sort((a,b)=>model.blockDepth(b,orbit.az)-model.blockDepth(a,orbit.az))
-      .map(part=>({part,faces:model.blockFaces(part,orbit.az,orbit.el)}));
-    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
-    for(const {faces} of drawn) for(const face of faces) for(const p of face.points){
-      minX=Math.min(minX,p.x);minY=Math.min(minY,p.y);
-      maxX=Math.max(maxX,p.x);maxY=Math.max(maxY,p.y);
-    }
-    if(!Number.isFinite(minX)) return;
-    const pad=Math.max(8,(maxX-minX)*0.06);
-    peekSvg.setAttribute('viewBox',(minX-pad).toFixed(1)+' '+(minY-pad).toFixed(1)+' '
-      +(maxX-minX+pad*2).toFixed(1)+' '+(maxY-minY+pad*2).toFixed(1));
-    const nodes=[];
-    for(const {part,faces} of drawn){
-      for(const face of faces){
-        const node=svg('polygon');
-        node.setAttribute('points',face.points.map(p=>p.x.toFixed(1)+','+p.y.toFixed(1)).join(' '));
-        node.setAttribute('fill',tint(part.locked?'#d9d5cb':'#ece8dc',face.shade));
-        node.setAttribute('stroke',isSelected(part.id)?'#2f4fd8':part.locked?'#b3afa4':'#8a867b');
-        node.setAttribute('stroke-width',isSelected(part.id)?'2':'0.75');
-        node.setAttribute('stroke-linejoin','round');
-        const title=svg('title');title.textContent=part.name;node.append(title);
-        nodes.push(node);
-      }
-    }
-    peekSvg.replaceChildren(...nodes);
+    window.WuyingShapePeek.render(peekSvg,list,{model,orbit,isSelected,svg});
   }
   peekSvg.onpointerdown=event=>{
     if(event.button!==0) return;
-    peekDrag={x:event.clientX,y:event.clientY,az:orbit.az,el:orbit.el};
+    peekDrag={x:event.clientX,y:event.clientY,az:orbit.az,el:orbit.el,moved:false,hitPartId:event.target?.dataset?.partId||null};
     peekSvg.setPointerCapture(event.pointerId);
     event.preventDefault();
   };
   peekSvg.onpointermove=event=>{
     if(!peekDrag) return;
-    orbit.az=peekDrag.az+(event.clientX-peekDrag.x)*0.008;
-    orbit.el=Math.min(1.2,Math.max(-1.2,peekDrag.el+(event.clientY-peekDrag.y)*0.006));
+    const dx=event.clientX-peekDrag.x,dy=event.clientY-peekDrag.y;
+    if(Math.hypot(dx,dy)>3) peekDrag.moved=true;
+    orbit.az=peekDrag.az+dx*0.008;
+    orbit.el=Math.min(1.2,Math.max(-1.2,peekDrag.el+dy*0.006));
     renderPeek();
   };
   peekSvg.onpointerup=()=>{
-    const dragged=!!peekDrag;
+    const drag=peekDrag;
     peekDrag=null;
-    if(dragged&&sceneOpen&&parts().length) void syncSceneBlockFromParts();
+    if(drag&&!drag.moved&&drag.hitPartId){
+      selected=drag.hitPartId;
+      selectedIds=new Set([drag.hitPartId]);
+      render();
+      return;
+    }
+    if(drag?.moved&&sceneCtrl?.isOpen()&&parts().length) void sceneCtrl.syncFromParts();
   };
   peekSvg.onpointercancel=()=>{peekDrag=null;};
+  peekSvg.ondblclick=()=>{
+    orbit.az=0.5; orbit.el=0.38;
+    renderPeek();
+  };
 
   function updateButtons(){
     const part=active(), picked=selectedParts(), unlockedPicked=picked.filter(p=>!p.locked);
@@ -536,7 +518,7 @@
       redoStack.length=0;
     }
     show(typeof message==='function'?message():message);
-    if(sceneOpen&&parts().length) void syncSceneBlockFromParts();
+    if(sceneCtrl?.isOpen()&&parts().length) void sceneCtrl.syncFromParts();
   }
   async function stepDraftHistory(from,to,key,label){
     if(busy||!from.length) return;
@@ -593,7 +575,7 @@
   $('showReference').onchange=renderCanvas;
   $('triToggle').onchange=()=>{
     triView=$('triToggle').checked;
-    if(triView&&sceneOpen) setSceneOpen(false);
+    if(triView&&sceneCtrl?.isOpen()) sceneCtrl.setOpen(false);
     if(triView&&trace){ trace=false; $('tracePart').setAttribute('aria-pressed','false'); }
     if(triView&&marqueeMode){ marqueeMode=false; $('marqueeTool').setAttribute('aria-pressed','false'); }
     renderControls();renderCanvas();
@@ -651,41 +633,83 @@
     const sheet=document.createElement('canvas');
     sheet.width=source.width;sheet.height=source.height;
     const context=sheet.getContext('2d');
-    context.drawImage(image,0,0,sheet.width,sheet.height);
+    // 与 #shapeReference 的 CSS `object-fit: contain` 严格对齐：等比居中绘制，避免非同画幅参考图被拉伸导致部件位置整体偏移
+    const natW=image.naturalWidth||sheet.width,natH=image.naturalHeight||sheet.height;
+    const fit=Math.min(sheet.width/natW,sheet.height/natH);
+    const dw=natW*fit,dh=natH*fit;
+    const dx=(sheet.width-dw)/2,dy=(sheet.height-dh)/2;
+    context.imageSmoothingQuality='high';
+    context.drawImage(image,dx,dy,dw,dh);
     const pixels=context.getImageData(0,0,sheet.width,sheet.height);
     const granularity=$('splitGranularity')?.value||'standard';
-    const maxParts=granularity==='coarse'?6:granularity==='fine'?14:10;
-    const minAreaFactor=granularity==='coarse'?0.0022:granularity==='fine'?0.0007:0.0012;
+    const maxParts=granularity==='coarse'?10:granularity==='fine'?30:22;
+    const minAreaFactor=granularity==='coarse'?0.0018:granularity==='fine'?0.00035:0.00065;
     const detected=vectorize.detectFromImage(pixels.data,sheet.width,sheet.height,
       {minPixels:Math.round(sheet.width*sheet.height/9000),minArea:sheet.width*sheet.height*minAreaFactor,maxParts,granularity});
     const found=detected.parts;
     if(!found.length) throw new Error('底图里没找到可拆分的轮廓线：可切换到「精细拆分」，或先回到草图跑一次「整理线稿」再试。');
-    let created=0, curvedCount=0;
+    let created=0, curvedCount=0, insetCount=0;
     const modeLabel=detected.mode==='render'?'三维轮廓分件':'线稿轮廓分件';
     const granLabel=granularity==='coarse'?'粗分':granularity==='fine'?'精细':'标准';
+    const roleTag=role=>({body:'主体',top:'上部',support:'底部',inset:'内嵌'})[role]||'';
+    const boxIouFn=vectorize.boxIou||((a,b)=>{
+      const x0=Math.max(a.x,b.x),y0=Math.max(a.y,b.y);
+      const x1=Math.min(a.x+a.width,b.x+b.width),y1=Math.min(a.y+a.height,b.y+b.height);
+      if(x1<=x0||y1<=y0) return 0;
+      const inter=(x1-x0)*(y1-y0),union=a.width*a.height+b.width*b.height-inter;
+      return union>0?inter/union:0;
+    });
     await saveDraft((items,source0)=>{
-      // 保留已锁定的部件，替换旧的未锁定部件，避免反复点拆分造成重叠重复（Ctrl+Z 可一键撤回）
+      // 保留已锁定的部件，替换旧的未锁定部件，并跳过与已锁部件高度重叠的候选，避免反复拆分重叠
       const next=items.filter(item=>item.locked);
-      for(const candidate of found){
+      const lockedBoxes=next.map(item=>model.outlineBounds(item));
+      const newParts=[],newLayouts=[],origToNew=new Map();
+      for(let idx=0;idx<found.length;idx++){
+        const candidate=found[idx];
+        if(candidate.bounds&&lockedBoxes.some(lb=>boxIouFn(lb,candidate.bounds)>=0.72)) continue;
         try {
-          const traced=model.tracePart(uid(),nextName(next),candidate.points,source0);
+          const role=candidate.layout?.role||'part';
+          const seq=String(next.length+newParts.length+1).padStart(2,'0');
+          const tag=roleTag(role);
+          const label=tag?'部件 '+seq+'（'+tag+'）':'部件 '+seq;
+          const traced=model.tracePart(uid(),label,candidate.points,source0);
           const fit=model.regularize(traced,source0);
-          const accept=fit.ok && (fit.target==='compound' ? fit.score>=.72 : fit.score>=.82);
+          let chosen=traced;
+          const origBox=model.outlineBounds(traced);
+          const accept=fit.ok && (fit.target==='compound' ? fit.score>=.78 : fit.score>=.85);
           if(accept){
-            next.push(fit.part);
-          }else{
-            // 非规则几何/复合矩形的有机轮廓自动转为平滑可调的完整贝塞尔曲线
-            const smooth=model.regularize(traced,source0,{target:'curve'});
-            if(smooth.ok){ next.push(smooth.part); curvedCount++; }
-            else next.push(traced);
+            // 位置偏差守卫：仅当规整为标准几何体且包围盒 IoU ≥ 0.86 时采纳；其余保持精准贴合轮廓线的锐利多边形，避免自动贝塞尔圆化导致直线结构塌陷变形
+            const fitBox=model.outlineBounds(fit.part);
+            if(boxIouFn(origBox,fitBox)>=0.86){
+              chosen=fit.part;
+            }
           }
+          if((candidate.layout?.depthLayer||0)>0) insetCount++;
+          origToNew.set(idx,newParts.length);
+          newParts.push(chosen);
+          newLayouts.push(candidate.layout?{...candidate.layout}:{});
           created++;
         }
         catch{ /* 轮廓不闭合或过于复杂：跳过，不打断其余部件 */ }
       }
       if(!created) throw new Error('识别到的轮廓不够闭合，可切换到「精细拆分」或先整理线稿再试。');
+      // 重映射 parentIndex / symmetricPair / attachTo 到新数组索引，再统一执行 3D 体积比例与空间装配求解
+      const mappedLayouts=newLayouts.map(lay=>{
+        const remap=k=>(typeof k==='number'&&origToNew.has(k))?origToNew.get(k):-1;
+        return {
+          ...lay,
+          parentIndex:remap(lay.parentIndex),
+          attachTo:remap(lay.attachTo),
+          symmetricPair:remap(lay.symmetricPair)
+        };
+      });
+      const assembled=model.harmonizeStructure
+        ? model.harmonizeStructure(newParts,mappedLayouts,source0)
+        : newParts;
+      for(const p of assembled) next.push(p);
       return next;
-    },()=>'已按'+modeLabel+'（'+granLabel+'）拆分为 '+created+' 个独立部件'
+    },()=>'已按'+modeLabel+'（'+granLabel+'）解析并拆分为 '+created+' 个独立部件'
+      +(insetCount?'（含 '+insetCount+' 个内嵌层级部件）':'')
       +(curvedCount?'（含 '+curvedCount+' 条平滑曲线，可拖节点、框选或 Ctrl+Z 撤回）':'')+'。');
     if(created){ selected=null; selectedIds=new Set(); }
   }
@@ -988,54 +1012,99 @@
     renderCanvas();
     if(gesture) canvas.setPointerCapture(event.pointerId);
   };
+  let canvasRaf=0, dragSyncTimer=0, lastDragSyncAt=0;
+  function scheduleCanvasRender(){
+    if(canvasRaf) return;
+    canvasRaf=requestAnimationFrame(()=>{
+      canvasRaf=0;
+      renderCanvas();
+    });
+  }
+  function livePartsDuringGesture(){
+    if(!gesture) return parts();
+    if(gesture.kind==='move-multi'&&gesture.movedMap){
+      return parts().map(p=>gesture.movedMap.get(p.id)||p);
+    }
+    if(gesture.part){
+      return parts().map(p=>p.id===gesture.part.id?gesture.part:p);
+    }
+    return parts();
+  }
+  // P3 拖动中 140 ms 实时同步体块到右侧实时预览（免落盘直出预览）
+  function scheduleDragLiveSync(){
+    if(!sceneCtrl?.isOpen()||!gesture||gesture.points||gesture.kind==='marquee') return;
+    const now=performance.now();
+    const elapsed=now-lastDragSyncAt;
+    if(elapsed>=140){
+      lastDragSyncAt=now;
+      clearTimeout(dragSyncTimer);dragSyncTimer=0;
+      void sceneCtrl.syncFromParts(livePartsDuringGesture(),{dragging:true});
+      return;
+    }
+    if(dragSyncTimer) return;
+    dragSyncTimer=setTimeout(()=>{
+      dragSyncTimer=0;
+      if(!gesture||!sceneCtrl?.isOpen()) return;
+      lastDragSyncAt=performance.now();
+      void sceneCtrl.syncFromParts(livePartsDuringGesture(),{dragging:true});
+    },Math.max(16,140-elapsed));
+  }
   canvas.onpointermove=event=>{
     if(gesture?.id!==event.pointerId) return;
-    const point=canvasPoint(event);
-    if(gesture.points){
-      const last=gesture.points.at(-1);
-      if(gesture.points.length<700&&Math.hypot(last.x-point.x,last.y-point.y)>.9) gesture.points.push(point);
-    }else if(gesture.kind==='node'){
-      // P2：屏幕坐标 → 部件归一化局部坐标（逆旋转 + 逆缩放），自交/退化就保持上一合法形状
-      const part=gesture.source;
-      const angle=part.angle*Math.PI/180,c=Math.cos(angle),s=Math.sin(angle);
-      const dx=point.x-part.x,dy=point.y-part.y;
-      const local={x:(dx*c+dy*s)/(part.width||1),y:(-dx*s+dy*c)/(part.height||1)};
-      const result=model.editNode(part,gesture.index,gesture.control||'anchor',local,event.altKey);
-      if(result.ok){ gesture.part=result.part; gesture.invalid=false; }
-      else gesture.invalid=true;
-    }else if(gesture.kind==='scale'){
-      const {source,start}=gesture,rad=source.angle*Math.PI/180;
-      const dx=point.x-start.x,dy=point.y-start.y;
-      const width=source.width+2*gesture.sx*(dx*Math.cos(rad)+dy*Math.sin(rad));
-      const height=event.shiftKey?source.height*width/source.width:source.height+2*gesture.sy*(dy*Math.cos(rad)-dx*Math.sin(rad));
-      try{gesture.part=model.updatePart([source],source.id,{width,height},asset())[0];}catch{}
-    }else if(gesture.kind==='marquee'){
-      gesture.current=point;
-    }else if(gesture.kind==='move-multi'){
-      const dx=point.x-gesture.start.x, dy=point.y-gesture.start.y;
-      gesture.dx=dx; gesture.dy=dy;
-      const nextMap=new Map();
-      const size=asset();
-      for(const src of gesture.sources){
-        try{ nextMap.set(src.id,model.updatePart([src],src.id,{x:src.x+dx,y:src.y+dy},size)[0]); }
-        catch{ nextMap.set(src.id,gesture.movedMap.get(src.id)||src); }
+    const samples=gesture.points&&typeof event.getCoalescedEvents==='function'
+      ?(event.getCoalescedEvents().length?event.getCoalescedEvents():[event])
+      :[event];
+    for(const sample of samples){
+      const point=canvasPoint(sample);
+      if(gesture.points){
+        const last=gesture.points.at(-1);
+        if(gesture.points.length<700&&Math.hypot(last.x-point.x,last.y-point.y)>.9) gesture.points.push(point);
+      }else if(gesture.kind==='node'){
+        // P2：屏幕坐标 → 部件归一化局部坐标（逆旋转 + 逆缩放），自交/退化就保持上一合法形状
+        const part=gesture.source;
+        const angle=part.angle*Math.PI/180,c=Math.cos(angle),s=Math.sin(angle);
+        const dx=point.x-part.x,dy=point.y-part.y;
+        const local={x:(dx*c+dy*s)/(part.width||1),y:(-dx*s+dy*c)/(part.height||1)};
+        const result=model.editNode(part,gesture.index,gesture.control||'anchor',local,sample.altKey);
+        if(result.ok){ gesture.part=result.part; gesture.invalid=false; }
+        else gesture.invalid=true;
+      }else if(gesture.kind==='scale'){
+        const {source,start}=gesture,rad=source.angle*Math.PI/180;
+        const dx=point.x-start.x,dy=point.y-start.y;
+        const width=source.width+2*gesture.sx*(dx*Math.cos(rad)+dy*Math.sin(rad));
+        const height=sample.shiftKey?source.height*width/source.width:source.height+2*gesture.sy*(dy*Math.cos(rad)-dx*Math.sin(rad));
+        try{gesture.part=model.updatePart([source],source.id,{width,height},asset())[0];}catch{}
+      }else if(gesture.kind==='marquee'){
+        gesture.current=point;
+      }else if(gesture.kind==='move-multi'){
+        const dx=point.x-gesture.start.x, dy=point.y-gesture.start.y;
+        gesture.dx=dx; gesture.dy=dy;
+        const nextMap=new Map();
+        const size=asset();
+        for(const src of gesture.sources){
+          try{ nextMap.set(src.id,model.updatePart([src],src.id,{x:src.x+dx,y:src.y+dy},size)[0]); }
+          catch{ nextMap.set(src.id,gesture.movedMap.get(src.id)||src); }
+        }
+        gesture.movedMap=nextMap;
+      }else if(gesture.kind==='move'){
+        const {source,start}=gesture;
+        const patch={x:source.x+point.x-start.x,y:source.y+point.y-start.y};
+        try{gesture.part=model.updatePart([source],source.id,patch,asset())[0];}catch{}
+      }else if(gesture.kind==='z'){
+        const delta=gesture.axis==='x'?point.x-gesture.start.x:point.y-gesture.start.y;
+        gesture.part={...gesture.source,z:Math.round((gesture.source.z+delta)*100)/100};
+      }else if(gesture.kind==='depth'){
+        const delta=gesture.mode==='side'?point.x-gesture.start.x:point.y-gesture.start.y;
+        gesture.part={...gesture.source,depth:Math.max(4,Math.round((gesture.source.depth+delta)*100)/100)};
       }
-      gesture.movedMap=nextMap;
-    }else if(gesture.kind==='move'){
-      const {source,start}=gesture;
-      const patch={x:source.x+point.x-start.x,y:source.y+point.y-start.y};
-      try{gesture.part=model.updatePart([source],source.id,patch,asset())[0];}catch{}
-    }else if(gesture.kind==='z'){
-      const delta=gesture.axis==='x'?point.x-gesture.start.x:point.y-gesture.start.y;
-      gesture.part={...gesture.source,z:Math.round((gesture.source.z+delta)*100)/100};
-    }else if(gesture.kind==='depth'){
-      const delta=gesture.mode==='side'?point.x-gesture.start.x:point.y-gesture.start.y;
-      gesture.part={...gesture.source,depth:Math.max(4,Math.round((gesture.source.depth+delta)*100)/100)};
     }
-    renderCanvas();
+    scheduleCanvasRender();
+    scheduleDragLiveSync();
   };
   canvas.onpointerup=event=>{
     if(gesture?.id!==event.pointerId) return;
+    if(canvasRaf){cancelAnimationFrame(canvasRaf);canvasRaf=0;}
+    clearTimeout(dragSyncTimer);dragSyncTimer=0;
     const final=gesture;
     gesture=undefined;renderCanvas();
     if(final.kind==='marquee'){
@@ -1093,7 +1162,11 @@
       }
     }
   };
-  canvas.onpointercancel=()=>{gesture=undefined;renderCanvas();};
+  canvas.onpointercancel=()=>{
+    if(canvasRaf){cancelAnimationFrame(canvasRaf);canvasRaf=0;}
+    clearTimeout(dragSyncTimer);dragSyncTimer=0;
+    gesture=undefined;renderCanvas();
+  };
 
   $('partAiForm').onsubmit=event=>{
     event.preventDefault();
@@ -1119,1146 +1192,31 @@
   };
   $('partAiCancel').onclick=()=>controller?.abort();
 
-  // ── P8 Krea 式 50/50 实时交互场景编辑（替代原实时辅助） ──
-  const sceneApi=()=>window.WuyingSceneBoard;
-  const sceneSwatches=['#d64538','#e87a2e','#e5b949','#6e9c4f','#6da9d8','#4d699e','#9e744f','#4e5058','#dfd3bc','#f4f4f2'];
-  const SCENE_URL_CACHE_LIMIT=12;
-  let sceneOpen=false, sceneBusy=false, scenePending=null, sceneTimer=0, sceneRevision=0;
-  let scenePreviewUrl='', sceneSamplingUrl='', sceneResult=null, sceneAbort=null, sceneActiveAutomatic=false;
-  let sceneTool='select', sceneSelected=null, sceneTier='speed';
-  let scenePaintSeq=0, scenePaintRaf=0, sceneLastRenderedSig='';
-  let scenePromptTimer=0, scenePendingPrompt=null;
-  let sceneStrengthTimer=0, scenePendingStrength=null;
-  let sceneWheelTimer=0, scenePendingWheel=null;
-  const sceneBrush={color:'#d64538',size:38,opacity:.95,layer:'front'};
-  const sceneItemUrls=new Map();
-
-  function setSceneStatus(message,error=false){
-    const el=$('sceneStatus');
-    if(!el) return;
-    el.textContent=message||'';
-    el.dataset.error=String(!!error);
-  }
-  function sceneOf(){
-    const api=sceneApi();
-    return api?api.normalizeScene(asset()?.render?.scene):null;
-  }
-  async function writeScene(mutate,extraBlobs=[]){
-    const api=sceneApi();
-    if(!api) return null;
-    let snapshot=null;
-    try{
-      doc=await store.change(current=>{
-        const target=current.assets[id];
-        if(!target) return;
-        const scene=api.normalizeScene(target.render?.scene);
-        mutate(scene);
-        snapshot=scene;
-        target.render={...(target.render||{}),scene};
-      },extraBlobs);
-      return snapshot;
-    }catch(error){
-      setSceneStatus('保存场景状态失败：'+(error?.message||'请稍后重试'),true);
-      return null;
-    }
-  }
-  async function flushScenePendingEdits(){
-    const hasPrompt=scenePendingPrompt!==null;
-    const hasStrength=scenePendingStrength!==null;
-    const hasWheel=scenePendingWheel!==null;
-    if(!hasPrompt&&!hasStrength&&!hasWheel) return;
-    clearTimeout(scenePromptTimer); scenePromptTimer=0;
-    clearTimeout(sceneStrengthTimer); sceneStrengthTimer=0;
-    clearTimeout(sceneWheelTimer); sceneWheelTimer=0;
-    const promptVal=scenePendingPrompt; scenePendingPrompt=null;
-    const strengthVal=scenePendingStrength; scenePendingStrength=null;
-    const wheelVal=scenePendingWheel; scenePendingWheel=null;
-    await writeScene(scene=>{
-      if(hasPrompt) scene.prompt=promptVal;
-      if(hasStrength) scene.strength=strengthVal;
-      if(hasWheel&&wheelVal){
-        const target=findSceneItem(scene,wheelVal.kind,wheelVal.id);
-        if(target) target.scale=wheelVal.scale;
-      }
-    });
-  }
-  function orbitDegrees(){
-    return {
-      azimuth:Math.round((orbit.az||0)*180/Math.PI),
-      elevation:Math.round((orbit.el||0)*180/Math.PI)
-    };
-  }
-  async function syncSceneBlockFromParts(){
-    const list=parts();
-    if(!list.length||!window.WuyingBlockRender?.renderBlockClayBlob) return false;
-    try{
-      const deg=orbitDegrees();
-      const blob=await window.WuyingBlockRender.renderBlockClayBlob(list,640,640,deg.azimuth,deg.elevation);
-      if(!blob) return false;
-      const blobId=uid();
-      await writeScene(scene=>{
-        const base=scene.product||sceneApi().newProduct({blobId,source:'block'});
-        scene.product={...base,blobId,cutoutBlobId:blobId,source:'block',angle:deg};
-      },[{id:blobId,blob}]);
-      sceneLastRenderedSig='';
-      if(sceneOpen){
-        await paintScene();
-        setSceneStatus('已同步当前体块造型（水平 '+deg.azimuth+'° / 俯仰 '+deg.elevation+'°）。');
-        scheduleSceneShot(200);
-      }
-      return true;
-    }catch{ return false; }
-  }
-  function sceneProductSource(){
-    const current=asset();
-    if(current?.render?.mold?.blobId) return {blobId:current.render.mold.blobId,source:'mold'};
-    if(current?.render?.final?.blobId) return {blobId:current.render.final.blobId,source:'final'};
-    if(current?.draft?.reference?.blobId) return {blobId:current.draft.reference.blobId,source:'reference'};
-    const layers=current?.layers||[];
-    for(let i=layers.length-1;i>=0;i-=1){
-      if(layers[i]?.visible!==false&&layers[i]?.blobId) return {blobId:layers[i].blobId,source:'layer'};
-    }
-    return null;
-  }
-  function sceneHasContent(scene){
-    if(!scene) return false;
-    return !!(scene.product||scene.props?.length||scene.strokes?.length||scene.blocks?.length||String(scene.prompt||'').trim());
-  }
-  function sceneSizes(){
-    const stage=$('shapeStage');
-    const current=asset();
-    const srcW=current?.width||1024;
-    const srcH=current?.height||768;
-    if(sceneOpen&&stage&&stage.clientWidth>120&&stage.clientHeight>120){
-      const cols=getComputedStyle(stage).gridTemplateColumns.trim().split(/\s+/).length;
-      const stacked=cols===1;
-      const dockReserve=stacked?176:160;
-      const availW=stacked?Math.max(120,stage.clientWidth-32):Math.max(120,(stage.clientWidth-32-14)/2);
-      const availH=stacked?Math.max(100,(stage.clientHeight-dockReserve-14)/2-28):Math.max(120,stage.clientHeight-dockReserve-30);
-      const scale=Math.min(availW/srcW,availH/srcH);
-      return {width:Math.max(96,Math.floor(srcW*scale)),height:Math.max(72,Math.floor(srcH*scale))};
-    }
-    const scale=Math.min(480/srcW,360/srcH);
-    return {width:Math.max(96,Math.floor(srcW*scale)),height:Math.max(72,Math.floor(srcH*scale))};
-  }
-  function pruneSceneItemUrls(keepKeys=new Set()){
-    for(const [key,url] of [...sceneItemUrls.entries()]){
-      if(!keepKeys.has(key)&&sceneItemUrls.size>SCENE_URL_CACHE_LIMIT){
-        URL.revokeObjectURL(url);
-        sceneItemUrls.delete(key);
-      }
-    }
-  }
-  async function resolveSceneDisplayUrl(cacheKey,blobId,cutout=false){
-    if(sceneItemUrls.has(cacheKey)){
-      const hit=sceneItemUrls.get(cacheKey);
-      sceneItemUrls.delete(cacheKey);
-      sceneItemUrls.set(cacheKey,hit);
-      return hit;
-    }
-    const blob=await store.getBlob(blobId).catch(()=>null);
-    if(!blob) return '';
-    let finalBlob=blob;
-    if(cutout&&sceneApi()?.prepareProduct){
-      try{
-        const prepared=await sceneApi().prepareProduct(blob,{cacheKey:'disp:'+blobId});
-        if(prepared?.canvas){
-          finalBlob=await new Promise(resolve=>prepared.canvas.toBlob(b=>resolve(b||blob),'image/png'));
-        }
-      }catch{}
-    }
-    const url=URL.createObjectURL(finalBlob);
-    sceneItemUrls.set(cacheKey,url);
-    pruneSceneItemUrls(new Set([cacheKey]));
-    return url;
-  }
-  function waitImgSize(img){
-    return new Promise(resolve=>{
-      if(img.naturalWidth>0) return resolve();
-      img.addEventListener('load',resolve,{once:true});
-      img.addEventListener('error',resolve,{once:true});
-      setTimeout(resolve,2000);
-    });
-  }
-  function paintSceneStrokeLayers(scene,width,height,activeStroke=null,onlyLayer=null){
-    const api=sceneApi();
-    if(!api) return;
-    const list=activeStroke?[...(scene?.strokes||[]),activeStroke]:(scene?.strokes||[]);
-    const targets=onlyLayer==='back'
-      ?[['scenePaintBack','back']]
-      :onlyLayer==='front'
-        ?[['scenePaintFront','front']]
-        :[['scenePaintBack','back'],['scenePaintFront','front']];
-    for(const [canvasId,layerName] of targets){
-      const c=$(canvasId);
-      if(!c) continue;
-      if(c.width!==width||c.height!==height){c.width=width;c.height=height;}
-      const ctx=c.getContext('2d');
-      ctx.clearRect(0,0,width,height);
-      if(list.length) api.renderStrokes(ctx,list,width,height,layerName);
-    }
-  }
-  function setSceneSelection(next){
-    sceneSelected=next;
-    for(const el of document.querySelectorAll('#sceneLayer .scene-item')){
-      const match=!!next&&el.dataset.itemKind===next.kind&&el.dataset.itemId===next.id;
-      el.dataset.selected=String(match);
-    }
-  }
-  function setSceneTool(tool){
-    sceneTool=tool==='brush'||tool==='erase'?tool:'select';
-    const board=$('studioSceneBoard');
-    if(board) board.dataset.sceneTool=sceneTool;
-    for(const btn of document.querySelectorAll('[data-scene-tool]')){
-      btn.setAttribute('aria-pressed',String(btn.dataset.sceneTool===sceneTool));
-    }
-    if(sceneTool!=='select') setSceneSelection(null);
-    const cursor=$('sceneBrushCursor');
-    if(cursor&&sceneTool==='select') cursor.hidden=true;
-    const tip=$('sceneTip');
-    if(tip){
-      tip.textContent=sceneTool==='brush'
-        ?'画笔模式：直接涂色块/画人物 · 右侧实时生成实景'
-        :sceneTool==='erase'
-          ?'橡皮模式：擦除当前层的手绘笔迹'
-          :'选择模式：拖动移动 · 拉四角缩放 · Delete 删除';
-    }
-  }
-  function syncBrushUi(){
-    const dot=$('sceneColorDot');
-    if(dot) dot.style.background=sceneBrush.color;
-    const summary=$('sceneBrushSummary');
-    if(summary) summary.textContent=Math.round(sceneBrush.size)+'px';
-    const colorInput=$('sceneBrushColor');
-    if(colorInput&&document.activeElement!==colorInput) colorInput.value=sceneBrush.color;
-    const opInput=$('sceneBrushOpacity');
-    if(opInput) opInput.value=String(Math.round(sceneBrush.opacity*100));
-    const opOut=$('sceneBrushOpacityVal');
-    if(opOut) opOut.textContent=Math.round(sceneBrush.opacity*100)+'%';
-    const szInput=$('sceneBrushSize');
-    if(szInput) szInput.value=String(Math.round(sceneBrush.size));
-    const szOut=$('sceneBrushSizeVal');
-    if(szOut) szOut.textContent=Math.round(sceneBrush.size)+' px';
-    for(const sw of document.querySelectorAll('#sceneSwatches .scene-swatch')){
-      sw.setAttribute('aria-pressed',String(sw.dataset.color?.toLowerCase()===sceneBrush.color.toLowerCase()));
-    }
-    for(const btn of document.querySelectorAll('[data-paint-layer]')){
-      btn.setAttribute('aria-pressed',String(btn.dataset.paintLayer===sceneBrush.layer));
-    }
-  }
-  function createSceneItemEl(kind,itemId){
-    const wrap=document.createElement('div');
-    wrap.className='scene-item';
-    wrap.dataset.itemKind=kind;
-    wrap.dataset.itemId=itemId;
-    wrap.dataset.selected='false';
-    const img=document.createElement('img');
-    if(kind==='product') img.id='sceneProduct';
-    img.alt=kind==='product'?'场景中的产品':'场景素材';
-    img.draggable=false;
-    wrap.append(img);
-    for(const corner of ['nw','ne','sw','se']){
-      const handle=document.createElement('span');
-      handle.className='scene-handle';
-      handle.dataset.corner=corner;
-      wrap.append(handle);
-    }
-    const del=document.createElement('button');
-    del.type='button';
-    del.className='scene-item-del';
-    del.title='删除对象';
-    del.setAttribute('aria-label','删除对象');
-    del.textContent='×';
-    del.addEventListener('pointerdown',event=>event.stopPropagation());
-    del.addEventListener('click',event=>{
-      event.stopPropagation();
-      void removeSceneItem(kind,itemId);
-    });
-    wrap.append(del);
-    bindSceneItem(wrap,img,kind,itemId);
-    return wrap;
-  }
-  async function removeSceneItem(kind,itemId){
-    await writeScene(scene=>{
-      if(kind==='product') scene.product=null;
-      else scene.props=(scene.props||[]).filter(p=>p.id!==itemId);
-    });
-    setSceneSelection(null);
-    await paintScene();
-    scheduleSceneShot();
-  }
-  async function paintScene(){
-    const api=sceneApi();
-    if(!api||!sceneOpen) return;
-    const paintId=++scenePaintSeq;
-    const scene=sceneOf();
-    const current=asset();
-    if(!scene||!current) return;
-    const {width,height}=sceneSizes();
-    const host=$('studioSceneBoard');
-    host.style.width=width+'px';
-    host.style.height=height+'px';
-    const previewFrame=$('scenePreviewFrame');
-    if(previewFrame){
-      previewFrame.style.width=width+'px';
-      previewFrame.style.height=height+'px';
-    }
-    const bd=$('sceneBackdrop');
-    if(bd.width!==width||bd.height!==height){bd.width=width;bd.height=height;}
-    const context=bd.getContext('2d');
-    context.fillStyle=scene.backdrop;
-    context.fillRect(0,0,width,height);
-    for(const block of [...scene.blocks].sort((a,b)=>b.y-a.y)){
-      context.fillStyle=block.color;
-      context.fillRect(block.x*width,block.y*height,block.w*width,block.h*height);
-    }
-    paintSceneStrokeLayers(scene,width,height);
-    const layer=$('sceneLayer');
-    const wanted=[];
-    for(const prop of scene.props||[]){
-      wanted.push({kind:'prop',id:prop.id,item:prop,blobId:prop.blobId,cutout:true});
-    }
-    if(scene.product){
-      const imageId=scene.product.cutoutBlobId||scene.product.blobId;
-      wanted.push({kind:'product',id:'product',item:scene.product,blobId:imageId,fallbackBlobId:scene.product.blobId,cutout:!scene.product.cutoutBlobId});
-    }
-    const wantedKeys=new Set(wanted.map(entry=>entry.kind+':'+entry.id));
-    for(const child of [...layer.querySelectorAll('.scene-item')]){
-      const key=child.dataset.itemKind+':'+child.dataset.itemId;
-      if(!wantedKeys.has(key)) child.remove();
-    }
-    const empty=$('sceneEmpty');
-    if(empty) empty.hidden=!!(scene.product||(scene.props&&scene.props.length)||(scene.strokes&&scene.strokes.length));
-    const activeCacheKeys=new Set();
-    for(const entry of wanted){
-      if(paintId!==scenePaintSeq||!sceneOpen) return;
-      let wrap=layer.querySelector(`.scene-item[data-item-kind="${entry.kind}"][data-item-id="${entry.id}"]`);
-      if(!wrap){
-        wrap=createSceneItemEl(entry.kind,entry.id);
-        layer.append(wrap);
-      }
-      const img=wrap.querySelector('img');
-      const cacheKey=entry.blobId+(entry.cutout?':cutout':':raw');
-      activeCacheKeys.add(cacheKey);
-      if(img.dataset.blob!==cacheKey){
-        let url=await resolveSceneDisplayUrl(cacheKey,entry.blobId,entry.cutout);
-        if(paintId!==scenePaintSeq||!sceneOpen) return;
-        if(!url&&entry.fallbackBlobId){
-          const fbKey=entry.fallbackBlobId+':cutout';
-          activeCacheKeys.add(fbKey);
-          url=await resolveSceneDisplayUrl(fbKey,entry.fallbackBlobId,true);
-          if(paintId!==scenePaintSeq||!sceneOpen) return;
-        }
-        if(!url) continue;
-        img.dataset.blob=cacheKey;
-        img.src=url;
-        await waitImgSize(img);
-        if(paintId!==scenePaintSeq||!sceneOpen) return;
-      }
-      const box=api.productBox(entry.item,width,height,img.naturalWidth||1,img.naturalHeight||1);
-      if(!box) continue;
-      wrap.style.left=box.left+'px';
-      wrap.style.top=box.top+'px';
-      wrap.style.width=box.width+'px';
-      wrap.style.height=box.height+'px';
-      wrap.style.transform='rotate('+(Number(entry.item.rotate)||0)+'deg)';
-      const isPicked=!!sceneSelected&&sceneSelected.kind===entry.kind&&sceneSelected.id===entry.id;
-      wrap.dataset.selected=String(isPicked);
-    }
-    pruneSceneItemUrls(activeCacheKeys);
-  }
-  function findSceneItem(scene,kind,itemId){
-    if(!scene) return null;
-    if(kind==='product') return scene.product;
-    return (scene.props||[]).find(p=>p.id===itemId)||null;
-  }
-  function bindSceneItem(wrap,img,kind,itemId){
-    let drag=null;
-    const api=sceneApi();
-    wrap.addEventListener('pointerdown',event=>{
-      if(event.button!==0||sceneTool!=='select') return;
-      event.preventDefault();
-      event.stopPropagation();
-      setSceneSelection({kind,id:itemId});
-      const rect=$('studioSceneBoard').getBoundingClientRect();
-      const scene=sceneOf();
-      const item=findSceneItem(scene,kind,itemId);
-      if(!item) return;
-      const handle=event.target.closest('.scene-handle');
-      if(handle){
-        const box=api.productBox(item,rect.width,rect.height,img.naturalWidth||1,img.naturalHeight||1);
-        const cx=rect.left+box.centerX, cy=rect.top+box.baseY-box.height/2;
-        const startDist=Math.max(12,Math.hypot(event.clientX-cx,event.clientY-cy));
-        drag={mode:'resize',cx,cy,startDist,scale:item.scale,width:rect.width,height:rect.height,item};
-      }else{
-        drag={mode:'move',startX:event.clientX,startY:event.clientY,x:item.x,y:item.y,width:rect.width,height:rect.height};
-      }
-      wrap.dataset.drag='true';
-      wrap.setPointerCapture(event.pointerId);
-    });
-    wrap.addEventListener('pointermove',event=>{
-      if(!drag) return;
-      const scene=sceneOf();
-      const item=findSceneItem(scene,kind,itemId);
-      if(!item) return;
-      if(drag.mode==='resize'){
-        const dist=Math.max(8,Math.hypot(event.clientX-drag.cx,event.clientY-drag.cy));
-        const nextScale=Math.min(1.4,Math.max(.08,drag.scale*(dist/drag.startDist)));
-        drag.nextScale=nextScale;
-        const box=api.productBox({...item,scale:nextScale},drag.width,drag.height,img.naturalWidth||1,img.naturalHeight||1);
-        if(!box) return;
-        wrap.style.left=box.left+'px';wrap.style.top=box.top+'px';wrap.style.width=box.width+'px';wrap.style.height=box.height+'px';
-        return;
-      }
-      const x=Math.min(1.08,Math.max(-.08,drag.x+(event.clientX-drag.startX)/drag.width));
-      const y=Math.min(1.06,Math.max(.06,drag.y+(event.clientY-drag.startY)/drag.height));
-      const box=api.productBox({...item,x,y},drag.width,drag.height,img.naturalWidth||1,img.naturalHeight||1);
-      if(!box) return;
-      wrap.style.left=box.left+'px';wrap.style.top=box.top+'px';
-    });
-    wrap.addEventListener('pointerup',async event=>{
-      if(!drag) return;
-      const currentDrag=drag;
-      drag=null;
-      wrap.dataset.drag='false';
-      if(currentDrag.mode==='resize'){
-        if(!currentDrag.nextScale) return;
-        await writeScene(scene=>{
-          const target=findSceneItem(scene,kind,itemId);
-          if(target) target.scale=currentDrag.nextScale;
-        });
-        scheduleSceneShot(220);
-        return;
-      }
-      const deltaX=event.clientX-currentDrag.startX, deltaY=event.clientY-currentDrag.startY;
-      if(Math.abs(deltaX)<1&&Math.abs(deltaY)<1) return;
-      await writeScene(scene=>{
-        const target=findSceneItem(scene,kind,itemId);
-        if(!target) return;
-        target.x=Math.min(1.08,Math.max(-.08,currentDrag.x+deltaX/currentDrag.width));
-        target.y=Math.min(1.06,Math.max(.06,currentDrag.y+deltaY/currentDrag.height));
-      });
-      scheduleSceneShot(220);
-    });
-    const cancelDrag=()=>{
-      if(!drag) return;
-      drag=null;
-      wrap.dataset.drag='false';
-      void paintScene();
-    };
-    wrap.addEventListener('pointercancel',cancelDrag);
-    wrap.addEventListener('lostpointercapture',cancelDrag);
-    wrap.addEventListener('wheel',event=>{
-      if(sceneTool!=='select') return;
-      event.preventDefault();
-      const scene=sceneOf();
-      const item=findSceneItem(scene,kind,itemId);
-      if(!item) return;
-      const baseScale=scenePendingWheel&&scenePendingWheel.kind===kind&&scenePendingWheel.id===itemId
-        ?scenePendingWheel.scale:item.scale;
-      const scale=Math.min(1.4,Math.max(.08,baseScale*(event.deltaY>0?.94:1.06)));
-      scenePendingWheel={kind,id:itemId,scale};
-      const rect=$('studioSceneBoard').getBoundingClientRect();
-      const box=api.productBox({...item,scale},rect.width,rect.height,img.naturalWidth||1,img.naturalHeight||1);
-      if(box){
-        wrap.style.left=box.left+'px';wrap.style.top=box.top+'px';wrap.style.width=box.width+'px';wrap.style.height=box.height+'px';
-      }
-      clearTimeout(sceneWheelTimer);
-      sceneWheelTimer=setTimeout(async()=>{
-        await flushScenePendingEdits();
-        scheduleSceneShot(200);
-      },160);
-    },{passive:false});
-  }
-  function bindScenePaintCanvas(){
-    const front=$('scenePaintFront');
-    const cursor=$('sceneBrushCursor');
-    const board=$('studioSceneBoard');
-    if(!front||!board) return;
-    let activeStroke=null, lastClient=null, cachedSceneForPaint=null;
-    const scheduleStrokeRedraw=()=>{
-      if(scenePaintRaf) return;
-      scenePaintRaf=requestAnimationFrame(()=>{
-        scenePaintRaf=0;
-        if(!activeStroke||!sceneOpen) return;
-        paintSceneStrokeLayers(cachedSceneForPaint||sceneOf(),front.width,front.height,activeStroke,activeStroke.layer);
-      });
-    };
-    const updateCursor=event=>{
-      if(!cursor) return;
-      if(sceneTool==='select'){cursor.hidden=true;return;}
-      const rect=board.getBoundingClientRect();
-      const x=event.clientX-rect.left, y=event.clientY-rect.top;
-      const d=Math.max(6,sceneBrush.size);
-      cursor.hidden=false;
-      cursor.style.left=x+'px';cursor.style.top=y+'px';cursor.style.width=d+'px';cursor.style.height=d+'px';
-      cursor.style.background=sceneTool==='erase'?'rgba(255,255,255,0.2)':sceneBrush.color+'44';
-    };
-    front.addEventListener('pointerenter',updateCursor);
-    front.addEventListener('pointerleave',()=>{if(cursor&&!activeStroke) cursor.hidden=true;});
-    front.addEventListener('pointerdown',event=>{
-      if(event.button!==0||sceneTool==='select') return;
-      event.preventDefault();
-      const pop=$('sceneBrushPop');
-      if(pop&&!pop.hidden){pop.hidden=true;$('sceneBrushPopBtn')?.setAttribute('aria-expanded','false');}
-      const rect=front.getBoundingClientRect();
-      if(!(rect.width>0)||!(rect.height>0)) return;
-      const nx=Math.min(1,Math.max(0,(event.clientX-rect.left)/rect.width));
-      const ny=Math.min(1,Math.max(0,(event.clientY-rect.top)/rect.height));
-      const relSize=sceneBrush.size/Math.max(1,Math.min(rect.width,rect.height));
-      cachedSceneForPaint=sceneOf();
-      activeStroke=sceneApi().newStroke({
-        color:sceneBrush.color,size:relSize,opacity:sceneBrush.opacity,
-        erase:sceneTool==='erase',layer:sceneBrush.layer,points:[{x:nx,y:ny}]
-      });
-      lastClient={x:event.clientX,y:event.clientY};
-      front.setPointerCapture(event.pointerId);
-      const empty=$('sceneEmpty');
-      if(empty) empty.hidden=true;
-      paintSceneStrokeLayers(cachedSceneForPaint,front.width,front.height,activeStroke,activeStroke.layer);
-      updateCursor(event);
-    });
-    front.addEventListener('pointermove',event=>{
-      updateCursor(event);
-      if(!activeStroke) return;
-      if(lastClient&&Math.hypot(event.clientX-lastClient.x,event.clientY-lastClient.y)<2) return;
-      lastClient={x:event.clientX,y:event.clientY};
-      const rect=front.getBoundingClientRect();
-      const nx=Math.min(1,Math.max(0,(event.clientX-rect.left)/rect.width));
-      const ny=Math.min(1,Math.max(0,(event.clientY-rect.top)/rect.height));
-      activeStroke.points.push({x:nx,y:ny});
-      scheduleStrokeRedraw();
-    });
-    const finishStroke=async()=>{
-      if(!activeStroke) return;
-      if(scenePaintRaf){cancelAnimationFrame(scenePaintRaf);scenePaintRaf=0;}
-      const committed=activeStroke;
-      activeStroke=null;lastClient=null;cachedSceneForPaint=null;
-      await writeScene(scene=>{scene.strokes=[...(scene.strokes||[]),committed];});
-      paintSceneStrokeLayers(sceneOf(),front.width,front.height,null,committed.layer);
-      scheduleSceneShot(180);
-    };
-    front.addEventListener('pointerup',()=>void finishStroke());
-    front.addEventListener('pointercancel',()=>void finishStroke());
-    front.addEventListener('lostpointercapture',()=>void finishStroke());
-  }
-  function setScenePreviewState(dotState,text,elapsed=''){
-    const dot=$('scenePreviewDot');
-    if(dot) dot.dataset.state=dotState;
-    const label=$('scenePreviewState');
-    if(label) label.textContent=text;
-    const time=$('scenePreviewTime');
-    if(time) time.textContent=elapsed;
-    const progress=$('scenePreviewProgress');
-    if(progress) progress.hidden=dotState!=='running';
-    const retry=$('scenePreviewRetry');
-    if(retry) retry.hidden=dotState!=='error';
-  }
-  function setSceneAdoptEnabled(enabled){
-    const adopt=$('sceneAdopt');
-    if(adopt) adopt.disabled=!enabled;
-    const dockAdopt=$('sceneDockAdopt');
-    if(dockAdopt) dockAdopt.disabled=!enabled;
-    const toRender=$('sceneToRender');
-    if(toRender) toRender.disabled=!enabled;
-  }
-  function showSceneSampling(blob){
-    if(!blob||!sceneOpen) return;
-    if(sceneSamplingUrl) URL.revokeObjectURL(sceneSamplingUrl);
-    sceneSamplingUrl=URL.createObjectURL(blob);
-    const img=$('sceneSamplingImage');
-    if(img){img.src=sceneSamplingUrl;img.hidden=false;}
-    const empty=$('scenePreviewEmpty');
-    if(empty) empty.hidden=true;
-  }
-  function clearSceneSampling(){
-    const img=$('sceneSamplingImage');
-    if(img){img.hidden=true;img.removeAttribute('src');}
-    if(sceneSamplingUrl){URL.revokeObjectURL(sceneSamplingUrl);sceneSamplingUrl='';}
-  }
-  function showScenePreview(blob,elapsedMs=0){
-    if(scenePreviewUrl) URL.revokeObjectURL(scenePreviewUrl);
-    scenePreviewUrl=URL.createObjectURL(blob);
-    const img=$('scenePreviewImage');
-    img.src=scenePreviewUrl;img.hidden=false;
-    clearSceneSampling();
-    const empty=$('scenePreviewEmpty');
-    if(empty) empty.hidden=true;
-    $('scenePreview').hidden=false;
-    const sec=elapsedMs>0?(elapsedMs/1000).toFixed(1)+' s':'';
-    setScenePreviewState('fresh','已同步最新画面',sec);
-  }
-  const cutoutFallbacks=new Set();
-  async function prepareSceneCutout(product,modelPrefs,revision){
-    if(!product||(product.cutoutBlobId&&await store.getBlob(product.cutoutBlobId))) return;
-    const sourceId=product.blobId;
-    const cacheKey=(modelPrefs.endpoint||'')+'|'+sourceId;
-    if(!modelPrefs.endpoint||cutoutFallbacks.has(cacheKey)) return;
-    try{
-      const source=await store.getBlob(sourceId);
-      if(!source) return;
-      const prepared=await sceneApi().prepareProduct(source);
-      if(!prepared.cutout){cutoutFallbacks.add(cacheKey);return;}
-      if(sceneOpen&&revision===sceneRevision) setSceneStatus('正在分离产品与原背景…');
-      const {blob}=await window.WuyingComfy.runImageTool({
-        kind:'cutout',endpoint:modelPrefs.endpoint,sourceImage:source,slot:'scene-cutout-'+id.slice(0,28)
-      });
-      const check=await sceneApi().prepareProduct(blob);
-      if(check.cutout||!check.alpha.some(a=>a>=230)) throw new Error('没有得到可用的透明主体。');
-      const blobId=uid();
-      doc=await store.change(current=>{
-        const target=current.assets[id]?.render?.scene?.product;
-        if(target?.blobId===sourceId) target.cutoutBlobId=blobId;
-      },[{id:blobId,blob}]);
-      product.cutoutBlobId=blobId;
-      if(sceneOpen&&sceneOf()?.product?.blobId===sourceId) void paintScene();
-    }catch{
-      cutoutFallbacks.add(cacheKey);
-      if(sceneOpen&&revision===sceneRevision) setSceneStatus('暂用基础抠图处理原背景。');
-    }
-  }
-  function sceneBriefDirective(){
-    const brief=asset()?.flow?.brief||{};
-    return [$('partPrompt')?.value?.trim(),brief.category,brief.text].filter(Boolean).join(', ');
-  }
-  async function shotScene(automatic=false,{force=false}={}){
-    if(!sceneOpen) return;
-    if(!automatic) clearTimeout(sceneTimer);
-    await flushScenePendingEdits();
-    const scene=sceneOf();
-    if(!scene) return;
-    if(!sceneHasContent(scene)){
-      setSceneStatus('先在左侧画几笔色块、导入素材或放入造型，再开始实时渲染。',true);
-      setScenePreviewState('idle','等待场景输入');
-      return;
-    }
-    if(sceneBusy){
-      scenePending=scenePending===false?false:automatic;
-      if(sceneActiveAutomatic&&sceneAbort){try{sceneAbort.abort();}catch{}}
-      return;
-    }
-    const modelPrefs=flow.modelPrefs();
-    const source=asset();
-    const longEdge=automatic?(sceneTier==='quality'?896:sceneTier==='balanced'?768:640):1024;
-    const scale=Math.min(1,longEdge/Math.max(source.width,source.height));
-    const size={width:Math.round(source.width*scale),height:Math.round(source.height*scale)};
-    const extraPrompt=[
-      sceneBriefDirective(),
-      window.WuyingBlockRender?.lockedMaterialDirective
-        ?window.WuyingBlockRender.lockedMaterialDirective(asset(),{lang:/^qwen[_ ]?image[_ ]?2\.?1/i.test(String(modelPrefs.checkpoint||''))?'zh':'en'})
-        :''
-    ].filter(Boolean).join(' ');
-    const renderSig=(sceneApi()?.sceneSignature?sceneApi().sceneSignature(scene,size,extraPrompt):'')
-      +'|'+String(modelPrefs.checkpoint||'')+'|'+(automatic?sceneTier:'final');
-    if(automatic&&!force&&sceneResult&&renderSig&&renderSig===sceneLastRenderedSig){
-      setSceneAdoptEnabled(true);
-      setScenePreviewState('fresh','已同步最新画面');
-      return;
-    }
-    const revision=sceneRevision;
-    const startedAt=performance.now();
-    sceneAbort=new AbortController();
-    sceneActiveAutomatic=!!automatic;
-    setSceneAdoptEnabled(false);
-    sceneBusy=true;
-    $('sceneShot').disabled=true;
-    const dockShot=$('sceneDockShot');
-    if(dockShot) dockShot.disabled=true;
-    setScenePreviewState('running',automatic?'实时渲染中…':'高清渲染中…');
-    setSceneStatus(automatic?'正在实时合成实景…':'正在生成高清实景…');
-    try{
-      const isQwen=/^qwen[_ ]?image[_ ]?2\.?1/i.test(String(modelPrefs.checkpoint||''));
-      if(scene.product&&!isQwen) await prepareSceneCutout(scene.product,modelPrefs,revision);
-      if(!sceneOpen||revision!==sceneRevision) return;
-      let deliveryProfile=null;
-      if(!automatic&&modelPrefs.provider==='imageapi'&&modelPrefs.apiProfileId&&window.WuyingPlatformApi?.getProfile){
-        deliveryProfile=await window.WuyingPlatformApi.getProfile(modelPrefs.apiProfileId,{signal:sceneAbort.signal}).catch(()=>null);
-      }
-      const runner=window.WuyingWorkspaceRender.renderKreaScene||window.WuyingWorkspaceRender.renderSceneBoard;
-      const blob=await runner({
-        scene,size,prompt:extraPrompt,
-        liveTier:automatic?sceneTier:undefined,
-        resolve:blobId=>store.getBlob(blobId),
-        provider:!automatic?modelPrefs.provider:'comfy',
-        cloudModel:modelPrefs.cloudModel,
-        apiProfile:deliveryProfile,
-        fallbackEndpoint:modelPrefs.endpoint,
-        fallbackCheckpoint:modelPrefs.checkpoint,
-        endpoint:modelPrefs.endpoint,
-        checkpoint:modelPrefs.checkpoint,
-        controlnet:modelPrefs.controlnet,
-        seed:scene.seed||Number.parseInt(id.slice(0,8),16),
-        slot:'scene-'+id.slice(0,28),
-        signal:sceneAbort.signal,
-        onPreview:previewBlob=>{
-          if(sceneOpen&&revision===sceneRevision) showSceneSampling(previewBlob);
-        },
-        onStatus:message=>{
-          if(!sceneOpen||revision!==sceneRevision) return;
-          const text=typeof message==='string'?message:'正在实时渲染…';
-          setSceneStatus(text);
-          setScenePreviewState('running',text);
-        }
-      });
-      if(!sceneOpen||revision!==sceneRevision) return;
-      sceneResult=blob;
-      sceneLastRenderedSig=renderSig;
-      setSceneAdoptEnabled(true);
-      showScenePreview(blob,performance.now()-startedAt);
-      setSceneStatus('实时实景已更新，可点「采用为版本」或「以此图进渲染」。');
-    }catch(error){
-      if(error?.name==='AbortError'||sceneAbort?.signal?.aborted){
-        clearSceneSampling();
-      }else if(sceneOpen&&revision===sceneRevision){
-        clearSceneSampling();
-        if(sceneResult) setSceneAdoptEnabled(true);
-        const detail=error?.message||'生成失败';
-        setScenePreviewState('error',sceneResult?'更新失败（保留上一帧）':detail);
-        setSceneStatus(detail+(sceneResult?' · 已保留上一帧，可点击「重试」。':''),true);
-      }
-    }finally{
-      sceneBusy=false;sceneActiveAutomatic=false;sceneAbort=null;
-      $('sceneShot').disabled=false;
-      if(dockShot) dockShot.disabled=false;
-      const next=scenePending;
-      scenePending=null;
-      if(sceneOpen&&next!==null&&(!next||$('sceneLive').checked)) void shotScene(next);
-    }
-  }
-  function scheduleSceneShot(delayMs=240){
-    sceneRevision+=1;
-    if(scenePending!==false) scenePending=null;
-    if(!sceneResult) setSceneAdoptEnabled(false);
-    if(sceneResult) setScenePreviewState('stale','画布已更新 · 准备渲染');
-    clearTimeout(sceneTimer);
-    if(!$('sceneLive').checked||!sceneOpen||!sceneHasContent(sceneOf())) return;
-    if(sceneBusy&&sceneActiveAutomatic&&sceneAbort){
-      if(scenePending!==false) scenePending=true;
-      try{sceneAbort.abort();}catch{}
-      return;
-    }
-    sceneTimer=setTimeout(()=>{if(sceneOpen&&$('sceneLive').checked) void shotScene(true);},delayMs);
-  }
-  function syncSceneControls(){
-    const api=sceneApi();
-    const scene=sceneOf();
-    if(!api||!scene) return;
-    for(const button of document.querySelectorAll('#scenePresets [data-preset]')){
-      button.setAttribute('aria-pressed',String(button.dataset.preset===scene.scene));
-    }
-    for(const button of document.querySelectorAll('#sceneLightings [data-lighting]')){
-      button.setAttribute('aria-pressed',String(button.dataset.lighting===scene.lighting));
-    }
-    for(const button of document.querySelectorAll('#sceneMaterials [data-material]')){
-      button.setAttribute('aria-pressed',String(button.dataset.material===scene.material));
-    }
-    if(document.activeElement!==$('scenePrompt')&&scenePendingPrompt===null) $('scenePrompt').value=scene.prompt||'';
-    const dockPrompt=$('sceneDockPrompt');
-    if(dockPrompt&&document.activeElement!==dockPrompt&&scenePendingPrompt===null) dockPrompt.value=scene.prompt||'';
-    const dockLive=$('sceneDockLive');
-    if(dockLive) dockLive.checked=$('sceneLive').checked;
-    const strengthPct=Math.round((scenePendingStrength!==null?scenePendingStrength:(Number(scene.strength)||.68))*100);
-    const strengthInput=$('sceneStrength');
-    if(strengthInput&&document.activeElement!==strengthInput&&scenePendingStrength===null) strengthInput.value=String(strengthPct);
-    const strengthOut=$('sceneStrengthVal');
-    if(strengthOut) strengthOut.textContent=strengthPct+'%';
-    for(const btn of document.querySelectorAll('#sceneTier [data-scene-tier]')){
-      btn.setAttribute('aria-pressed',String(btn.dataset.sceneTier===sceneTier));
-    }
-    $('sceneBackdropInput').value=scene.backdrop||'#f0eeea';
-    $('sceneToggle').setAttribute('aria-pressed',String(sceneOpen));
-    $('sceneToggle').textContent=sceneOpen?'关闭实时预览':'开启实时预览';
-    syncBrushUi();
-  }
-  function setSceneOpen(on){
-    const stage=$('shapeStage');
-    const sheet=$('shapeSheet');
-    sceneOpen=!!on;
-    if(on){
-      if(triView){triView=false;$('triToggle').checked=false;}
-      if(trace){trace=false;$('tracePart').setAttribute('aria-pressed','false');}
-      if(marqueeMode){marqueeMode=false;$('marqueeTool').setAttribute('aria-pressed','false');}
-      if(stage) stage.dataset.scene='true';
-    }else{
-      void flushScenePendingEdits();
-      clearTimeout(sceneTimer);
-      if(scenePaintRaf){cancelAnimationFrame(scenePaintRaf);scenePaintRaf=0;}
-      try{sceneAbort?.abort();}catch{}
-      sceneRevision+=1;scenePending=null;sceneResult=null;sceneLastRenderedSig='';
-      setSceneAdoptEnabled(false);
-      clearSceneSampling();
-      const img=$('scenePreviewImage');
-      if(img){img.hidden=true;img.removeAttribute('src');}
-      if(scenePreviewUrl){URL.revokeObjectURL(scenePreviewUrl);scenePreviewUrl='';}
-      const empty=$('scenePreviewEmpty');
-      if(empty) empty.hidden=false;
-      setScenePreviewState('idle','等待场景输入');
-      if(stage) delete stage.dataset.scene;
-      const pop=$('sceneBrushPop');
-      if(pop) pop.hidden=true;
-      for(const url of sceneItemUrls.values()) URL.revokeObjectURL(url);
-      sceneItemUrls.clear();
-      sceneApi()?.clearPreparedCache?.();
-    }
-    if(sheet) sheet.hidden=sceneOpen;
-    $('studioSceneBoard').hidden=!sceneOpen;
-    $('scenePreview').hidden=!sceneOpen;
-    const dock=$('sceneDock');
-    if(dock) dock.hidden=!sceneOpen;
-    const sceneMore=$('sceneMore');
-    if(sceneOpen&&sceneMore) sceneMore.open=true;
-    syncSceneControls();
-    if(sceneOpen) void paintScene();
-    else {renderControls();renderCanvas();}
-  }
-  async function placeSceneProduct(){
-    const api=sceneApi();
-    if(!api) return;
-    if(parts().length&&window.WuyingBlockRender?.renderBlockClayBlob){
-      if(!sceneOpen) setSceneOpen(true);
-      const ok=await syncSceneBlockFromParts();
-      if(ok){
-        setSceneTool('select');
-        setSceneSelection({kind:'product',id:'product'});
-        return;
-      }
-    }
-    const source=sceneProductSource();
-    if(!source){
-      setSceneStatus('还没有部件造型或白模。你可以先添加部件、直接画笔涂色，或导入素材。',true);
-      return;
-    }
-    await writeScene(scene=>{
-      const base=scene.product||api.newProduct(source);
-      scene.product={...base,blobId:source.blobId,source:source.source};
-      if(base.blobId!==source.blobId) delete scene.product.cutoutBlobId;
-    });
-    if(!sceneOpen) setSceneOpen(true);
-    setSceneTool('select');
-    setSceneSelection({kind:'product',id:'product'});
-    await paintScene();
-    const label=source.source==='mold'?'白模':source.source==='final'?'效果图':source.source==='reference'?'底图':'当前图层';
-    setSceneStatus(label+'已放入场景，拖动摆放或拉角缩放。');
-    scheduleSceneShot(220);
-  }
-  async function importScenePropFile(file){
-    if(!file) return;
-    const api=sceneApi();
-    if(!api) return;
-    const blobId=uid();
-    const jitterX=(Math.random()-.5)*.18;
-    const jitterY=(Math.random()-.5)*.08;
-    const prop=api.newProp({
-      blobId,
-      x:Math.min(.82,Math.max(.18,.42+jitterX)),
-      y:Math.min(.88,Math.max(.45,.76+jitterY)),
-      scale:.36,
-      name:file.name||'素材'
-    });
-    await writeScene(scene=>{scene.props=[...(scene.props||[]),prop];},[{id:blobId,blob:file}]);
-    if(!sceneOpen) setSceneOpen(true);
-    setSceneTool('select');
-    setSceneSelection({kind:'prop',id:prop.id});
-    await paintScene();
-    setSceneStatus('已导入素材并自动去白底，拖动摆放位置。');
-    scheduleSceneShot(220);
-  }
-  async function adoptSceneResult(){
-    if(!sceneResult) return;
-    const blob=sceneResult, blobId=uid(), childId=uid();
-    await task(async()=>{
-      doc=await store.change(current=>{
-        const parent=current.assets[id];
-        if(!parent) return;
-        const time=Date.now();
-        const front=parent.design?.views?.front;
-        if(front) front.renderBase={blobId,parts:structuredClone(parent.draft?.parts||[]),revision:parent.draft?.revision||uid()};
-        parent.updatedAt=time;
-        const child=structuredClone(parent);
-        Object.assign(child,{id:childId,name:parent.name+' · 实时场景',...childPosition(current,parent,0),createdAt:time,adopted:true,
-          layers:[{id:uid(),kind:'image',name:'采用的实时场景',blobId,opacity:1,visible:true}]});
-        current.assets[childId]=child;
-      },[{id:blobId,blob}]);
-      setSceneStatus('已采用实时场景并保存为新版本。');
-      show('已采用实时场景并保存版本。');
-    });
-  }
-  async function sendSceneToRender(){
-    if(!sceneResult) return;
-    const blob=sceneResult, blobId=uid();
-    await task(async()=>{
-      doc=await store.change(current=>{
-        const target=current.assets[id];
-        if(!target) return;
-        target.layers ||= [];
-        const existingIdx=target.layers.findIndex(l=>l.kind==='image'&&l.fromRefine);
-        const layer={id:uid(),name:'微调实时场景底图',kind:'image',blobId,visible:true,opacity:1,fromRefine:true};
-        if(existingIdx>=0) target.layers.splice(existingIdx,1,layer);
-        else target.layers.push(layer);
-        const next={...(target.flow||{}),stage:'render'};
-        next.stages={...(target.flow?.stages||{})};
-        if(target.draft?.revision) stageBook.capture(next,'refine',{revision:target.draft.revision});
-        target.flow=next;
-        target.updatedAt=Date.now();
-      },[{id:blobId,blob}]);
-      location.assign(stepHref.render);
-    });
-  }
-  function buildSceneControls(){
-    const api=sceneApi();
-    if(!api) return;
-    const fill=(host,items,key,pick)=>{
-      host.replaceChildren(...items.map(item=>{
-        const button=document.createElement('button');
-        button.type='button';
-        button.textContent=item.label;
-        button.dataset[key]=item.id;
-        button.setAttribute('aria-pressed','false');
-        button.addEventListener('click',()=>void pick(item));
-        return button;
-      }));
-    };
-    fill($('scenePresets'),api.sampleScenes,'preset',async item=>{
-      await writeScene(scene=>{
-        scene.backdrop=item.backdrop;
-        scene.blocks=item.blocks.map((block,index)=>({id:'scene-block-'+index,...block}));
-        scene.scene=item.id;
-      });
-      syncSceneControls();
-      await paintScene();
-      scheduleSceneShot();
-    });
-    fill($('sceneLightings'),api.lightingPresets,'lighting',async item=>{
-      await writeScene(scene=>{scene.lighting=item.id;});
-      syncSceneControls();
-      scheduleSceneShot();
-    });
-    fill($('sceneMaterials'),api.materialTags,'material',async item=>{
-      const scene=sceneOf();
-      const next=scene?.material===item.id?'':item.id;
-      await writeScene(s=>{s.material=next;});
-      syncSceneControls();
-      scheduleSceneShot();
-    });
-    const swatchHost=$('sceneSwatches');
-    if(swatchHost){
-      swatchHost.replaceChildren(...sceneSwatches.map(hex=>{
-        const btn=document.createElement('button');
-        btn.type='button';
-        btn.className='scene-swatch';
-        btn.dataset.color=hex;
-        btn.style.background=hex;
-        btn.title=hex;
-        btn.setAttribute('aria-label','选择颜色 '+hex);
-        btn.setAttribute('aria-pressed',String(hex===sceneBrush.color));
-        btn.addEventListener('click',()=>{
-          sceneBrush.color=hex;
-          if(sceneTool==='select'||sceneTool==='erase') setSceneTool('brush');
-          syncBrushUi();
-        });
-        return btn;
-      }));
-    }
-    for(const btn of document.querySelectorAll('[data-scene-tool]')){
-      btn.addEventListener('click',()=>setSceneTool(btn.dataset.sceneTool));
-    }
-    for(const btn of document.querySelectorAll('[data-paint-layer]')){
-      btn.addEventListener('click',()=>{
-        sceneBrush.layer=btn.dataset.paintLayer==='back'?'back':'front';
-        syncBrushUi();
-      });
-    }
-    $('sceneBrushPopBtn')?.addEventListener('click',()=>{
-      const pop=$('sceneBrushPop');
-      if(!pop) return;
-      pop.hidden=!pop.hidden;
-      $('sceneBrushPopBtn').setAttribute('aria-expanded',String(!pop.hidden));
-    });
-    $('sceneBrushColor')?.addEventListener('input',event=>{
-      sceneBrush.color=event.target.value;
-      if(sceneTool!=='brush') setSceneTool('brush');
-      syncBrushUi();
-    });
-    $('sceneBrushOpacity')?.addEventListener('input',event=>{
-      sceneBrush.opacity=Math.min(1,Math.max(.15,Number(event.target.value)/100));
-      syncBrushUi();
-    });
-    $('sceneBrushSize')?.addEventListener('input',event=>{
-      sceneBrush.size=Math.min(140,Math.max(6,Number(event.target.value)));
-      syncBrushUi();
-    });
-    $('sceneLayer')?.addEventListener('pointerdown',event=>{
-      if(event.target===$('sceneLayer')) setSceneSelection(null);
-    });
-    bindScenePaintCanvas();
-    $('sceneToggle').addEventListener('click',()=>{
-      setSceneOpen(!sceneOpen);
-      if(!sceneOpen) return;
-      if(!sceneOf()?.product&&(parts().length||sceneProductSource())) void placeSceneProduct();
-      else if(sceneHasContent(sceneOf())) scheduleSceneShot();
-    });
-    $('sceneUseMold').addEventListener('click',()=>void placeSceneProduct());
-    $('sceneUseMoldInPanel').addEventListener('click',()=>void placeSceneProduct());
-    $('sceneDockProduct')?.addEventListener('click',()=>void placeSceneProduct());
-    $('sceneEmptyBrush')?.addEventListener('click',()=>{
-      setSceneTool('brush');
-      const empty=$('sceneEmpty');
-      if(empty) empty.hidden=true;
-    });
-    const triggerPropUpload=()=>$('scenePropFile')?.click();
-    $('sceneDockPropBtn')?.addEventListener('click',triggerPropUpload);
-    $('sceneEmptyProp')?.addEventListener('click',triggerPropUpload);
-    $('scenePropFile')?.addEventListener('change',async event=>{
-      const file=event.target.files?.[0];
-      event.target.value='';
-      if(file) await importScenePropFile(file);
-    });
-    const addSceneBlock=async()=>{
-      await writeScene(scene=>{
-        scene.blocks.push({id:'scene-block-'+Date.now().toString(36),color:sceneBrush.color||'#c9bda8',x:.12,y:.74,w:.76,h:.14});
-      });
-      await paintScene();
-      scheduleSceneShot();
-    };
-    $('sceneAddBlock').addEventListener('click',()=>void addSceneBlock());
-    $('sceneDockBlock')?.addEventListener('click',()=>void addSceneBlock());
-    const undoSceneStroke=async()=>{
-      const scene=sceneOf();
-      if(!scene?.strokes?.length) return;
-      await writeScene(s=>{s.strokes=s.strokes.slice(0,-1);});
-      await paintScene();
-      scheduleSceneShot(220);
-    };
-    $('sceneDockUndo')?.addEventListener('click',()=>void undoSceneStroke());
-    $('sceneDockClear')?.addEventListener('click',async()=>{
-      if(!sceneOf()?.strokes?.length) return;
-      await writeScene(s=>{s.strokes=[];});
-      await paintScene();
-      scheduleSceneShot(220);
-    });
-    $('sceneShot').addEventListener('click',()=>void shotScene(false,{force:true}));
-    $('sceneDockShot')?.addEventListener('click',()=>void shotScene(false,{force:true}));
-    $('scenePreviewRetry')?.addEventListener('click',()=>void shotScene(true,{force:true}));
-    const toggleSceneLive=checked=>{
-      $('sceneLive').checked=checked;
-      const dockLive=$('sceneDockLive');
-      if(dockLive) dockLive.checked=checked;
-      if(checked) scheduleSceneShot(160);
-      else{clearTimeout(sceneTimer);if(scenePending===true) scenePending=null;}
-    };
-    $('sceneLive').addEventListener('change',event=>toggleSceneLive(event.target.checked));
-    $('sceneDockLive')?.addEventListener('change',event=>toggleSceneLive(event.target.checked));
-    const rerollSeed=async()=>{
-      await flushScenePendingEdits();
-      await writeScene(scene=>{scene.seed=Math.floor(Math.random()*1e9);});
-      sceneLastRenderedSig='';
-      setSceneStatus('已换种子，重新出图…');
-      void shotScene(false,{force:true});
-    };
-    $('sceneSeed').addEventListener('click',()=>void rerollSeed());
-    $('sceneDockSeed')?.addEventListener('click',()=>void rerollSeed());
-    $('sceneStrength')?.addEventListener('input',event=>{
-      const pct=Math.min(90,Math.max(35,Number(event.target.value)||68));
-      const out=$('sceneStrengthVal');
-      if(out) out.textContent=pct+'%';
-      scenePendingStrength=pct/100;
-      clearTimeout(sceneStrengthTimer);
-      sceneStrengthTimer=setTimeout(async()=>{
-        await flushScenePendingEdits();
-        scheduleSceneShot(200);
-      },220);
-    });
-    for(const btn of document.querySelectorAll('#sceneTier [data-scene-tier]')){
-      btn.addEventListener('click',()=>{
-        sceneTier=btn.dataset.sceneTier||'speed';
-        syncSceneControls();
-        scheduleSceneShot(160);
-      });
-    }
-    $('sceneBackdropInput').addEventListener('change',async event=>{
-      await flushScenePendingEdits();
-      await writeScene(scene=>{scene.backdrop=event.target.value;});
-      await paintScene();
-      scheduleSceneShot();
-    });
-    const handlePromptInput=(value,sourceEl)=>{
-      if(sourceEl!==$('scenePrompt')) $('scenePrompt').value=value;
-      const dockPrompt=$('sceneDockPrompt');
-      if(dockPrompt&&sourceEl!==dockPrompt) dockPrompt.value=value;
-      scenePendingPrompt=value;
-      clearTimeout(scenePromptTimer);
-      clearTimeout(sceneTimer);sceneRevision+=1;
-      if(scenePending!==false) scenePending=null;
-      if(sceneResult) setScenePreviewState('stale','环境描述已更新 · 准备渲染');
-      scenePromptTimer=setTimeout(async()=>{
-        await flushScenePendingEdits();
-        scheduleSceneShot(180);
-      },360);
-    };
-    $('scenePrompt').addEventListener('input',event=>handlePromptInput(event.target.value,event.target));
-    $('sceneDockPrompt')?.addEventListener('input',event=>handlePromptInput(event.target.value,event.target));
-    $('sceneDockPrompt')?.addEventListener('keydown',async event=>{
-      if(event.key==='Enter'&&!event.shiftKey){
-        event.preventDefault();
-        scenePendingPrompt=event.target.value;
-        await flushScenePendingEdits();
-        void shotScene(true,{force:true});
-      }
-    });
-    $('sceneAdopt').addEventListener('click',()=>void adoptSceneResult());
-    $('sceneDockAdopt')?.addEventListener('click',()=>void adoptSceneResult());
-    $('sceneToRender')?.addEventListener('click',()=>void sendSceneToRender());
-    window.addEventListener('resize',()=>{if(sceneOpen) void paintScene();});
-    window.addEventListener('keydown',event=>{
-      if(!sceneOpen) return;
-      const tag=document.activeElement?.tagName;
-      if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT') return;
-      if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='z'){
-        event.preventDefault();
-        void undoSceneStroke();
-        return;
-      }
-      if((event.key==='Delete'||event.key==='Backspace')&&sceneSelected){
-        event.preventDefault();
-        void removeSceneItem(sceneSelected.kind,sceneSelected.id);
-        return;
-      }
-      if(event.key==='v'||event.key==='V') setSceneTool('select');
-      else if(event.key==='b'||event.key==='B') setSceneTool('brush');
-      else if(event.key==='e'||event.key==='E') setSceneTool('erase');
-      else if(event.key==='['){sceneBrush.size=Math.max(6,sceneBrush.size-6);syncBrushUi();}
-      else if(event.key===']'){sceneBrush.size=Math.min(140,sceneBrush.size+6);syncBrushUi();}
-    });
-    setSceneTool('select');
-  }
-  buildSceneControls();
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-  // ── 阶段轨道：微调完成去产品渲染（三视图在展示区切换）/ 回草图（P0：前进条件 + 冻结快照）──
+  // ── P8 Krea 式 50/50 实时交互场景编辑（由独立模块 shape-scene-controller.js 管理） ──
   const boardQuery='?project='+encodeURIComponent(project?.id||'');
   $('railSketch').href='image-studio.html'+boardQuery+'&asset='+encodeURIComponent(id);
   $('railRender').href='image-studio.html'+boardQuery+'&asset='+encodeURIComponent(id)+'&stage=render';
   const stepHref={sketch:$('railSketch').href,render:$('railRender').href};
+  const sceneCtrl=window.WuyingShapeSceneController?window.WuyingShapeSceneController({
+    $, id, store, flow, stageBook, uid, show, task, childPosition,
+    getStepHref:()=>stepHref,
+    setDoc:next=>{doc=next;},
+    asset,
+    parts,
+    getOrbit:()=>orbit,
+    onBeforeOpen:()=>{
+      if(triView){triView=false;$('triToggle').checked=false;}
+      if(trace){trace=false;$('tracePart').setAttribute('aria-pressed','false');}
+      if(marqueeMode){marqueeMode=false;$('marqueeTool').setAttribute('aria-pressed','false');}
+    },
+    onAfterClose:()=>{renderControls();renderCanvas();}
+  }):null;
+
+  // ── 阶段轨道：微调完成去产品渲染（三视图在展示区切换）/ 回草图（P0：前进条件 + 冻结快照）──
   async function goStage(event,stage){
     event.preventDefault();
     // 前进条件：离开微调至少要有 1 个部件，或者已有从实时造型带入的参考图 / 实时辅助结果图
-    const hasLiveImage=!!(asset()?.draft?.reference?.fromLive||sceneResult);
+    const hasLiveImage=!!(asset()?.draft?.reference?.fromLive||sceneCtrl?.hasResult());
     if(stage!=='sketch'&&!parts().length&&!hasLiveImage){
       show('还没有部件：先描轮廓、矢量化底图或添加形状，再去下一阶段。',true);
       return;
@@ -2288,13 +1246,8 @@
   });
   window.addEventListener('pagehide',event=>{
     controller?.abort();
-    try{sceneAbort?.abort();}catch{}
+    sceneCtrl?.dispose(event.persisted);
     if(!event.persisted){
-      if(scenePreviewUrl) URL.revokeObjectURL(scenePreviewUrl);
-      if(sceneSamplingUrl) URL.revokeObjectURL(sceneSamplingUrl);
-      for(const url of sceneItemUrls.values()) URL.revokeObjectURL(url);
-      sceneItemUrls.clear();
-      sceneApi()?.clearPreparedCache?.();
       for(const pending of urls.values()) void pending.then(url=>{if(url)URL.revokeObjectURL(url);});
     }
   });
@@ -2322,7 +1275,6 @@
           const target=current.assets[id];
           if(target&&designModel.migrate(target)) target.updatedAt=Date.now();
         });
-        show('部件草稿已迁移到方案结构 design，锁定改存方案级锁定表。');
       }
       // 草图同步：进入微调后上游草图被改过（refine 过期）时，把底图换成最新画面，
       // 并作废基于旧底图的渲染基准；部件保持可编辑，形状对不上的可重新描轮廓。
@@ -2355,7 +1307,7 @@
       $('shapeProject').textContent=project.name;
       $('shapeShell').hidden=false;
       render();
-      syncSceneControls();
+      sceneCtrl?.syncControls();
       // 从「实时造型探索 → 进精细微调」带入的底图自动执行轮廓提取与曲线优化
       const params=new URLSearchParams(location.search);
       if(params.get('autovectorize')==='1'){

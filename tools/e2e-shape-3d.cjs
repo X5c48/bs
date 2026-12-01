@@ -238,15 +238,16 @@ async function main() {
     check('厚度变体生成 3 个候选', storeAssetCount === 4, String(storeAssetCount));
 
     console.log('== 体块预览旋转');
+    await page.locator('#peekSvg').scrollIntoViewIfNeeded();
+    await sleep(150);
     const peekBefore = await page.locator('#peekSvg').innerHTML();
     const peekBox = await page.locator('#peekSvg').boundingBox();
-    // 小窗可能超出视口下缘，取其可视区内偏上的点
-    const peekY = Math.min(peekBox.y + peekBox.height / 2, 880);
+    const peekY = peekBox.y + peekBox.height / 2;
     await page.mouse.move(peekBox.x + peekBox.width / 2, peekY);
     await page.mouse.down();
     await page.mouse.move(peekBox.x + peekBox.width / 2 + 90, peekY, { steps: 10 });
     await page.mouse.up();
-    await sleep(200);
+    await sleep(250);
     const peekAfter = await page.locator('#peekSvg').innerHTML();
     check('拖拽预览窗旋转更新体块', peekBefore !== peekAfter);
 

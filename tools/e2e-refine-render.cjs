@@ -202,7 +202,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       };
     }, projectId);
     check('白模完成后精修解锁', afterMold.finalDisabled === false);
-    check('白模预览与机位信息显示', afterMold.previewShown && /水平/.test(afterMold.meta), afterMold.meta);
+    check('白模预览与机位信息显示', afterMold.previewShown && /(水平|俯仰|正视|侧视|背视)/.test(afterMold.meta), afterMold.meta);
     check('白模请求带当前机位（多视角一致的基础）',
       !!afterMold.request?.viewAngles && Object.keys(afterMold.request.viewAngles).length === 1,
       JSON.stringify(afterMold.request?.viewAngles));

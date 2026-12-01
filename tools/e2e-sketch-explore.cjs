@@ -75,7 +75,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       candidatesExists: !!document.querySelector('#studioLiveCandidates'),
       traceExists: !!document.querySelector('#studioLiveTrace')
     }));
-    check('草图阶段出现探索幅度三档', !before.tierHidden && before.tiers.join('/') === '贴线/推敲/发散', before.tiers.join('/'));
+    check('草图阶段出现探索幅度四档', !before.tierHidden && before.tiers.join('/') === '忠实/贴线/推敲/发散', before.tiers.join('/'));
     check('草图阶段收起裸 AI 强度滑块', before.strengthHidden === true);
     check('草图阶段出现造型倾向入口', before.tendencyHidden === false);
     check('候选条与描回画布入口就位', before.candidatesExists && before.traceExists);

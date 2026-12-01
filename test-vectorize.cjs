@@ -214,3 +214,102 @@ test('白底带灰调阴影与黑线的马克笔/油泥概念图自动拆分为�
   const detected=vectorize.detectFromImage(rgba,w,h,{minPixels:24,minArea:180});
   assert.ok(detected.parts.length>=2,'白底马克笔渲染应拆出主机身与前舱 2 个以上部件，实际 '+detected.parts.length);
 });
+
+function makeDrawCanvas(w,h,bg=[255,255,255]){
+  const rgba=new Uint8ClampedArray(w*h*4);
+  for(let i=0;i<w*h;i++){ rgba[i*4]=bg[0]; rgba[i*4+1]=bg[1]; rgba[i*4+2]=bg[2]; rgba[i*4+3]=255; }
+  const dot=(x,y,r,c)=>{
+    for(let yy=Math.floor(y-r);yy<=Math.ceil(y+r);yy++) for(let xx=Math.floor(x-r);xx<=Math.ceil(x+r);xx++){
+      if(xx<0||yy<0||xx>=w||yy>=h||(xx-x)**2+(yy-y)**2>r*r) continue;
+      const p=(yy*w+xx)*4; rgba[p]=c[0]; rgba[p+1]=c[1]; rgba[p+2]=c[2];
+    }
+  };
+  const line=(x0,y0,x1,y1,t=4,c=[32,32,32])=>{
+    const steps=Math.ceil(Math.hypot(x1-x0,y1-y0));
+    for(let i=0;i<=steps;i++){ const k=steps?i/steps:0; dot(x0+(x1-x0)*k,y0+(y1-y0)*k,t/2,c); }
+  };
+  const poly=(pts,t=4,c=[32,32,32])=>{
+    for(let i=0;i<pts.length;i++) line(...pts[i],...pts[(i+1)%pts.length],t,c);
+  };
+  const fill=(pts,c)=>{
+    let minY=Infinity,maxY=-Infinity;
+    for(const p of pts){ minY=Math.min(minY,p[1]); maxY=Math.max(maxY,p[1]); }
+    for(let y=Math.ceil(minY);y<=maxY;y++){
+      const xs=[];
+      for(let i=0;i<pts.length;i++){
+        const a=pts[i],b=pts[(i+1)%pts.length];
+        if((a[1]<=y&&b[1]>y)||(b[1]<=y&&a[1]>y)) xs.push(a[0]+(y-a[1])/(b[1]-a[1])*(b[0]-a[0]));
+      }
+      xs.sort((a,b)=>a-b);
+      for(let i=0;i+1<xs.length;i+=2) for(let x=Math.ceil(xs[i]);x<=xs[i+1];x++){
+        const p=(y*w+x)*4; rgba[p]=c[0]; rgba[p+1]=c[1]; rgba[p+2]=c[2];
+      }
+    }
+  };
+  const ellipseRing=(cx,cy,rx,ry,t=4,c=[32,32,32])=>{
+    const pts=[];
+    for(let i=0;i<64;i++){ const a=i/64*Math.PI*2; pts.push([cx+rx*Math.cos(a),cy+ry*Math.sin(a)]); }
+    poly(pts,t,c);
+  };
+  return {rgba,w,h,line,poly,fill,ellipseRing};
+}
+
+test('detectFromImage：粗描边三段分离台灯不产生桥接假空隙部件或外沿重影壳层',()=>{
+  const c=makeDrawCanvas(1024,768);
+  c.ellipseRing(512,220,240,110,7,[26,26,26]);
+  c.poly([[492,340],[532,340],[532,560],[492,560]],7,[26,26,26]);
+  c.poly([[380,600],[645,600],[645,660],[380,660]],7,[26,26,26]);
+  for(const granularity of ['coarse','standard','fine']){
+    const maxParts=granularity==='coarse'?10:granularity==='fine'?30:22;
+    const f=granularity==='coarse'?0.0018:granularity==='fine'?0.00035:0.00065;
+    const d=vectorize.detectFromImage(c.rgba,c.w,c.h,{minPixels:Math.round(c.w*c.h/9000),minArea:c.w*c.h*f,maxParts,granularity});
+    assert.equal(d.parts.length,3,`granularity=${granularity} 应精准拆出 3 个部件，实际 ${d.parts.length}`);
+  }
+});
+
+test('detectFromImage：相邻接触与同心内嵌部件（机身+取景器+快门+镜头双环）全部独立拆分且不被吞回主体',()=>{
+  const c=makeDrawCanvas(1024,768);
+  c.poly([[220,260],[780,260],[780,580],[220,580]],4);
+  c.poly([[380,190],[600,190],[600,260],[380,260]],4);
+  c.poly([[650,220],[730,220],[730,260],[650,260]],4);
+  c.ellipseRing(500,420,115,115,4);
+  c.ellipseRing(500,420,65,65,4);
+  for(const granularity of ['coarse','standard','fine']){
+    const maxParts=granularity==='coarse'?10:granularity==='fine'?30:22;
+    const f=granularity==='coarse'?0.0018:granularity==='fine'?0.00035:0.00065;
+    const d=vectorize.detectFromImage(c.rgba,c.w,c.h,{minPixels:Math.round(c.w*c.h/9000),minArea:c.w*c.h*f,maxParts,granularity});
+    assert.equal(d.parts.length,5,`granularity=${granularity} 应完整拆出 5 个独立部件，实际 ${d.parts.length}`);
+  }
+});
+
+test('detectFromImage：同色实心+深色勾边马克笔渲染台灯精准拆出 3 部件且外接框不跨件拉长',()=>{
+  const c=makeDrawCanvas(1024,768,[252,252,252]);
+  const shade=[[400,120],[624,120],[700,330],[324,330]];
+  const stem=[[494,330],[530,330],[530,580],[494,580]];
+  const base=[[360,580],[664,580],[664,640],[360,640]];
+  for(const p of [shade,stem,base]) c.fill(p,[200,202,206]);
+  for(const p of [shade,stem,base]) c.poly(p,4,[45,45,48]);
+  for(const granularity of ['coarse','standard','fine']){
+    const maxParts=granularity==='coarse'?10:granularity==='fine'?30:22;
+    const f=granularity==='coarse'?0.0018:granularity==='fine'?0.00035:0.00065;
+    const d=vectorize.detectFromImage(c.rgba,c.w,c.h,{minPixels:Math.round(c.w*c.h/9000),minArea:c.w*c.h*f,maxParts,granularity});
+    assert.equal(d.mode,'render');
+    assert.equal(d.parts.length,3,`granularity=${granularity} 应精准拆出 3 个部件，实际 ${d.parts.length}`);
+    const ordered=[...d.parts].sort((a,b)=>(a.bounds.y+a.bounds.height/2)-(b.bounds.y+b.bounds.height/2));
+    assert.ok(ordered[0].bounds.height<=240,'灯罩不应沿描边线向下拉长吞并灯臂与底座，实际 height='+ordered[0].bounds.height);
+    assert.ok(ordered[1].bounds.width<=60,'灯臂应保持细长独立边界，实际 width='+ordered[1].bounds.width);
+    assert.ok(ordered[2].bounds.height<=80,'底座应保持扁平独立边界，实际 height='+ordered[2].bounds.height);
+  }
+});
+
+test('detectFromImage：小尺寸三段接触台灯在标准与粗分下均不把灯罩与灯臂错误合并',()=>{
+  const c=makeDrawCanvas(1024,768);
+  const s=0.3, T=(x,y)=>[512+(x-512)*s,384+(y-384)*s];
+  c.poly([[400,120],[624,120],[700,330],[324,330]].map(p=>T(...p)),2,[90,90,90]);
+  c.poly([[494,330],[530,330],[530,580],[494,580]].map(p=>T(...p)),2,[90,90,90]);
+  c.poly([[360,580],[664,580],[664,640],[360,640]].map(p=>T(...p)),2,[90,90,90]);
+  const std=vectorize.detectFromImage(c.rgba,c.w,c.h,{minPixels:Math.round(c.w*c.h/9000),minArea:c.w*c.h*0.00065,maxParts:22,granularity:'standard'});
+  assert.equal(std.parts.length,3,'标准模式应完整拆出小尺寸台灯 3 部件，实际 '+std.parts.length);
+  const coarse=vectorize.detectFromImage(c.rgba,c.w,c.h,{minPixels:Math.round(c.w*c.h/9000),minArea:c.w*c.h*0.0018,maxParts:10,granularity:'coarse'});
+  assert.ok(coarse.parts.every(p=>p.bounds.height<100),'粗分模式也不应将灯罩与灯臂/底座合并成整块，实际 '+JSON.stringify(coarse.parts.map(p=>p.bounds)));
+});

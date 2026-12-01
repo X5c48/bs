@@ -245,3 +245,48 @@ test('Qwen Krea 式实时渲染：统一档位表、中文导演指令与参考�
   assert.equal(qwen[0].steps, 10);
   assert.equal(qwen[0].prompt, studioPrompt);
 });
+
+test('手绘渲染画质保护：正向指令不含负面干扰词、denoise 处于稳定区间、忠实/彩色/橡皮手绘不被几何改写覆盖', async () => {
+  const { render } = renderHarness();
+  for (const tier of render.exploreTiers) {
+    assert.doesNotMatch(tier.directive || '', /\b(wobbly|crooked|naive|crude)\b/i, tier.id + ' 正向提示不应包含负面干扰词');
+  }
+  const balanced = render.exploreTier('balanced');
+  const loose = render.exploreTier('loose');
+  assert.ok(balanced.denoise <= .75, '推敲档 denoise 不应过高冲散草图结构：' + balanced.denoise);
+  assert.ok(loose.denoise <= .85, '发散档 denoise 应保留可控结构：' + loose.denoise);
+
+  // 注入模拟规范化引擎，确认 strict 档 / 含橡皮擦 / 含彩色笔触时自动跳过几何改写
+  const origEngine = globalThis.WuyingSketchRationalize;
+  let called = 0;
+  const fakeEngine = {
+    rationalizeLayers: () => { called += 1; return { hasInk: true }; },
+    renderRationalizedCanvas: () => ({})
+  };
+  const stroke = { points: [{ x: .2, y: .2 }, { x: .8, y: .8 }], size: 4, color: '#22242b' };
+  const baseAsset = { width: 1024, height: 768, layers: [{ kind: 'ink', visible: true, opacity: 1, strokes: [stroke] }] };
+  // 通过 renderHarness 的 window 上下文测试 rationalizeSource
+  const { render: r2 } = (() => {
+    const context = {
+      window: {}, URL, Blob, Uint8Array, Promise,
+      WuyingSketchRationalize: fakeEngine,
+      createImageBitmap: async () => ({ width: 640, height: 480, close() {} }),
+      document: { createElement: () => ({ width: 0, height: 0, getContext: () => ({ fillStyle: '', fillRect() {}, drawImage() {}, getImageData: () => ({ data: new Uint8ClampedArray(4) }), putImageData() {} }), toBlob: cb => cb(new Blob([new Uint8Array([137,80,78,71])], { type: 'image/png' })) }) }
+    };
+    context.window = context;
+    context.window.WuyingComfy = { renderLive: async () => ({ blob: new Blob() }), renderQwen: async () => ({ blob: new Blob() }), renderRegion: async () => ({ blob: new Blob() }) };
+    vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname, 'dist', 'workspace-render.js'), 'utf8'), context);
+    return { render: context.window.WuyingWorkspaceRender };
+  })();
+  assert.equal(await r2.rationalizeSource(baseAsset, { tier: 'strict' }), null, '忠实档不应改写用户原始手绘');
+  assert.equal(await r2.rationalizeSource({
+    ...baseAsset,
+    layers: [{ kind: 'ink', visible: true, opacity: 1, strokes: [stroke, { ...stroke, erase: true }] }]
+  }, { tier: 'balanced' }), null, '含橡皮擦笔触时不应跳过擦除结果');
+  assert.equal(await r2.rationalizeSource({
+    ...baseAsset,
+    layers: [{ kind: 'ink', visible: true, opacity: 1, strokes: [{ ...stroke, color: '#d9534f' }] }]
+  }, { tier: 'balanced' }), null, '含彩色铺色笔触时不应被改写成纯黑线');
+  assert.equal(called, 0);
+  if (origEngine !== undefined) globalThis.WuyingSketchRationalize = origEngine;
+});

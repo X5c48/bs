@@ -330,3 +330,65 @@ test('规整化·平滑曲线：将手绘锯齿轮廓拟合为带可调贝塞尔
   const withHandles=res.part.points.filter(p=>p.in&&p.out&&(p.in.x!==p.x||p.in.y!==p.y||p.out.x!==p.x||p.out.y!==p.y));
   assert.ok(withHandles.length>=4,'平滑节点必须生成可拖动的贝塞尔曲线手柄');
 });
+
+test('复杂造型 3D 装配（harmonizeStructure）：多层级前表面内嵌、宽底座比例协调与左右对称同深',()=>{
+  const sz={width:1024,height:768};
+  // 1) 相机：机身 + 顶部快门 + 一级前凸镜头筒 + 二级内嵌镜片
+  const body=parts.createPart('body','rectangle','主体',{x:512,y:400,width:380,height:210,angle:0},sz);
+  const shutter=parts.createPart('shutter','rectangle','上部',{x:620,y:276,width:56,height:34,angle:0},sz);
+  const lens=parts.createPart('lens','ellipse','镜头',{x:512,y:405,width:140,height:140,angle:0},sz);
+  const glass=parts.createPart('glass','ellipse','镜片',{x:512,y:405,width:76,height:76,angle:0},sz);
+  const cam=parts.harmonizeStructure([body,shutter,lens,glass],[
+    {role:'body',proportionClass:'body',depthLayer:0,parentIndex:-1},
+    {role:'top',proportionClass:'protrusion',depthLayer:0,parentIndex:-1,attachTo:0},
+    {role:'inset',proportionClass:'inset',depthLayer:1,parentIndex:0},
+    {role:'inset',proportionClass:'inset',depthLayer:2,parentIndex:2}
+  ],sz);
+  const [cBody,cShutter,cLens,cGlass]=cam;
+  assert.ok(cBody.depth>=120,'机身应具备充沛立体厚度：'+cBody.depth);
+  assert.ok(cLens.z<cBody.z,'一级内嵌镜头必须位于机身前表面（-z 方向），而非背面');
+  assert.ok(cLens.z+cLens.depth/2>cBody.z-cBody.depth/2,'镜头后端须咬合入机身前表面，杜绝旋转悬空');
+  assert.ok(cGlass.z<cLens.z,'二级内嵌镜片必须位于镜头前端（-z 方向）');
+  assert.ok(cGlass.z+cGlass.depth/2>cLens.z-cLens.depth/2,'镜片后端须咬合入镜头前表面');
+  assert.ok(cShutter.z===0&&cShutter.depth>=16,'顶部快门居中于主壳体 Z 轴且厚度协调');
+
+  // 2) 台灯：宽灯罩 + 细长灯臂 + 宽扁底座（底座不得被压成纸片）
+  const shade=parts.createPart('shade','rectangle','灯罩',{x:512,y:235,width:416,height:170,angle:0},sz);
+  const arm=parts.createPart('arm','rectangle','灯臂',{x:512,y:438,width:22,height:210,angle:0},sz);
+  const base=parts.createPart('base','rectangle','底座',{x:512,y:589,width:304,height:62,angle:0},sz);
+  const lamp=parts.harmonizeStructure([shade,arm,base],[
+    {role:'top',proportionClass:'canopy',depthLayer:0,parentIndex:-1},
+    {role:'part',proportionClass:'stem',depthLayer:0,parentIndex:-1,attachTo:0},
+    {role:'support',proportionClass:'plinth',depthLayer:0,parentIndex:-1,attachTo:1}
+  ],sz);
+  assert.ok(lamp[2].depth>=lamp[0].depth*0.65,'宽底座深度应与整体宽度/灯罩协调，而非按极小高度压成纸片：'+lamp[2].depth);
+  assert.ok(lamp[1].depth>=18&&lamp[1].depth<=lamp[0].depth*0.55,'细灯臂深度接近自身截面宽度：'+lamp[1].depth);
+
+  // 3) 左右对称耳罩强制同步厚度与 Z 深度
+  const leftCup=parts.createPart('L','ellipse','左耳罩',{x:340,y:440,width:96,height:140,angle:0},sz);
+  const rightCup=parts.createPart('R','ellipse','右耳罩',{x:684,y:440,width:92,height:132,angle:0},sz);
+  const head=parts.harmonizeStructure([leftCup,rightCup],[
+    {role:'body',proportionClass:'body',depthLayer:0,parentIndex:-1,symmetricPair:1},
+    {role:'part',proportionClass:'part',depthLayer:0,parentIndex:-1,symmetricPair:0}
+  ],sz);
+  assert.equal(head[0].depth,head[1].depth,'左右对称件厚度必须一致');
+  assert.equal(head[0].z,head[1].z,'左右对称件 Z 深度必须一致');
+
+  // 4) 多视角面片排序一致性（shape-peek 与 block-render）：正视与斜视下，内嵌层永远位于机身前表面之上
+  const peek=require('./dist/shape-peek.js');
+  const blockRender=require('./dist/block-render.js');
+  for(const [az,el] of [[0,0],[0.45,0.3],[-0.45,0.25]]){
+    const geo=peek.layout(cam,parts,{az,el});
+    assert.ok(geo&&geo.faces.length>0);
+    const bodyFrontIdx=geo.faces.findIndex(f=>f.part.id==='body'&&f.face.id==='front');
+    const lensFrontIdx=geo.faces.findIndex(f=>f.part.id==='lens'&&f.face.id==='front');
+    const glassFrontIdx=geo.faces.findIndex(f=>f.part.id==='glass'&&f.face.id==='front');
+    assert.ok(bodyFrontIdx>=0&&lensFrontIdx>bodyFrontIdx&&glassFrontIdx>lensFrontIdx,
+      `az=${az} el=${el} 面片绘制顺序应为 body(${bodyFrontIdx}) < lens(${lensFrontIdx}) < glass(${glassFrontIdx})`);
+  }
+  const br=blockRender.projectParts(cam,30,18,512,512);
+  const bBody=br.faces.findIndex(f=>f.partId==='body'&&f.id==='front');
+  const bLens=br.faces.findIndex(f=>f.partId==='lens'&&f.id==='front');
+  const bGlass=br.faces.findIndex(f=>f.partId==='glass'&&f.id==='front');
+  assert.ok(bBody>=0&&bLens>bBody&&bGlass>bLens,'block-render 多视角面片顺序应与 shape-peek 一致');
+});

@@ -1,9 +1,11 @@
 'use strict';
 
 const http = require('node:http');
+const https = require('node:https');
+const { spawn } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomUUID } = require('node:crypto');
-const { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
+const { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { extname, join, resolve, sep } = require('node:path');
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -34,6 +36,12 @@ function requireValue(condition, message) {
 
 function object(value) { return value && typeof value === 'object' && !Array.isArray(value); }
 function nameOf(value) { return typeof value === 'string' && value.trim().slice(0, 80) || '未命名文件'; }
+function sanitizeFlowBrief(raw) {
+  if (!object(raw)) return null;
+  const category = typeof raw.category === 'string' ? raw.category.trim().slice(0, 30) : '';
+  const text = typeof raw.text === 'string' ? raw.text.trim().slice(0, 200) : '';
+  return (category || text) ? { category, text } : null;
+}
 
 function validateDocument(value) {
   requireValue(object(value) && ['assets', 'blocks', 'jobs'].every(key =>
@@ -104,6 +112,252 @@ async function readJson(req, maximum) {
   return data;
 }
 
+const COMFY_PROXY_PREFIXES = [
+  '/models/', '/object_info/', '/history/', '/api/jobs/'
+];
+const COMFY_PROXY_EXACT = new Set([
+  '/models', '/object_info', '/upload/image', '/prompt', '/history',
+  '/view', '/queue', '/system_stats', '/interrupt', '/free'
+]);
+
+function parseComfyTarget(raw, selfHost) {
+  let url;
+  try {
+    url = new URL(String(raw || '').trim());
+  } catch {
+    throw new WorkspaceError(400, 'ComfyUI 服务地址格式无效。');
+  }
+  const isLoopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(isLoopback && url.protocol === 'http:')) {
+    throw new WorkspaceError(400, '远程 ComfyUI 地址必须使用 HTTPS，本机可使用 HTTP。');
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new WorkspaceError(400, 'ComfyUI 地址请勿包含登录凭据、查询参数或片段。');
+  }
+  if (selfHost && url.host.toLowerCase() === String(selfHost).toLowerCase()) {
+    throw new WorkspaceError(400, 'ComfyUI 地址不能指向工作台自身。');
+  }
+  return { url, base: url.origin + url.pathname.replace(/\/+$/, ''), isLoopback };
+}
+
+function isAllowedComfyPath(comfyPath) {
+  if (typeof comfyPath !== 'string' || !comfyPath.startsWith('/')) return false;
+  if (comfyPath.includes('..') || comfyPath.includes('\\') || /[\x00-\x1f]/.test(comfyPath)) return false;
+  return COMFY_PROXY_EXACT.has(comfyPath) || COMFY_PROXY_PREFIXES.some(prefix => comfyPath.startsWith(prefix));
+}
+
+// 本机 ComfyUI 自动拉起与断线自愈：打开工作台或代理遇到 8188 未就绪时自动启动并等待就绪，实现「打开平台即可稳定连接」
+function createComfyAutoLauncher(options = {}) {
+  const port = Number(options.port) || 8188;
+  const logFile = options.logFile || '';
+  const candidates = [
+    process.env.WUYING_COMFY_DIR,
+    options.comfyDir,
+    'D:\\Comfy-Desktop\\ComfyUI-Installs\\毕设\\ComfyUI'
+  ].filter(Boolean);
+
+  const findInstall = () => {
+    for (const dir of candidates) {
+      const mainPy = join(dir, 'main.py');
+      if (!existsSync(mainPy)) continue;
+      const venvPy = join(dir, '.venv', 'Scripts', 'python.exe');
+      if (existsSync(venvPy)) return { dir, python: venvPy, mainPy };
+    }
+    return null;
+  };
+
+  const probeOnce = () => new Promise(resolveProbe => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: '/models/checkpoints',
+      method: 'GET',
+      timeout: 1500
+    }, res => {
+      res.resume();
+      resolveProbe(res.statusCode >= 200 && res.statusCode < 500);
+    });
+    req.on('timeout', () => { req.destroy(); resolveProbe(false); });
+    req.on('error', () => resolveProbe(false));
+    req.end();
+  });
+
+  let bootPromise = null;
+  let lastSpawnAt = 0;
+
+  const isLocalTarget = target => {
+    try {
+      const u = new URL(target.base);
+      const tPort = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+      return u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost') && tPort === port;
+    } catch {
+      return false;
+    }
+  };
+
+  const ensureRunning = (waitMs = 45_000) => {
+    if (bootPromise) return bootPromise;
+    bootPromise = (async () => {
+      if (await probeOnce()) return true;
+      const install = findInstall();
+      if (!install) return false;
+      const now = Date.now();
+      if (now - lastSpawnAt > 20_000) {
+        lastSpawnAt = now;
+        let logFd = null;
+        try {
+          if (logFile) logFd = openSync(logFile, 'w');
+          const child = spawn(
+            install.python,
+            ['main.py', '--listen', '127.0.0.1', '--port', String(port), '--enable-cors-header', '*'],
+            {
+              cwd: install.dir,
+              detached: true,
+              windowsHide: true,
+              stdio: logFd !== null ? ['ignore', logFd, logFd] : 'ignore',
+              env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }
+            }
+          );
+          child.unref();
+        } catch {
+          return false;
+        } finally {
+          if (logFd !== null) { try { closeSync(logFd); } catch {} }
+        }
+      }
+      const deadline = Date.now() + waitMs;
+      while (Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 800));
+        if (await probeOnce()) return true;
+      }
+      return false;
+    })().finally(() => {
+      bootPromise = null;
+    });
+    return bootPromise;
+  };
+
+  return {
+    port,
+    isLocalTarget,
+    isBooting: () => !!bootPromise,
+    ensureRunning,
+    warmStart: () => { void ensureRunning(45_000); }
+  };
+}
+
+function proxyComfyHttp(req, res, parsedUrl, selfHost, comfyLauncher = null) {
+  return new Promise(async resolvePromise => {
+    const method = req.method;
+    if (!['GET', 'POST', 'HEAD'].includes(method)) {
+      send(res, 405, { error: '不支持的 ComfyUI 请求方法。' });
+      return resolvePromise();
+    }
+    const comfyPath = parsedUrl.pathname.slice('/api/comfy-proxy'.length) || '/';
+    if (!isAllowedComfyPath(comfyPath)) {
+      send(res, 400, { error: '不支持的 ComfyUI 接口路径。' });
+      return resolvePromise();
+    }
+    const rawTarget = req.headers['x-comfy-target'] || parsedUrl.searchParams.get('_comfyTarget') || '';
+    let target;
+    try {
+      target = parseComfyTarget(rawTarget, selfHost);
+    } catch (error) {
+      send(res, error.status || 400, { error: error.message });
+      return resolvePromise();
+    }
+    const canAutoHeal = !!(comfyLauncher && comfyLauncher.isLocalTarget(target));
+    // 若本机 ComfyUI 正在自动拉起中（或 POST 请求无法重试流），先等待就绪再转发
+    if (canAutoHeal && (comfyLauncher.isBooting() || method === 'POST')) {
+      await comfyLauncher.ensureRunning(45_000);
+    }
+    const forwardParams = new URLSearchParams(parsedUrl.searchParams);
+    forwardParams.delete('_comfyTarget');
+    const query = forwardParams.toString();
+    const upstreamUrl = new URL(target.base + comfyPath + (query ? '?' + query : ''));
+    const transport = upstreamUrl.protocol === 'https:' ? https : http;
+    const headers = { host: upstreamUrl.host };
+    for (const key of ['content-type', 'content-length', 'accept']) {
+      if (req.headers[key] !== undefined) headers[key] = req.headers[key];
+    }
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolvePromise();
+    };
+    const sendProxyError = (status, code, message) => {
+      if (res.destroyed || res.writableEnded) return finish();
+      if (!res.headersSent) {
+        res.writeHead(status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Comfy-Proxied': '1',
+          'X-Comfy-Proxy-Error': '1'
+        });
+        res.end(JSON.stringify({ error: { code, message } }));
+      } else {
+        res.destroy();
+      }
+      finish();
+    };
+
+    const forwardOnce = allowHealRetry => {
+      const upstreamReq = transport.request(upstreamUrl, { method, headers }, upstreamRes => {
+        if (res.destroyed) {
+          upstreamRes.resume();
+          return finish();
+        }
+        const outHeaders = { 'Cache-Control': 'no-store', 'X-Comfy-Proxied': '1' };
+        if (upstreamRes.headers['content-type']) outHeaders['Content-Type'] = upstreamRes.headers['content-type'];
+        if (upstreamRes.headers['content-length']) outHeaders['Content-Length'] = upstreamRes.headers['content-length'];
+        res.writeHead(upstreamRes.statusCode || 502, outHeaders);
+        if (method === 'HEAD') {
+          upstreamRes.resume();
+          res.end();
+          return finish();
+        }
+        upstreamRes.on('error', () => {
+          if (!res.destroyed) res.destroy();
+          finish();
+        });
+        res.once('finish', finish);
+        upstreamRes.pipe(res);
+      });
+
+      upstreamReq.setTimeout(60_000, () => {
+        upstreamReq.destroy(Object.assign(new Error('ComfyUI 响应超时'), { code: 'ETIMEDOUT' }));
+      });
+      upstreamReq.on('error', error => {
+        if (allowHealRetry && canAutoHeal && method !== 'POST' && error?.code !== 'ETIMEDOUT' && !res.destroyed) {
+          comfyLauncher.ensureRunning(45_000).then(ok => {
+            if (settled || res.destroyed) return finish();
+            if (ok) forwardOnce(false);
+            else sendProxyError(502, 'UPSTREAM_UNREACHABLE', '无法连接 ComfyUI（' + target.base + '），请确认服务已启动且端口正确。');
+          });
+          return;
+        }
+        if (error?.code === 'ETIMEDOUT') {
+          sendProxyError(504, 'UPSTREAM_TIMEOUT', '连接 ComfyUI 超时，请检查服务是否可用。');
+        } else {
+          sendProxyError(502, 'UPSTREAM_UNREACHABLE', '无法连接 ComfyUI（' + target.base + '），请确认服务已启动且端口正确。');
+        }
+      });
+      req.once('aborted', () => { upstreamReq.destroy(); finish(); });
+      res.once('close', () => {
+        if (!res.writableEnded) upstreamReq.destroy();
+        finish();
+      });
+
+      if (method === 'POST') req.pipe(upstreamReq);
+      else upstreamReq.end();
+    };
+
+    forwardOnce(true);
+  });
+}
+
 function send(res, status, content) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(content));
@@ -139,7 +393,7 @@ function servePage(req, res, path, dist) {
   return true;
 }
 
-function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '..', 'dist') } = {}) {
+function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '..', 'dist'), autoStartComfy = false, comfyDir = '', comfyPort = 8188 } = {}) {
   const dataDirectory = resolve(directory || join(__dirname, '..', '.wuying-local', 'workspace'));
   const dist = realpathSync(staticDirectory);
   mkdirSync(dataDirectory, { recursive: true });
@@ -249,6 +503,7 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
     }
   });
 
+  const comfyLauncher = autoStartComfy ? createComfyAutoLauncher({ comfyDir, port: comfyPort, logFile: join(dataDirectory, 'comfy-auto.log') }) : null;
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -262,26 +517,40 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
     const origin = 'http://' + host;
     const { method } = req;
     try {
-      const path = new URL(req.url, origin).pathname;
+      const parsedUrl = new URL(req.url, origin);
+      const path = parsedUrl.pathname;
       if (!path.startsWith('/api/')) {
         if (!servePage(req, res, path, dist)) send(res, 404, { error: '页面不存在。' });
         return;
       }
       if (req.headers['sec-fetch-site'] === 'cross-site' ||
-          ((method !== 'GET' || req.headers.origin) && req.headers.origin !== origin)) {
+          (((method !== 'GET' && method !== 'HEAD') || req.headers.origin) && req.headers.origin !== origin)) {
         throw new WorkspaceError(403, '当前页面来源无法访问项目。');
       }
-      if (method === 'GET' && path === '/api/workspace/health') return send(res, 200, { workspace: 2 });
+      if (method === 'GET' && path === '/api/workspace/health') return send(res, 200, { workspace: 2, comfyProxy: true });
+      if (path.startsWith('/api/comfy-proxy/')) {
+        await proxyComfyHttp(req, res, parsedUrl, host, comfyLauncher);
+        return;
+      }
       if (path === '/api/projects' && method === 'GET') {
         return send(res, 200, { projects: sql.list.all(owner).map(row => JSON.parse(row.metadata)) });
       }
       if (path === '/api/projects' && method === 'POST') {
         const data = await readJson(req, 4096);
         const now = Date.now();
+        const taken = new Set(sql.list.all(owner).map(row => JSON.parse(row.metadata).name));
+        const baseName = nameOf(data.name);
+        let finalName = baseName;
+        if (taken.has(finalName)) {
+          let n = 2;
+          while (taken.has(baseName + ' ' + n)) n++;
+          finalName = baseName + ' ' + n;
+        }
+        const flowBrief = sanitizeFlowBrief(data.flowBrief);
         const project = {
-          id: randomUUID(), name: nameOf(data.name), createdAt: now, updatedAt: now, brief: {
+          id: randomUUID(), name: finalName, createdAt: now, updatedAt: now, brief: {
             product: '', scenario: '', goal: '', constraints: '', referenceNotes: ''
-          }, directions: [], adopted: [], notes: [], preferences: { enabled: false, text: '' },
+          }, ...(flowBrief ? { flowBrief } : {}), directions: [], adopted: [], notes: [], preferences: { enabled: false, text: '' },
           desk: 'brief', editorPanel: 'derive', activeDraftId: null, presentation: null
         };
         sql.newProject.run(owner, project.id, JSON.stringify(project), JSON.stringify(emptyDocument()), now);
@@ -321,8 +590,14 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
       if (!section && method === 'PATCH') {
         const data = await readJson(req, 4096);
         const current = sql.project.get(owner, projectId);
-        const project = { ...JSON.parse(current.metadata), name: nameOf(data.name),
+        const project = { ...JSON.parse(current.metadata),
           updatedAt: Math.max(Date.now(), current.activity + 1) };
+        if (Object.hasOwn(data, 'name')) project.name = nameOf(data.name);
+        if (Object.hasOwn(data, 'flowBrief')) {
+          const flowBrief = sanitizeFlowBrief(data.flowBrief);
+          if (flowBrief) project.flowBrief = flowBrief;
+          else delete project.flowBrief;
+        }
         sql.rename.run(JSON.stringify(project), project.updatedAt, owner, projectId);
         return send(res, 200, { project });
       }
@@ -398,14 +673,122 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
       return send(res, 500, { error: '无法读取或保存项目，请检查工作区服务和磁盘空间。' });
     }
   });
+  server.on('upgrade', (req, socket, head) => {
+    const port = server.address()?.port;
+    const host = req.headers.host;
+    if (!port || (host !== '127.0.0.1:' + port && host !== 'localhost:' + port)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const origin = 'http://' + host;
+    if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && req.headers.origin !== origin)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    let parsedUrl;
+    try { parsedUrl = new URL(req.url, origin); } catch {
+      socket.destroy();
+      return;
+    }
+    if (parsedUrl.pathname !== '/api/comfy-proxy/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    let target;
+    try {
+      target = parseComfyTarget(parsedUrl.searchParams.get('target') || '', host);
+      if (!target.isLoopback || target.url.protocol !== 'http:') {
+        throw new WorkspaceError(403, '仅允许代理本机 ComfyUI WebSocket 预览。');
+      }
+    } catch {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const wsParams = new URLSearchParams();
+    const clientId = parsedUrl.searchParams.get('clientId');
+    if (clientId) wsParams.set('clientId', clientId);
+    const upstreamUrl = new URL(target.base + '/ws' + (wsParams.toString() ? '?' + wsParams.toString() : ''));
+    const headers = {
+      host: upstreamUrl.host,
+      connection: 'Upgrade',
+      upgrade: 'websocket'
+    };
+    for (const key of ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions']) {
+      if (req.headers[key] !== undefined) headers[key] = req.headers[key];
+    }
+    let upgraded = false;
+    const upstreamReq = http.request(upstreamUrl, { method: 'GET', headers });
+    const abortBeforeUpgrade = () => {
+      if (!upgraded) upstreamReq.destroy();
+    };
+    socket.on('error', abortBeforeUpgrade);
+    socket.on('close', abortBeforeUpgrade);
+    upstreamReq.setTimeout(15_000, () => {
+      upstreamReq.destroy(Object.assign(new Error('ComfyUI WebSocket 连接超时'), { code: 'ETIMEDOUT' }));
+    });
+    upstreamReq.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
+      upgraded = true;
+      if (socket.destroyed) {
+        upstreamSocket.destroy();
+        return;
+      }
+      const responseLines = ['HTTP/1.1 101 Switching Protocols'];
+      for (const [k, v] of Object.entries(upstreamRes.headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) responseLines.push(`${k}: ${item}`);
+        } else if (v !== undefined) {
+          responseLines.push(`${k}: ${v}`);
+        }
+      }
+      socket.write(responseLines.join('\r\n') + '\r\n\r\n');
+      if (upstreamHead && upstreamHead.length) socket.write(upstreamHead);
+      if (head && head.length) upstreamSocket.write(head);
+      upstreamSocket.pipe(socket);
+      socket.pipe(upstreamSocket);
+      const tearDown = () => {
+        if (!socket.destroyed) socket.destroy();
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+      };
+      socket.on('error', tearDown);
+      upstreamSocket.on('error', tearDown);
+      socket.on('close', tearDown);
+      upstreamSocket.on('close', tearDown);
+    });
+    upstreamReq.on('response', upstreamRes => {
+      upgraded = true;
+      if (!socket.destroyed) {
+        socket.write(`HTTP/1.1 ${upstreamRes.statusCode || 502} Bad Gateway\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+      }
+      upstreamRes.resume();
+    });
+    upstreamReq.on('error', error => {
+      upgraded = true;
+      if (!socket.destroyed) {
+        const line = error?.code === 'ETIMEDOUT' ? '504 Gateway Timeout' : '502 Bad Gateway';
+        socket.write(`HTTP/1.1 ${line}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+      }
+    });
+    upstreamReq.end();
+  });
   server.once('close', () => db.close());
+  server.comfyLauncher = comfyLauncher;
   return server;
 }
 
 if (require.main === module) {
-  const server = createWorkspaceServer();
+  const autoStartComfy = process.env.WUYING_NO_AUTO_COMFY !== '1';
+  const server = createWorkspaceServer({ autoStartComfy });
   server.on('error', error => { console.error('物映工作区启动失败 · ' + error.code); process.exitCode = 1; });
-  server.listen(8881, '127.0.0.1', () => console.log('物映工作区  http://127.0.0.1:8881/files.html'));
+  server.listen(8881, '127.0.0.1', () => {
+    console.log('物映工作区  http://127.0.0.1:8881/files.html');
+    if (server.comfyLauncher) server.comfyLauncher.warmStart();
+  });
 }
 module.exports = { createWorkspaceServer };
 

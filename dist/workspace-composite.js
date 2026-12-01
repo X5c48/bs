@@ -11,22 +11,86 @@
   const normalizeBlend=value=>Object.hasOwn(blendModes,value)?value:'source-over';
   const isTransparent=asset=>!!(asset.transparent||asset.layers?.find(layer=>layer.visible!==false&&(layer.opacity??1)>0)?.transparent);
 
+  // 速度自适应平滑系数：慢速精细描边更稳（抑制手抖），快速长弧线更跟手（降低延迟）。
+  function adaptiveStrokeAlpha(prev, raw, baseAlpha = 0.62) {
+    if (!prev || !raw) return clamp(Number(baseAlpha) || 0.62, 0.25, 0.92);
+    const step = Math.hypot((raw.x || 0) - (prev.x || 0), (raw.y || 0) - (prev.y || 0));
+    const speedT = clamp((step - 0.0012) / 0.018, 0, 1);
+    const low = clamp((Number(baseAlpha) || 0.62) - 0.18, 0.32, 0.72);
+    const high = clamp((Number(baseAlpha) || 0.62) + 0.20, 0.65, 0.90);
+    return low + (high - low) * speedT;
+  }
+
+  // 轻度指数平滑（EMA）：保留工业设计草图转角锐度，同时消除高频鼠标/数位板微抖动。
+  function smoothStrokePoint(prev, raw, alpha = 0.58) {
+    if (!prev) return raw;
+    const k = clamp(Number(alpha) || 0.58, 0.1, 1);
+    const out = {
+      x: prev.x + (raw.x - prev.x) * k,
+      y: prev.y + (raw.y - prev.y) * k
+    };
+    if (Number.isFinite(raw.p)) {
+      const prevP = Number.isFinite(prev.p) ? prev.p : raw.p;
+      out.p = prevP + (raw.p - prevP) * k;
+    }
+    return out;
+  }
+
+  // 二次贝塞尔中点插值路径：与场景板画笔一致，高速运笔不再出现锯齿折线。
+  function drawSmoothPath(ctx, points, width, height) {
+    if (!points?.length) return;
+    ctx.beginPath();
+    ctx.moveTo(points[0].x * width, points[0].y * height);
+    if (points.length === 2) {
+      ctx.lineTo(points[1].x * width, points[1].y * height);
+      return;
+    }
+    for (let i = 1; i < points.length - 1; i += 1) {
+      const cx = points[i].x * width, cy = points[i].y * height;
+      const mx = (points[i].x + points[i + 1].x) * 0.5 * width;
+      const my = (points[i].y + points[i + 1].y) * 0.5 * height;
+      ctx.quadraticCurveTo(cx, cy, mx, my);
+    }
+    const last = points[points.length - 1];
+    ctx.lineTo(last.x * width, last.y * height);
+  }
+
   function drawInk(ctx, strokes, width, height) {
     for (const stroke of strokes || []) {
       if (!stroke.points?.length) continue;
+      const baseWidth = clamp(Number(stroke.size) || 4, .5, 150);
       ctx.globalCompositeOperation = stroke.erase ? 'destination-out' : 'source-over';
       ctx.strokeStyle = ctx.fillStyle = stroke.erase ? '#000' : stroke.color || '#202020';
-      ctx.lineWidth = clamp(Number(stroke.size)||4,.5,150);
       ctx.lineJoin = ctx.lineCap = 'round';
-      ctx.beginPath();
       const first = stroke.points[0];
-      if (stroke.points.length===1) {
-        ctx.arc(first.x*width,first.y*height,ctx.lineWidth/2,0,2*Math.PI);
+      if (stroke.points.length === 1) {
+        const pr = Number.isFinite(first.p) && first.p > 0 ? clamp(0.45 + first.p * 0.9, 0.35, 1.35) : 1;
+        ctx.beginPath();
+        ctx.arc(first.x * width, first.y * height, (baseWidth * pr) / 2, 0, 2 * Math.PI);
         ctx.fill();
         continue;
       }
-      ctx.moveTo(first.x*width,first.y*height);
-      for (const point of stroke.points.slice(1)) ctx.lineTo(point.x*width,point.y*height);
+      const hasPressure = !stroke.erase && stroke.points.some(pt => Number.isFinite(pt.p) && pt.p > 0 && Math.abs(pt.p - 0.5) > 0.04);
+      if (hasPressure) {
+        for (let i = 0; i < stroke.points.length - 1; i += 1) {
+          const a = stroke.points[i], b = stroke.points[i + 1];
+          const pAvg = ((Number.isFinite(a.p) ? a.p : 0.5) + (Number.isFinite(b.p) ? b.p : 0.5)) * 0.5;
+          ctx.lineWidth = clamp(baseWidth * clamp(0.45 + pAvg * 0.95, 0.35, 1.35), 0.5, 160);
+          ctx.beginPath();
+          if (i > 0 && i < stroke.points.length - 1) {
+            const prev = stroke.points[i - 1];
+            ctx.moveTo((prev.x + a.x) * 0.5 * width, (prev.y + a.y) * 0.5 * height);
+            ctx.quadraticCurveTo(a.x * width, a.y * height, (a.x + b.x) * 0.5 * width, (a.y + b.y) * 0.5 * height);
+          } else {
+            ctx.moveTo(a.x * width, a.y * height);
+            ctx.lineTo(b.x * width, b.y * height);
+          }
+          ctx.stroke();
+        }
+        continue;
+      }
+      ctx.lineWidth = baseWidth;
+      drawSmoothPath(ctx, stroke.points, width, height);
       ctx.stroke();
     }
     ctx.globalCompositeOperation = 'source-over';
@@ -92,5 +156,5 @@
     await draw(asset,store,canvas,options);
     return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('无法导出当前图层。')),'image/png'));
   }
-  return {draw,toPng,drawInk,blendModes,normalizeBlend,isTransparent};
+  return {draw,toPng,drawInk,drawSmoothPath,smoothStrokePoint,adaptiveStrokeAlpha,blendModes,normalizeBlend,isTransparent};
 });

@@ -89,8 +89,8 @@
     title.textContent = project ? '重命名文件' : '新建文件';
     confirm.textContent = project ? '保存名称' : '创建文件';
     exportFile.hidden = !project;
-    nameInput.required = Boolean(project);
-    nameInput.value = project?.name || '';
+    nameInput.required = true;
+    nameInput.value = project?.name || (store.uniqueName ? store.uniqueName('未命名项目') : '未命名项目');
     // 产品方向与画布比例只在新建时填写，随画布进入造型流程。
     if (canvasFields) canvasFields.hidden = !!project;
     if (!project && canvasAspect) {
@@ -330,7 +330,7 @@
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const name = nameInput.value.trim();
-    if (!name && editing) {
+    if (!name) {
       formError.textContent = '请输入文件名称。';
       formError.hidden = false;
       nameInput.focus();
@@ -361,11 +361,12 @@
     confirm.disabled = true;
     try {
       if (!editing) {
-        const project = await store.create(name || '未命名文件');
-        // 产品方向与画布尺寸通过地址一次性带给工作台，由第一张画布继承。
         const category = document.getElementById('brief-category').value.trim();
         const text = document.getElementById('brief-text').value.trim();
-        const brief = (category || text) ? '&brief=' + encodeURIComponent(JSON.stringify({ category, text })) : '';
+        const flowBrief = (category || text) ? { category, text } : null;
+        const project = await store.create(name, flowBrief ? { flowBrief } : undefined);
+        // 产品方向同时存入项目记录与地址参数，确保工作台和后续所有阶段都能稳定读取并编辑。
+        const brief = flowBrief ? '&brief=' + encodeURIComponent(JSON.stringify(flowBrief)) : '';
         const canvasParam = canvasSpec ? '&canvas=' + encodeURIComponent(JSON.stringify(canvasSpec)) : '';
         window.location.assign(fileLink(project.id) + brief + canvasParam);
         return;

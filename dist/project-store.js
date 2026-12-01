@@ -119,11 +119,24 @@
     return project;
   }
 
-  function create(name) {
+  function uniqueName(baseName, ignoreId = null) {
+    const clean = nameOf(baseName);
+    const items = typeof api?.list === 'function' ? api.list() : list();
+    const taken = new Set(items.filter(item => item.id !== ignoreId).map(item => item.name));
+    if (!taken.has(clean)) return clean;
+    let n = 2;
+    while (taken.has(clean + ' ' + n)) n++;
+    return clean + ' ' + n;
+  }
+
+  function create(name, options = {}) {
     const now = Date.now();
+    const flowBrief = options?.flowBrief && (options.flowBrief.category || options.flowBrief.text)
+      ? { category: String(options.flowBrief.category || '').slice(0, 30), text: String(options.flowBrief.text || '').slice(0, 200) }
+      : null;
     return write({
-      id: root.crypto.randomUUID(), name: nameOf(name), createdAt: now, updatedAt: now,
-      brief: { ...briefDefaults }, directions: [], adopted: [], notes: [],
+      id: root.crypto.randomUUID(), name: uniqueName(name), createdAt: now, updatedAt: now,
+      brief: { ...briefDefaults }, ...(flowBrief ? { flowBrief } : {}), directions: [], adopted: [], notes: [],
       preferences: { ...preferenceDefaults }, desk: 'brief', editorPanel: 'derive', activeDraftId: null, presentation: null
     });
   }
@@ -133,6 +146,16 @@
     if (!project) return null;
     if (!patch || typeof patch !== 'object') return project;
     if (Object.hasOwn(patch, 'name')) project.name = nameOf(patch.name);
+    if (Object.hasOwn(patch, 'flowBrief')) {
+      if (patch.flowBrief && (patch.flowBrief.category || patch.flowBrief.text)) {
+        project.flowBrief = {
+          category: String(patch.flowBrief.category || '').slice(0, 30),
+          text: String(patch.flowBrief.text || '').slice(0, 200)
+        };
+      } else {
+        delete project.flowBrief;
+      }
+    }
     for (const key of Object.keys(briefDefaults)) {
       if (typeof patch.brief?.[key] === 'string') project.brief[key] = patch.brief[key];
     }
@@ -252,9 +275,9 @@
     });
   }
 
-  return {
+  const api = {
     exportLegacyMedia,
-    CANVAS_PRESETS, resolveCanvasSize, canvasFromLocation,
+    CANVAS_PRESETS, resolveCanvasSize, canvasFromLocation, uniqueName,
     list, get, create, rename, update, idFromLocation, suffix, listImageCards, saveImageCard,
     saveReference: (id, blob) => saveAsset(id, blob, 'reference'),
     getReference: id => getAsset(id, 'reference'),
@@ -265,4 +288,5 @@
     saveVideo: (id, draftId, blob) => saveAsset(id, blob, 'video', draftId),
     getVideo: (id, draftId) => getAsset(id, 'video', draftId)
   };
+  return api;
 });

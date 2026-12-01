@@ -38,11 +38,25 @@
     if(!doc)return;
     const chosen=activeAsset();
     const id=(chosen?.mediaType!=='video'&&chosen?.id)||Object.values(doc.assets).find(item=>item.mediaType!=='video')?.id;
-    if(id)location.assign(studioLink(id));else say('先添加一张图，再进入图像编辑。',true);
+    if(id)location.assign(studioLink(id));else say('请先点击「开始画草图」或「导入图片」，再进入图像编辑。',true);
   };
   document.title=project.name+' · 工作台 · 物映';
 
-  function say(text,error=false){status.textContent=text;status.dataset.error=String(error);}
+  let toastTimer=0;
+  function showToast(text,error=false){
+    const toast=$('workbenchToast');
+    if(!toast||!text)return;
+    toast.textContent=text;
+    toast.dataset.error=String(error);
+    toast.hidden=false;
+    clearTimeout(toastTimer);
+    toastTimer=setTimeout(()=>{toast.hidden=true;},error?4200:2600);
+  }
+  function say(text,error=false){
+    status.textContent=text;
+    status.dataset.error=String(error);
+    if(error)showToast(text,true);
+  }
   function el(tag,text,cls){
     const node=document.createElement(tag);
     if(text!==undefined)node.textContent=text;
@@ -258,13 +272,23 @@
       const pos=place(node);card.style.left=pos.x+'px';card.style.top=pos.y+'px';
       cards.set(node.id,card);list.push(card);
     }
-    items.replaceChildren(...list);$('workspaceEmpty').hidden=!!list.length;syncSelection();
+    items.replaceChildren(...list);$('workspaceEmpty').hidden=!!list.length;
+    const hasEditable=Object.values(doc.assets).some(item=>item.mediaType!=='video');
+    const studioLinkNode=$('studioMode');
+    if(studioLinkNode){
+      studioLinkNode.classList.toggle('is-disabled',!hasEditable);
+      studioLinkNode.setAttribute('aria-disabled',String(!hasEditable));
+      studioLinkNode.title=hasEditable?'进入图像编辑':'请先新建草图或导入图片';
+    }
+    syncSelection();
   }
 
   let pendingCanvas = canvasFromLocation();
   const wbCanvasSelect = $('wbCanvasAspect');
   if (wbCanvasSelect) {
     if (pendingCanvas) {
+      const emptyCanvasField = $('wbEmptyCanvasField');
+      if (emptyCanvasField) emptyCanvasField.hidden = true;
       if (pendingCanvas.aspect !== 'custom' && [...wbCanvasSelect.options].some(o => o.value === pendingCanvas.aspect)) {
         wbCanvasSelect.value = pendingCanvas.aspect;
       } else {
@@ -321,14 +345,14 @@
           draft:{revision:uid(),parts:[],...(reference?{reference}:{})}};
       },blobs);
       if(!source) consumeCreationParams({canvas:true});
-      location.assign(shapeLink(id));
+      location.assign(shapeLink(id)+(source?'&autovectorize=1':''));
     }catch(error){say(error.message,true);}
   }
   async function addSketch(){
     closeMenus();const id=uid(),time=Date.now(),at=vacant(startAt());
     const size=creationSize(), brief=briefFromLocation();
     try{
-      await save(current=>{current.assets[id]={id,name:'草图 '+(Object.keys(current.assets).length+1),...at,width:size.width,height:size.height,createdAt:time,updatedAt:time,
+      await save(current=>{current.assets[id]={id,name:uniqueAssetName('草图 '+(Object.keys(current.assets).length+1),[],current.assets),...at,width:size.width,height:size.height,createdAt:time,updatedAt:time,
         // 首页「新建文件」填写的产品方向一次性继承给第一张画布。
         ...(brief?{flow:{brief}}:{}),
         layers:[{id:uid(),name:'草图',kind:'ink',strokes:[],visible:true,opacity:1}]};});
@@ -347,7 +371,7 @@
     const id=uid(),time=Date.now(),at=vacant(startAt()),brief=briefFromLocation();
     try{
       await save(current=>{
-        current.assets[id]={id,name:'草图 '+(Object.keys(current.assets).length+1),...at,
+        current.assets[id]={id,name:uniqueAssetName('草图 '+(Object.keys(current.assets).length+1),[],current.assets),...at,
           width:size.width,height:size.height,createdAt:time,updatedAt:time,
           ...(brief?{flow:{brief}}:{}),
           layers:[{id:uid(),name:'草图',kind:'ink',strokes,visible:true,opacity:1}]};
@@ -364,12 +388,23 @@
   function briefFromLocation(){
     try{
       const raw=new URLSearchParams(location.search).get('brief');
-      if(!raw) return null;
-      const value=JSON.parse(raw);
-      const category=typeof value?.category==='string'?value.category.slice(0,30):'';
-      const text=typeof value?.text==='string'?value.text.slice(0,200):'';
-      return category||text?{category,text}:null;
-    }catch{return null;}
+      if(raw){
+        const value=JSON.parse(raw);
+        const category=typeof value?.category==='string'?value.category.slice(0,30):'';
+        const text=typeof value?.text==='string'?value.text.slice(0,200):'';
+        if(category||text) return {category,text};
+      }
+    }catch{}
+    const saved=project?.flowBrief;
+    return (saved?.category||saved?.text)?{category:saved.category||'',text:saved.text||''}:null;
+  }
+  function uniqueAssetName(baseName, extra=[], assetsMap=doc.assets){
+    const clean=(typeof baseName==='string'?baseName.trim():'')||'图像';
+    const taken=new Set([...Object.values(assetsMap||{}),...extra].map(item=>item?.name).filter(Boolean));
+    if(!taken.has(clean)) return clean;
+    let n=2;
+    while(taken.has(clean+' ('+n+')')) n++;
+    return clean+' ('+n+')';
   }
   async function importFiles(files,at=startAt()){
     const allowed=[...files].filter(workspaceAssets.accepts);
@@ -378,6 +413,7 @@
     for(const file of allowed){
       try{
         const {asset,image}=await workspaceAssets.prepareImage(file);
+        asset.name=uniqueAssetName(asset.name,added);
         added.push({...asset,...vacant(at,added)});
         blobs.push(image);
       }catch(error){say(error.message,true);}
@@ -623,13 +659,19 @@
     for(const url of compareUrls)URL.revokeObjectURL(url);
     compareUrls=[];
   });
+  function friendlyFileBase(rawName){
+    const cleaned=String(rawName||'').trim().replace(/[<>:"/\\|?*]/g,'-');
+    const looksHash=/^[0-9a-f_-]{16,}$/i.test(cleaned);
+    if(!cleaned||looksHash) return (project?.name||'物映')+'-导出';
+    return cleaned;
+  }
   async function download(asset){
     try{
       const video=asset.mediaType==='video';
       const blob=video?await store.getBlob(asset.videoBlobId):await composite.toPng(asset,store);
       if(!blob)throw new Error('找不到此素材的媒体文件。');
       const url=URL.createObjectURL(blob);
-      const anchor=link('',url,'');anchor.download=asset.name+(video?(blob.type==='video/webm'?'.webm':'.mp4'):'.png');anchor.click();
+      const anchor=link('',url,'');anchor.download=friendlyFileBase(asset.name)+(video?(blob.type==='video/webm'?'.webm':'.mp4'):'.png');anchor.click();
       setTimeout(()=>URL.revokeObjectURL(url),1000);
     }catch(error){say(error.message,true);}
   }

@@ -39,10 +39,10 @@
           <div id="workspaceItems" class="wb-items"></div>
         </div>
         <section id="workspaceEmpty" class="wb-empty" hidden>
-          <h1>从部件草稿开始</h1>
-          <p>描出产品轮廓，锁住已定部件，再推敲其他部分。</p>
-          <label class="wb-empty-canvas"><span>画布比例</span><select id="wbCanvasAspect" aria-label="画布比例"><option value="4:3" selected>4:3 横屏（1024×768）</option><option value="1:1">1:1 方形（1024×1024）</option><option value="16:9">16:9 宽屏（1024×576）</option><option value="3:4">3:4 竖屏（768×1024）</option><option value="9:16">9:16 竖屏（576×1024）</option></select></label>
-          <div><button type="button" class="wb-primary" id="emptyDraft">新建部件草稿</button><button type="button" id="emptyPad">快速草图</button><button type="button" id="emptySketch">新建手绘</button><button type="button" id="emptyImport">导入图片</button></div>
+          <h1>从草图开始</h1>
+          <p>先画概念草图或导入参考图，再逐步推敲造型、拆分部件与渲染。</p>
+          <label class="wb-empty-canvas" id="wbEmptyCanvasField"><span>画布比例</span><select id="wbCanvasAspect" aria-label="画布比例"><option value="4:3" selected>4:3 横屏（1024×768）</option><option value="1:1">1:1 方形（1024×1024）</option><option value="16:9">16:9 宽屏（1024×576）</option><option value="3:4">3:4 竖屏（768×1024）</option><option value="9:16">9:16 竖屏（576×1024）</option></select></label>
+          <div><button type="button" class="wb-primary" id="emptySketch">开始画草图</button><button type="button" id="emptyPad">快速草图</button><button type="button" id="emptyImport">导入图片</button><button type="button" id="emptyDraft" hidden>新建部件草稿</button></div>
         </section>
       </div>
       <div class="wb-toolbar" role="toolbar" aria-orientation="vertical" aria-label="画布工具">
@@ -62,6 +62,7 @@
         <button type="button" id="zoomOut" aria-label="缩小">−</button><button type="button" id="zoomFit" title="适应工作台">100%</button><button type="button" id="zoomIn" aria-label="放大">+</button>
       </div>
       <p id="workbenchStatus" role="status" class="wb-status"></p>
+      <div id="workbenchToast" role="alert" aria-live="assertive" class="wb-toast" hidden></div>
       <input type="file" id="workbenchUpload" accept="image/png,image/jpeg,image/webp" multiple hidden>
     </section>
     <aside id="workspaceInspector" class="wb-inspector" aria-label="选中内容" hidden>

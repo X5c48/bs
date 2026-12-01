@@ -100,11 +100,11 @@
   async function prepareQwenSketch(source, tier = 'balanced', signal) {
     if (!isPng(source) || typeof createImageBitmap !== 'function') return source;
     const preset = {
-      strict: { blur: .2, alpha: .98, denoiseDots: true },
-      tight: { blur: .6, alpha: .92, denoiseDots: true },
-      balanced: { blur: 2.2, alpha: .72, denoiseDots: true },
-      loose: { blur: 4.5, alpha: .55, denoiseDots: true }
-    }[tier] || { blur: 2.2, alpha: .72, denoiseDots: true };
+      strict: { blur: 0, alpha: 1, denoiseDots: true },
+      tight: { blur: .4, alpha: .94, denoiseDots: true },
+      balanced: { blur: 1.0, alpha: .84, denoiseDots: true },
+      loose: { blur: 2.4, alpha: .68, denoiseDots: true }
+    }[tier] || { blur: 1.0, alpha: .84, denoiseDots: true };
     const bitmap = await createImageBitmap(source);
     try {
       signal?.throwIfAborted();
@@ -114,29 +114,44 @@
       cctx.fillStyle = '#fff';
       cctx.fillRect(0, 0, width, height);
       cctx.drawImage(bitmap, 0, 0);
-      // 清除孤立的 1~2px 误触杂点，避免 Qwen 在空白处幻觉出漂浮异物
+      // 清除孤立的 1~2px 误触杂点，避免 Qwen 在空白处幻觉出漂浮异物；仅对线稿执行，避免压暗实拍/渲染图。
       if (preset.denoiseDots && typeof cctx.getImageData === 'function') {
         const img = cctx.getImageData(0, 0, width, height);
         const d = img.data;
-        const dark = (x, y) => {
-          const i = (y * width + x) * 4;
-          return (d[i] + d[i + 1] + d[i + 2]) < 660;
-        };
-        const clear = [];
-        for (let y = 2; y < height - 2; y++) {
-          for (let x = 2; x < width - 2; x++) {
-            if (!dark(x, y)) continue;
-            let neighbors = 0;
-            for (let dy = -2; dy <= 2; dy++) {
-              for (let dx = -2; dx <= 2; dx++) {
-                if ((dx || dy) && dark(x + dx, y + dy)) neighbors++;
+        const mode = window.WuyingVectorize?.detectImageMode?.(d, width, height);
+        if (!mode?.shaded) {
+          const dark = (x, y) => {
+            const i = (y * width + x) * 4;
+            return (d[i] + d[i + 1] + d[i + 2]) < 660;
+          };
+          const clear = [];
+          for (let y = 2; y < height - 2; y++) {
+            for (let x = 2; x < width - 2; x++) {
+              if (!dark(x, y)) continue;
+              let neighbors = 0;
+              for (let dy = -2; dy <= 2; dy++) {
+                for (let dx = -2; dx <= 2; dx++) {
+                  if ((dx || dy) && dark(x + dx, y + dy)) neighbors++;
+                }
               }
+              if (neighbors < 3) clear.push((y * width + x) * 4);
             }
-            if (neighbors < 3) clear.push((y * width + x) * 4);
           }
+          for (const i of clear) { d[i] = d[i + 1] = d[i + 2] = 255; }
+          // 轻度笔迹对比度增强：将偏浅铅笔/灰线拉实后再柔化，避免 balanced/loose 降透明度后线稿糊成一团。
+          let contrastChanged = false;
+          for (let i = 0; i < d.length; i += 4) {
+            const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            if (lum < 236 && lum > 18) {
+              const k = Math.pow(lum / 255, 1.28) * 255 / Math.max(1, lum);
+              d[i] = clamp(Math.round(d[i] * k), 0, 255);
+              d[i + 1] = clamp(Math.round(d[i + 1] * k), 0, 255);
+              d[i + 2] = clamp(Math.round(d[i + 2] * k), 0, 255);
+              contrastChanged = true;
+            }
+          }
+          if (clear.length || contrastChanged) cctx.putImageData(img, 0, 0);
         }
-        for (const i of clear) { d[i] = d[i + 1] = d[i + 2] = 255; }
-        if (clear.length) cctx.putImageData(img, 0, 0);
       }
       const out = makeCanvas(width, height);
       const octx = out.getContext('2d');
@@ -187,13 +202,34 @@
     const extraClause = extra ? extra : '';
     return [tierLead, structureClause, tendencyClause, themeClause, extraClause, styleDesc].filter(Boolean).join('');
   }
-  // 结合产品方向对可见手绘图层做几何合理化：仅当画布为纯手绘（无可见图片底图）时直接生成规范化参考图，
-  // 否则保留原图走光栅预处理，避免覆盖用户导入的参考照片。
+  // 结合产品方向对可见手绘图层做几何合理化：
+  // 1) 100% 忠实档（strict）严格保留原始手绘，不做几何改写；
+  // 2) 若包含导入图片底图、橡皮擦笔触、彩色/半透明马克笔铺色，保留原始合成画布，避免几何重绘抹掉颜色、明暗或复原已擦除线条。
+  function hasRichSketchStrokes(layers) {
+    for (const layer of layers || []) {
+      if (layer.visible === false || (layer.opacity ?? 1) <= 0) continue;
+      if (layer.kind && layer.kind !== 'ink') continue;
+      if ((layer.opacity ?? 1) < .85) return true;
+      for (const stroke of layer.strokes || []) {
+        if (stroke.erase) return true;
+        if ((stroke.opacity ?? 1) < .85) return true;
+        if (stroke.brush && !['pen', 'pencil', 'ink', 'line'].includes(stroke.brush)) return true;
+        const hex = String(stroke.color || '').trim();
+        const m = /^#([0-9a-f]{6})$/i.exec(hex);
+        if (m) {
+          const r = parseInt(m[1].slice(0, 2), 16), g = parseInt(m[1].slice(2, 4), 16), b = parseInt(m[1].slice(4, 6), 16);
+          if (Math.max(r, g, b) - Math.min(r, g, b) > 24) return true;
+        }
+      }
+    }
+    return false;
+  }
   async function rationalizeSource(assetLike, { brief = '', theme = '', tier = 'balanced', target = 'qwen', signal } = {}) {
     const engine = window.WuyingSketchRationalize;
     if (!engine || !assetLike?.layers?.length) return null;
+    if (tier === 'strict') return null;
     const hasVisibleImage = assetLike.layers.some(l => l.visible !== false && (l.opacity ?? 1) > 0 && l.kind === 'image' && l.blobId);
-    if (hasVisibleImage) return null;
+    if (hasVisibleImage || hasRichSketchStrokes(assetLike.layers)) return null;
     const width = clamp(Math.round(Number(assetLike.width) || 1024), 64, 4096);
     const height = clamp(Math.round(Number(assetLike.height) || 768), 64, 4096);
     const analysis = engine.rationalizeLayers(assetLike.layers, { width, height, brief, theme, tier });
@@ -232,17 +268,17 @@
   // controlStrength：条件强度；denoise：重画力度；endPercent：ControlNet 何时松手。
   const exploreTiers = [
     { id:'tight', label:'贴线', note:'以草图轮廓为准，修顺线条与几何规范', controlStrength:.95, denoise:.62, endPercent:1,
-      directive:'Use the rough hand-drawn sketch as a structural reference. Straighten wobbly lines into clean geometric curves, proper symmetry, true circles, and crisp industrial design proportions while keeping the overall layout.' },
-    { id:'balanced', label:'推敲', note:'以草图为参考，按产品方向深化造型与结构', controlStrength:.88, denoise:.85, endPercent:.88,
-      directive:'Use the user sketch ONLY as a loose reference for overall composition and idea — do NOT trace its crooked or naive lines. Redesign and develop it into a professional industrial design concept based on the product direction: fix proportions, make wheels/circles true geometric forms, add coherent 3D perspective, clean parting lines, and realistic functional structure.' },
-    { id:'loose', label:'发散', note:'以草图为灵感，大胆发散新比例与形态语言', controlStrength:.58, denoise:.92, endPercent:.55,
-      directive:'Use the user sketch ONLY as loose conceptual inspiration — do NOT copy its crude outline. Boldly diverge and reimagine the silhouette, proportions, and structural language into a fresh, compelling industrial design proposal guided by the product direction, with refined surfaces and believable functional details.' }
+      directive:'Clean industrial design line and shading refinement, crisp geometric curves, true circles, balanced symmetry and accurate proportions.' },
+    { id:'balanced', label:'推敲', note:'以草图为参考，按产品方向深化造型与结构', controlStrength:.88, denoise:.72, endPercent:.90,
+      directive:'Refined industrial design concept development, coherent 3D perspective, true circular geometry, clean parting lines and believable functional structure.' },
+    { id:'loose', label:'发散', note:'以草图为灵感，大胆发散新比例与形态语言', controlStrength:.60, denoise:.82, endPercent:.60,
+      directive:'Expressive industrial design concept exploration, bold refined proportions, sculptural surfaces and cohesive functional detailing.' }
   ];
   // P9 Vizcom 式保真度四档预设（忠实 100% / 贴线 75% / 推敲 50% / 发散 25%）；
   // 原 exploreTiers 保持三档不变以向后兼容 P7 单测，exploreTier() 同时支持四档解析。
   const strictTier = {
     id: 'strict', label: '忠实', fidelity: 100,
-    note: 'Vizcom 100% 忠实：严格锁住每一条草图线条，仅补专业明暗、材质与光影',
+    note: '100% 忠实还原：严格锁住每一条草图线条，仅补专业明暗、材质与光影',
     controlStrength: 1, denoise: .48, endPercent: 1,
     directive: 'Render strictly faithful to every single line and proportion of the user sketch. Lock exterior silhouettes, seams and part placement with zero shape drift; only add realistic industrial shading, clean surface transitions and subtle highlights.'
   };
@@ -306,6 +342,175 @@
       controlStrength: preset.controlStrength,
       feather: 12
     };
+  }
+
+  // P3 锁定区实时出帧：生成锁定部件几何签名，判断两帧之间锁定部件是否完全未变。
+  function lockedPartsSignature(parts, locks = {}) {
+    const model = window.WuyingShapeModel;
+    const list = Array.isArray(parts) ? parts : [];
+    const r = v => Math.round((Number(v) || 0) * 100) / 100;
+    const rows = [];
+    for (const part of list) {
+      const isLocked = Object.prototype.hasOwnProperty.call(locks || {}, part.id) ? !!locks[part.id] : !!part.locked;
+      if (!isLocked) continue;
+      const pts = model?.polygon ? model.polygon(part).map(p => [r(p.x), r(p.y)]) : [];
+      rows.push([part.id, part.shape, r(part.x), r(part.y), r(part.width), r(part.height), r(part.depth), r(part.z), r(part.angle), pts]);
+    }
+    rows.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    return JSON.stringify(rows);
+  }
+
+  function planLockedLiveFrame({ prevParts = [], nextParts = [], locks = {}, prevAngle = null, nextAngle = null, prevPlacement = null, nextPlacement = null, hasPrevFrame = false } = {}) {
+    const nextList = Array.isArray(nextParts) ? nextParts : [];
+    const isLockedOf = p => Object.prototype.hasOwnProperty.call(locks || {}, p.id) ? !!locks[p.id] : !!p.locked;
+    const lockedCount = nextList.filter(isLockedOf).length;
+    if (!hasPrevFrame || !lockedCount) {
+      return { canReuseLockedPixels: false, lockedCount, reason: !hasPrevFrame ? 'no-base-frame' : 'no-locked-parts' };
+    }
+    const sameAngle = !prevAngle && !nextAngle ? true
+      : !!(prevAngle && nextAngle && Math.round(prevAngle.azimuth || 0) === Math.round(nextAngle.azimuth || 0) && Math.round(prevAngle.elevation || 0) === Math.round(nextAngle.elevation || 0));
+    if (!sameAngle) return { canReuseLockedPixels: false, lockedCount, reason: 'angle-changed' };
+    const samePlacement = !prevPlacement && !nextPlacement ? true
+      : !!(prevPlacement && nextPlacement
+        && Math.abs((prevPlacement.x || 0) - (nextPlacement.x || 0)) < 1e-3
+        && Math.abs((prevPlacement.y || 0) - (nextPlacement.y || 0)) < 1e-3
+        && Math.abs((prevPlacement.scale || 0) - (nextPlacement.scale || 0)) < 1e-3
+        && Math.abs((prevPlacement.rotate || 0) - (nextPlacement.rotate || 0)) < 1e-2);
+    if (!samePlacement) return { canReuseLockedPixels: false, lockedCount, reason: 'placement-changed' };
+    const sigPrev = lockedPartsSignature(prevParts, locks);
+    const sigNext = lockedPartsSignature(nextParts, locks);
+    if (sigPrev !== sigNext) return { canReuseLockedPixels: false, lockedCount, reason: 'locked-geometry-changed' };
+    return { canReuseLockedPixels: true, lockedCount, reason: 'ok' };
+  }
+
+  // P3 锁定区像素级保真合成：将基准帧中锁定部件对应的核心像素 bit-exact 贴回新出实时帧，
+  // 边缘仅做 2px 轻微羽化过渡，杜绝实时生成导致已锁部件飘移、闪烁或失真。
+  async function compositeLockedLiveFrame({ baseFrame, nextFrame, parts = [], locks = {}, angle = null, productBox = null, canvasSize = null, feather = 2 } = {}) {
+    if (!isPng(baseFrame) || !isPng(nextFrame) || typeof createImageBitmap !== 'function') return nextFrame;
+    const model = window.WuyingShapeModel;
+    const block = window.WuyingBlockRender;
+    const list = model?.normalizeParts ? model.normalizeParts(parts) : (parts || []);
+    const isLockedOf = p => Object.prototype.hasOwnProperty.call(locks || {}, p.id) ? !!locks[p.id] : !!p.locked;
+    const lockedIds = new Set(list.filter(isLockedOf).map(p => p.id));
+    if (!lockedIds.size) return nextFrame;
+
+    const [baseBmp, nextBmp] = await Promise.all([createImageBitmap(baseFrame), createImageBitmap(nextFrame)]);
+    try {
+      const w = nextBmp.width, h = nextBmp.height;
+      const polys = [];
+      if (angle && block?.projectParts && productBox) {
+        const proj = block.projectParts(list, angle.azimuth || 0, angle.elevation || 0, 640, 640);
+        const sx = (productBox.width || w) / 640;
+        const sy = (productBox.height || h) / 640;
+        const ox = productBox.left || 0;
+        const oy = productBox.top || 0;
+        for (const face of proj.faces) {
+          if (!lockedIds.has(face.partId) || !face.points?.length) continue;
+          polys.push(face.points.map(pt => ({ x: ox + pt.x * sx, y: oy + pt.y * sy })));
+        }
+      } else if (model?.polygon) {
+        const srcW = Math.max(1, Number(canvasSize?.width) || w);
+        const srcH = Math.max(1, Number(canvasSize?.height) || h);
+        const sx = w / srcW, sy = h / srcH;
+        for (const part of list) {
+          if (!lockedIds.has(part.id)) continue;
+          polys.push(model.polygon(part).map(pt => ({ x: pt.x * sx, y: pt.y * sy })));
+        }
+      }
+      if (!polys.length) return nextFrame;
+
+      const maskCanvas = makeCanvas(w, h);
+      const mctx = maskCanvas.getContext('2d');
+      mctx.clearRect(0, 0, w, h);
+      mctx.fillStyle = '#ffffff';
+      const drawAll = () => {
+        for (const poly of polys) {
+          if (poly.length < 3) continue;
+          mctx.beginPath();
+          mctx.moveTo(poly[0].x, poly[0].y);
+          for (let i = 1; i < poly.length; i += 1) mctx.lineTo(poly[i].x, poly[i].y);
+          mctx.closePath();
+          mctx.fill();
+        }
+      };
+      if (feather > 0 && 'filter' in mctx) {
+        mctx.filter = `blur(${feather}px)`;
+        drawAll();
+        mctx.filter = 'none';
+      }
+      // 再次实心填充内部核心区，保证锁定部件内部像素 alpha = 255（严格零差异）
+      drawAll();
+
+      const patchCanvas = makeCanvas(w, h);
+      const pctx = patchCanvas.getContext('2d');
+      pctx.drawImage(baseBmp, 0, 0, w, h);
+      pctx.globalCompositeOperation = 'destination-in';
+      pctx.drawImage(maskCanvas, 0, 0);
+
+      const outCanvas = makeCanvas(w, h);
+      const octx = outCanvas.getContext('2d');
+      octx.drawImage(nextBmp, 0, 0, w, h);
+      octx.drawImage(patchCanvas, 0, 0);
+      const blob = await toPng(outCanvas);
+      maskCanvas.width = maskCanvas.height = 0;
+      patchCanvas.width = patchCanvas.height = 0;
+      outCanvas.width = outCanvas.height = 0;
+      return blob;
+    } finally {
+      baseBmp.close();
+      nextBmp.close();
+    }
+  }
+
+  // P9 草图笔画附近局部稳定重绘执行器：只重绘新增笔触外扩包围盒区域，
+  // 画面其余区域沿用上一稳定帧像素，彻底消除高保真档（忠实/贴线）整图闪烁。
+  async function renderSketchLocalLive({ prevFrame, source, plan, endpoint, checkpoint, controlnet, prompt, negative, seed, slot, liveTier = 'balanced', signal, onStatus, onPreview } = {}) {
+    const mask = window.WuyingImageSelection;
+    const comfy = window.WuyingComfy;
+    if (!mask || !comfy || !plan?.useLocal || !isPng(prevFrame) || !isPng(source)) return null;
+    signal?.throwIfAborted();
+    let ctrl = String(controlnet || '').trim();
+    if (!ctrl && !sharedControlnetCache) {
+      try {
+        const base = String(endpoint || 'http://127.0.0.1:8188').trim().replace(/\/+$/, '');
+        const data = typeof comfy.requestJson === 'function'
+          ? await comfy.requestJson(base, '/object_info/ControlNetLoader', { signal })
+          : await (await fetch(base + '/object_info/ControlNetLoader', { signal })).json();
+        const names = data?.ControlNetLoader?.input?.required?.control_net_name?.[0] || [];
+        sharedControlnetCache = names.find(name => /scribble|lineart|line[_-]art/i.test(name)) || names[0] || '';
+      } catch { sharedControlnetCache = ''; }
+    }
+    if (!ctrl) ctrl = sharedControlnetCache;
+    const preparedBase = await mask.prepare(prevFrame, plan.polygon, [], { longEdge: liveTier === 'speed' ? 512 : liveTier === 'quality' ? 768 : 640 });
+    const preparedGuide = await mask.prepare(source, plan.polygon, [], { longEdge: liveTier === 'speed' ? 512 : liveTier === 'quality' ? 768 : 640 });
+    signal?.throwIfAborted();
+    const localPrompt = [
+      String(prompt || '')
+        .replace(/\b(?:one single product only|one object centered|no other objects)\b[,.]?/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+      'Seamless local detail refinement matching surrounding lighting, shading and paper tone.'
+    ].filter(Boolean).join(' ');
+    const { blob } = await comfy.renderRegion({
+      endpoint,
+      checkpoint,
+      prompt: localPrompt,
+      negative,
+      denoise: Math.max(.50, plan.denoise),
+      sourceImage: preparedBase.sourceImage,
+      maskImage: preparedBase.maskImage,
+      guideImage: preparedGuide.sourceImage,
+      controlnet: ctrl,
+      controlStrength: plan.controlStrength,
+      liveTier,
+      seed,
+      slot: (slot || 'live-local') + '-loc',
+      signal,
+      onStatus,
+      onPreview
+    });
+    signal?.throwIfAborted();
+    return mask.composite(preparedBase, await matchEdges(preparedBase.sourceImage, blob), { feather: plan.feather || 16 });
   }
 
   // 造型倾向：三组对偶，各选一边；等价于 Vizcom Variate · Form 的形态倾向快捷词。
@@ -487,7 +692,77 @@
     return blob instanceof Blob && blob.size > 0 && blob.type === 'image/png';
   }
 
+  const alignedInputCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+  const contourGuideCache = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+  // 上传图片稳定轮廓与造型线条提取（草图造型实时辅助专用，带 WeakMap 缓存免重复计算）
+  // 支持 both:true 单遍同时产出白底控形线稿（blob）与透明自适应明暗对比叠层（overlayBlob），减半主线程延迟。
+  async function extractImageContours(source, { maxDim = 768, detail = 'balanced', transparent = false, both = false, reinforce = true, signal } = {}) {
+    const vec = window.WuyingVectorize;
+    if (!source || !(source instanceof Blob) || !source.size || !vec?.extractStructureLines || typeof createImageBitmap !== 'function') {
+      return null;
+    }
+    const cacheKey = `${maxDim}|${detail}|${both ? 'both' : (transparent ? 't' : 'w')}|${reinforce ? 1 : 0}`;
+    if (contourGuideCache?.has(source)) {
+      const bucket = contourGuideCache.get(source);
+      if (bucket.has(cacheKey)) return bucket.get(cacheKey);
+    }
+    const bitmap = await createImageBitmap(source);
+    try {
+      signal?.throwIfAborted();
+      const longest = Math.max(bitmap.width, bitmap.height);
+      const scale = longest > maxDim ? maxDim / longest : 1;
+      const width = Math.max(32, Math.round(bitmap.width * scale));
+      const height = Math.max(32, Math.round(bitmap.height * scale));
+      const canvas = makeCanvas(width, height);
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bitmap, 0, 0, width, height);
+      const pixels = ctx.getImageData(0, 0, width, height);
+      signal?.throwIfAborted();
+      const extracted = vec.extractStructureLines(pixels.data, width, height, { detail, transparent, both, reinforce });
+      const encodeRgba = async rgbaBytes => {
+        const outCanvas = makeCanvas(width, height);
+        const octx = outCanvas.getContext('2d');
+        const outImg = octx.createImageData(width, height);
+        outImg.data.set(rgbaBytes);
+        octx.putImageData(outImg, 0, 0);
+        const encoded = await toPng(outCanvas);
+        outCanvas.width = outCanvas.height = 0;
+        return encoded;
+      };
+      const blob = await encodeRgba(extracted.rgba);
+      const overlayBlob = both && extracted.overlayRgba ? await encodeRgba(extracted.overlayRgba) : null;
+      canvas.width = canvas.height = 0;
+      const result = {
+        blob,
+        overlayBlob,
+        width,
+        height,
+        isLineArt: extracted.isLineArt,
+        linePixels: extracted.linePixels,
+        edgeCoverage: extracted.edgeCoverage,
+        componentCount: extracted.componentCount
+      };
+      if (contourGuideCache) {
+        let bucket = contourGuideCache.get(source);
+        if (!bucket) { bucket = new Map(); contourGuideCache.set(source, bucket); }
+        bucket.set(cacheKey, result);
+      }
+      return result;
+    } finally {
+      bitmap.close();
+    }
+  }
+
   async function alignedInput(source, controlsShape, signal, frameWidth=modelWidth, frameHeight=modelHeight, measureMargins=false) {
+    const cacheKey = `${frameWidth}x${frameHeight}|${controlsShape ? 1 : 0}|${measureMargins ? 1 : 0}`;
+    if (alignedInputCache && source instanceof Blob && alignedInputCache.has(source)) {
+      const hit = alignedInputCache.get(source).get(cacheKey);
+      if (hit) return hit;
+    }
     const bitmap = await createImageBitmap(source);
     try {
       signal?.throwIfAborted();
@@ -498,7 +773,15 @@
       const x = Math.floor((frameWidth - width) / 2), y = Math.floor((frameHeight - height) / 2);
       const bounds = padded ? { x, y, width, height, frameWidth, frameHeight } : null;
       const redraw=padded || width!==bitmap.width || height!==bitmap.height;
-      if (!redraw && !controlsShape) return { image:source, bounds };
+      const saveCache = result => {
+        if (alignedInputCache && source instanceof Blob) {
+          let bucket = alignedInputCache.get(source);
+          if (!bucket) { bucket = new Map(); alignedInputCache.set(source, bucket); }
+          bucket.set(cacheKey, result);
+        }
+        return result;
+      };
+      if (!redraw && !controlsShape) return saveCache({ image:source, bounds });
 
       const canvas = makeCanvas(frameWidth, frameHeight);
       const context = canvas.getContext('2d', { willReadFrequently:controlsShape });
@@ -507,17 +790,48 @@
       context.imageSmoothingQuality = 'high';
       context.drawImage(bitmap, x, y, width, height);
       const image = redraw ? await toPng(canvas) : source;
-      if (!controlsShape) return { image, bounds };
+      if (!controlsShape) return saveCache({ image, bounds });
 
       const pixels = context.getImageData(0, 0, frameWidth, frameHeight);
       const data = pixels.data;
+      // 第一遍先完整判定是否存在彩色像素，修复旧版单遍循环里前半段误做对比度拉黑的横切伪影
       let hasColor = false;
+      for (let i = 0; i < data.length; i += 4) {
+        const chroma = Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]);
+        if (chroma > 25) { hasColor = true; break; }
+      }
+      // 上传的实拍图/带明暗渲染图走确定性轮廓与造型线提取，避免把整块灰影直接反相塞给 Scribble ControlNet
+      const vec = window.WuyingVectorize;
+      if (vec?.extractStructureLines && vec?.detectImageMode) {
+        const mode = vec.detectImageMode(data, frameWidth, frameHeight);
+        if (mode.shaded) {
+          const extracted = vec.extractStructureLines(data, frameWidth, frameHeight, { detail: 'balanced', transparent: false, reinforce: true });
+          data.set(extracted.rgba);
+          let left = width, right = -1, top = height, bottom = -1;
+          if (measureMargins) {
+            for (let idx = 0; idx < extracted.mask.length; idx++) {
+              if (!extracted.mask[idx]) continue;
+              const px = (idx % frameWidth) - x, py = Math.floor(idx / frameWidth) - y;
+              if (px >= 0 && px < width && py >= 0 && py < height) {
+                if (px < left) left = px;
+                if (px > right) right = px;
+                if (py < top) top = py;
+                if (py > bottom) bottom = py;
+              }
+            }
+          }
+          const emptyEdges = [left / width, (width - 1 - right) / width, top / height, (height - 1 - bottom) / height];
+          const margins = right >= 0 && emptyEdges.some(value => value >= .07) ? emptyEdges : undefined;
+          context.putImageData(pixels, 0, 0);
+          return saveCache({ image: await toPng(canvas), guide: hasColor ? image : undefined, bounds, margins, extractedLines: true });
+        }
+      }
+
       let left=width,right=-1,top=height,bottom=-1;
       let contrastBoosted = false;
       for (let i = 0; i < data.length; i += 4) {
         const r = data[i], g = data[i + 1], b = data[i + 2];
         const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-        hasColor ||= chroma > 25;
         let gray = Math.min(.299 * r + .587 * g + .114 * b, 255 - chroma);
         if(measureMargins && gray<235){
           const px=(i/4)%frameWidth-x,py=Math.floor(i/4/frameWidth)-y;
@@ -534,10 +848,10 @@
       }
       const emptyEdges=[left/width,(width-1-right)/width,top/height,(height-1-bottom)/height];
       const margins=right>=0 && emptyEdges.some(value=>value>=.07)?emptyEdges:undefined;
-      if (!hasColor && !contrastBoosted) return { image, bounds, margins };
+      if (!hasColor && !contrastBoosted) return saveCache({ image, bounds, margins });
 
       context.putImageData(pixels, 0, 0);
-      return { image:await toPng(canvas), guide:hasColor ? image : undefined, bounds, margins };
+      return saveCache({ image:await toPng(canvas), guide:hasColor ? image : undefined, bounds, margins });
     } finally { bitmap.close(); }
   }
 
@@ -884,7 +1198,7 @@
     const common = {
       endpoint, checkpoint, prompt, negative: board.sceneNegative, controlnet,
       sourceImage: null, maskImage: null, guideImage: composed.outline,
-      controlStrength: .9, liveTier, signal
+      controlStrength: .9, liveTier, signal, onPreview: options.onPreview
     };
 
     // 第一段：产品区。denoise 压在 .4 附近，够上光影、不够改形。
@@ -1172,29 +1486,39 @@
   // keepRunning=false：新输入立即中止旧请求（旧结果永不显示）。
   // keepRunning=true（Krea/Krita 式实时）：同一时刻只跑一个请求，期间只保留最新一份输入，
   // 跑完后先显示这一帧再接着跑最新输入。帧按提交顺序出现，旧帧不会盖过新帧。
-  function createLatestPreview({render,onState,debounce=650,keepRunning=false}) {
-    let timer, active, queued, hasQueued=false;
+  function createLatestPreview({render,onState,debounce=650,keepRunning=false,signature=null}) {
+    let timer, active, queued, hasQueued=false, activeSig=null, lastDoneSig=null;
     function cancel() {
       clearTimeout(timer);
       timer=null;
       hasQueued=false;
       queued=undefined;
+      activeSig=null;
       const old=active;
       active=null;
       old?.abort();
     }
+    function resetSignature() {
+      lastDoneSig=null;
+      activeSig=null;
+    }
     function start(input) {
       const controller=new AbortController();
+      const sig=typeof signature==='function'?signature(input):null;
       active=controller;
+      activeSig=sig;
       onState({status:'running'});
       Promise.resolve().then(()=>render(input,controller.signal)).then(result=>{
         if(active!==controller)return;
         active=null;
+        activeSig=null;
+        if(sig!==null) lastDoneSig=sig;
         onState({status:'done',result});
         next();
       },error=>{
         if(active!==controller)return;
         active=null;
+        activeSig=null;
         onState({status:'failed',error});
         next();
       });
@@ -1204,9 +1528,20 @@
       const input=queued;
       hasQueued=false;
       queued=undefined;
+      if(typeof signature==='function'){
+        const sig=signature(input);
+        if(sig!==null&&sig===lastDoneSig) return;
+      }
       start(input);
     }
     function schedule(input) {
+      if(typeof signature==='function'){
+        const sig=signature(input);
+        if(sig!==null){
+          if(!hasQueued&&!timer&&active&&sig===activeSig) return;
+          if(!active&&!timer&&sig===lastDoneSig) return;
+        }
+      }
       if(!keepRunning)cancel();
       queued=input;
       hasQueued=true;
@@ -1215,7 +1550,7 @@
       onState({status:'waiting'});
       timer=setTimeout(()=>{timer=null;next();},debounce);
     }
-    return {schedule,cancel,busy:()=>!!active};
+    return {schedule,cancel,resetSignature,busy:()=>!!active};
   }
 
   // 把还没落笔保存的笔触并进图层快照，实时预览可以边画边更新。
@@ -1435,8 +1770,10 @@
     const needAutoControl = structureLocked || !!(plan && sketch);
     if (needAutoControl && !controlnet && !sharedControlnetCache) {
       try {
-        const base = String(endpoint || 'http://127.0.0.1:8188').replace(/\/+$/, '');
-        const data = await (await fetch(base + '/object_info/ControlNetLoader', { signal })).json();
+        const base = String(endpoint || 'http://127.0.0.1:8188').trim().replace(/\/+$/, '');
+        const data = typeof comfy.requestJson === 'function'
+          ? await comfy.requestJson(base, '/object_info/ControlNetLoader', { signal })
+          : await (await fetch(base + '/object_info/ControlNetLoader', { signal })).json();
         const names = data?.ControlNetLoader?.input?.required?.control_net_name?.[0] || [];
         sharedControlnetCache = names.find(name => /scribble|lineart|line[_-]art/i.test(name)) || names[0] || '';
       } catch { sharedControlnetCache = ''; }
@@ -1447,8 +1784,13 @@
     const conditionSource = useDepthGuide ? options.depthImage : (structureLocked ? options.structureImage : source);
     const frame=modelFrameFor(options.size);
     const tier=['speed','balanced','quality'].includes(options.liveTier)?options.liveTier:'balanced';
-    const latentScale=tier==='speed'?.5:tier==='quality'?.75:.625;
-    const latentWidth=Math.max(64,Math.round(frame.width*latentScale/8)*8), latentHeight=Math.max(64,Math.round(frame.height*latentScale/8)*8);
+    const latentDim=typeof comfy.liveLatentSize==='function'
+      ? comfy.liveLatentSize(checkpoint,frame,tier)
+      : {
+        width:Math.max(64,Math.round(frame.width*(tier==='speed'?.5:tier==='quality'?.75:.625)/8)*8),
+        height:Math.max(64,Math.round(frame.height*(tier==='speed'?.5:tier==='quality'?.75:.625)/8)*8)
+      };
+    const latentWidth=latentDim.width, latentHeight=latentDim.height;
     const nativeSketch=!!(plan && options.live && sketch);
     const { image, guide, bounds, margins } = await alignedInput(conditionSource, !!controlnet, signal,
       nativeSketch?latentWidth:frame.width,nativeSketch?latentHeight:frame.height,nativeSketch && plan.id!=='loose');
@@ -1546,9 +1888,12 @@
   }
 
   const api = { generate, cloudPrompt, deliverCloudWithQwenFallback, detailBox, looksLikeSketch, imagePalette, createLatestPreview, liveSnapshot, themeDirective, influenceMapping, modelFrameFor,
+    extractImageContours, alignedInput,
     canonicalViewAngles, resolveViewAngle, cameraAnglePrompt, buildQwenViewPrompt, structureSketchBlob, orthoSnapshot, orthographicDrawing, qwenResolution, qwenDirective, qwenNegative,
     renderSceneBoard, renderKreaScene, sceneBoardDefaults,
-    exploreTiers, fidelityPresets, exploreTier, computeStrokeDirtyBounds, planSketchLocalStability, exploreTendencies, tendencySelection, sketchTendencyDirective, sketchStyleDirective, sketchNegative, explorePlan,
+    exploreTiers, fidelityPresets, exploreTier, computeStrokeDirtyBounds, planSketchLocalStability, renderSketchLocalLive,
+    lockedPartsSignature, planLockedLiveFrame, compositeLockedLiveFrame,
+    exploreTendencies, tendencySelection, sketchTendencyDirective, sketchStyleDirective, sketchNegative, explorePlan,
     qwenLiveConfig, prepareQwenSketch, buildQwenLivePrompt, normalizeExploreStyle, rationalizeSource };
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (typeof window !== 'undefined') window.WuyingWorkspaceRender = api;

@@ -14,6 +14,7 @@
   <script defer src="sketch-rules.js"></script>
   <script defer src="shape-model.js"></script>
   <script defer src="workspace-composite.js"></script>
+  <script defer src="vectorize.js"></script>
   <script defer src="sketch-rationalize.js"></script>
   <script defer src="platform-api.js"></script>
   <script defer src="workspace-render.js"></script>
@@ -60,6 +61,7 @@
       <button id="studioExport" type="button" class="button"><svg><use href="#i-download"/></svg>导出 PNG</button>
     </div>
   </header>
+  <div id="studioToast" class="studio-toast" role="alert" aria-live="assertive" hidden></div>
 
   <nav class="flow-rail" id="studioFlowRail" aria-label="造型流程阶段" hidden>
     <button type="button" class="flow-step" data-stage="sketch"><b>草图造型</b><small>画造型 · 设定方向</small></button>
@@ -134,6 +136,7 @@
         </div>
         <div class="canvas-box" id="studioCanvasBox">
           <canvas id="studioCanvas" aria-label="图像画布"></canvas>
+          <img class="contour-guide" id="studioContourOverlay" alt="" hidden>
           <img class="live-blend" id="studioLiveBlend" alt="" hidden>
           <canvas id="studioOverlay" tabindex="0" aria-label="使用画笔绘画或绘制选区"></canvas>
         </div>
@@ -157,17 +160,18 @@
           </div>
           <label class="live-range" id="studioLiveBlendField" hidden>叠加 <input type="range" id="studioLiveOpacity" min="0" max="100" value="70" aria-label="叠加不透明度"></label>
           <div class="segmented" role="group" aria-label="探索幅度" id="studioExploreTier" hidden>
-            <button type="button" class="button" data-explore-tier="strict" aria-pressed="false" title="Vizcom 100% 忠实：严格锁住每一条草图线条，仅补专业明暗、材质与光影">忠实</button>
+            <button type="button" class="button" data-explore-tier="strict" aria-pressed="false" title="100% 忠实草图：严格锁住每一条草图线条，仅补专业明暗、材质与光影">忠实</button>
             <button type="button" class="button" data-explore-tier="tight" aria-pressed="false" title="以草图轮廓为准，修顺线条与几何规范">贴线</button>
             <button type="button" class="button" data-explore-tier="balanced" aria-pressed="true" title="以草图为参考，按产品方向深化造型与结构">推敲</button>
             <button type="button" class="button" data-explore-tier="loose" aria-pressed="false" title="以草图为灵感，大胆发散新比例与形态语言">发散</button>
           </div>
           <div class="segmented" role="group" aria-label="实时风格" id="studioLiveStyle" hidden>
-            <button type="button" class="button" data-explore-style="studio" aria-pressed="true" title="Krea 风格：照片级工业设计三维影棚渲染">影棚渲染</button>
+            <button type="button" class="button" data-explore-style="studio" aria-pressed="true" title="照片级工业设计三维影棚渲染">影棚渲染</button>
             <button type="button" class="button" data-explore-style="clay" aria-pressed="false" title="雕塑感暖灰油泥白模，专注体块与光影">油泥白模</button>
             <button type="button" class="button" data-explore-style="sketch" aria-pressed="false" title="专业马克笔与针管笔工业设计手绘草图">概念草图</button>
           </div>
           <button type="button" class="button" id="studioTendency" aria-expanded="false" hidden title="给这一轮探索一个形态倾向：繁简 / 曲直 / 厚薄">造型倾向</button>
+          <button type="button" class="button" id="studioLiveContour" aria-pressed="false" hidden title="按需叠加上传图片的透明轮廓线条引导（默认关闭，不干扰原图）">轮廓线条</button>
           <label class="live-range" id="studioLiveStrengthField">AI 强度 <input type="range" id="studioLiveStrength" min="20" max="95" value="60" aria-label="AI 强度"><output id="studioLiveStrengthValue">60%</output></label>
           <div class="segmented" role="group" aria-label="画质档">
             <button type="button" class="button" data-live-tier="speed" aria-pressed="false" title="最快出帧，分辨率与步数最低">速度</button>
@@ -182,7 +186,7 @@
           <button type="button" class="button" id="studioLive3d" disabled title="用当前实时帧生成体块，自由旋转查看">3D</button>
           <button type="button" class="button" id="studioLiveTrace" disabled title="把当前帧作为半透明底图放回画布，在上面描下一稿">描回画布</button>
           <button type="button" class="button" id="studioLiveApply" disabled>采用为图层</button>
-          <button type="button" class="button primary" id="studioLiveToRefine" disabled title="把当前选中的实时造型图送入「精细微调」，自动提取并优化轮廓线与平滑曲线">进精细微调</button>
+          <button type="button" class="button primary" id="studioLiveToRefine" disabled title="把当前选中的实时造型图送入下一步，自动提取轮廓并拆分为可编辑部件">拆分为部件</button>
         </div>
         <div class="theme-pop tendency-pop" id="studioTendencyPop" hidden>
           <div class="theme-pop-head"><strong>造型倾向</strong><span>单选，再点一次取消；只改体积与轮廓气质</span></div>
@@ -266,7 +270,7 @@
             <button type="button" class="button primary" id="studioToLineart" title="按「整理线稿」出一张干净线稿，并自动加为新图层">一键转线稿</button>
             <button type="button" class="button" id="studioSketchMultiview" title="基于当前草图一次生成正视、侧视、俯视、前右 45° 四张参考图（仅作参考，不改结构）">生成多视图</button>
           </div>
-          <p class="run-hint">造型画完后先转线稿，再进「精细微调」；也可先出 4 视图参考推敲比例。</p>
+          <p class="run-hint">造型画完后可先转线稿，再进入下一步拆分部件；也可先出 4 视图参考推敲比例。</p>
           <div class="sketch-multiview-bar" id="sketchMultiviewBar" hidden>
             <span id="sketchMultiviewStatus" class="run-status" role="status" aria-live="polite"></span>
             <button type="button" class="button subtle" id="sketchMultiviewCancel" hidden>取消</button>

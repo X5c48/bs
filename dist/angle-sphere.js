@@ -40,6 +40,27 @@
     return { azimuth: az, elevation: el };
   }
 
+  function signedAzimuth(azimuth) {
+    const az = Math.round(wrapAngle(azimuth));
+    return az > 180 ? az - 360 : az;
+  }
+
+  const directionNames = {
+    front: '正视', 'front-right': '右前', right: '右侧', 'rear-right': '右后',
+    rear: '后视', 'rear-left': '左后', left: '左侧', 'front-left': '左前',
+    top: '顶视', bottom: '底视', elevated: '前上方'
+  };
+
+  function formatReadout(azimuth, elevation) {
+    const mapped = mapToView(azimuth, elevation);
+    const sAz = signedAzimuth(azimuth);
+    const el = clampEl(elevation);
+    const azStr = sAz > 0 ? '+' + sAz + '°' : sAz + '°';
+    const elStr = el > 0 ? '+' + el + '°' : el + '°';
+    const label = directionNames[mapped.view] || '正视';
+    return label + ' ' + azStr + ' · 俯仰 ' + elStr;
+  }
+
   // 将球面精确坐标（azimuth 0–360°、elevation -85–+85°）翻译为无歧义的相机方位、主体朝向与透视指令。
   // 约定与球体 3D 预览及 structureSketchBlob 完全一致：
   //   azimuth 0° = 正视；+45° = 相机向右前旋转 45°（看到正面与右侧面，主体前端朝画面左下方）；
@@ -162,8 +183,7 @@
       const depth = facing(state.azimuth, state.elevation);
       handle.setAttribute('r', Math.max(5, size * .075 * (.55 + .45 * depth)));
       handle.setAttribute('fill-opacity', String(.55 + .45 * (depth + 1) / 2));
-      const az = Math.round(state.azimuth), el = Math.round(state.elevation);
-      readout.textContent = '水平 ' + az + '° · 俯仰 ' + el + '°';
+      readout.textContent = formatReadout(state.azimuth, state.elevation);
       svg.setAttribute('aria-valuetext', readout.textContent);
     }
     // 轨道球拖动：水平位移转方位角，竖直位移转俯仰角（0.55°/px，Shift 加速）。
@@ -215,5 +235,5 @@
     return { root: svg, read, set };
   }
 
-  window.WuyingAngleSphere = { create, mapToView, normalize, handlePoint, facing, describeCameraAngle, directions, elevationBands };
+  window.WuyingAngleSphere = { create, mapToView, normalize, signedAzimuth, formatReadout, handlePoint, facing, describeCameraAngle, directions, elevationBands };
 })();

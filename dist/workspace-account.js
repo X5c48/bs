@@ -102,13 +102,24 @@
   Object.assign(projects, {
     get: id => typeof id === 'string' && records.get(id.toLowerCase()) || null,
     list: () => [...records.values()].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
-    create: async name => {
-      const { project } = await request('/api/projects', { method: 'POST', data: { name } });
+    create: async (name, options = {}) => {
+      const payload = { name };
+      if (options?.flowBrief) payload.flowBrief = options.flowBrief;
+      const { project } = await request('/api/projects', { method: 'POST', data: payload });
       records.set(project.id, project);
       return project;
     },
     rename: async (id, name) => {
       const { project } = await request(url(id), { method: 'PATCH', data: { name } });
+      records.set(project.id, project);
+      return project;
+    },
+    update: async (id, patch = {}) => {
+      const payload = {};
+      if (Object.hasOwn(patch, 'name')) payload.name = patch.name;
+      if (Object.hasOwn(patch, 'flowBrief')) payload.flowBrief = patch.flowBrief;
+      if (!Object.keys(payload).length) return records.get((id || '').toLowerCase()) || null;
+      const { project } = await request(url(id), { method: 'PATCH', data: payload });
       records.set(project.id, project);
       return project;
     },

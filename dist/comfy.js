@@ -1,16 +1,57 @@
 (function () {
   'use strict';
 
-  const REQUEST_TIMEOUT_MS = 30_000;
+  const REQUEST_TIMEOUT_MS = 50_000;
   const GENERATION_TIMEOUT_MS = 300_000;
+  const LIVE_TIMEOUT_MS = 90_000;
   const POLL_INTERVAL_MS = 1_500;
   const SAVE_NODE_ID = '11';
+  const PROXY_CACHE_KEY = 'wuying-comfy-proxy-v1';
+  const proxyPreferred = new Set();
+
+  function loadProxyPreferred() {
+    try {
+      const raw = typeof window !== 'undefined' && window.sessionStorage?.getItem?.(PROXY_CACHE_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(list)) for (const item of list) if (typeof item === 'string' && item) proxyPreferred.add(item);
+    } catch {}
+  }
+  function saveProxyPreferred() {
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage?.setItem) {
+        window.sessionStorage.setItem(PROXY_CACHE_KEY, JSON.stringify([...proxyPreferred]));
+      }
+    } catch {}
+  }
+  function rememberProxy(base) {
+    if (!proxyPreferred.has(base)) {
+      proxyPreferred.add(base);
+      saveProxyPreferred();
+    }
+  }
+  function forgetProxy(base) {
+    if (proxyPreferred.delete(base)) saveProxyPreferred();
+  }
+  loadProxyPreferred();
+
+  function canUseLocalProxy() {
+    try {
+      if (typeof window === 'undefined' || !window.location) return false;
+      return window.location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(window.location.hostname);
+    } catch {
+      return false;
+    }
+  }
 
   function endpointBase(endpoint) {
+    const trimmed = typeof endpoint === 'string' ? endpoint.trim() : '';
     let url;
     try {
-      url = new URL(endpoint);
+      url = new URL(trimmed);
     } catch {
+      throw new Error('请输入完整的 ComfyUI 地址，例如 http://127.0.0.1:8188。');
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       throw new Error('请输入完整的 ComfyUI 地址，例如 http://127.0.0.1:8188。');
     }
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
@@ -30,25 +71,86 @@
     return typeof message === 'string' ? message.slice(0, 280) : '';
   }
 
+  async function fetchViaProxy(base, path, requestSignal, init) {
+    const headers = new Headers(init.headers || {});
+    headers.set('X-Comfy-Target', base);
+    return fetch('/api/comfy-proxy' + path, {
+      ...init,
+      headers,
+      signal: requestSignal,
+      credentials: 'same-origin',
+      mode: 'same-origin',
+      redirect: 'error',
+      cache: 'no-store'
+    });
+  }
+
   async function request(base, path, signal, options = {}) {
     const { image = false, empty = false, ...init } = options;
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     requestSignal.throwIfAborted();
+    const allowProxy = canUseLocalProxy();
+
+    const isProxyHandled = res => !!res && (res.headers?.get?.('x-comfy-proxied') === '1'
+      || res.headers?.get?.('x-comfy-proxy-error') === '1'
+      || res.status !== 404);
+
+    const executeFetch = async () => {
+      if (allowProxy && proxyPreferred.has(base)) {
+        const proxied = await fetchViaProxy(base, path, requestSignal, init).catch(() => null);
+        if (isProxyHandled(proxied)) return { response: proxied, viaProxy: true };
+        forgetProxy(base);
+      }
+      try {
+        const direct = await fetch(base + path, {
+          ...init,
+          signal: requestSignal,
+          credentials: 'omit',
+          mode: 'cors',
+          redirect: 'error',
+          cache: 'no-store'
+        });
+        // Comfy Desktop 默认未开 --enable-cors-header，跨域带 Origin 时会返回 403；自动切到工作台同源代理。
+        if (allowProxy && direct.status === 403) {
+          const proxied = await fetchViaProxy(base, path, requestSignal, init);
+          if (isProxyHandled(proxied)) {
+            if (proxied.headers?.get?.('x-comfy-proxy-error') !== '1') rememberProxy(base);
+            return { response: proxied, viaProxy: true };
+          }
+        }
+        return { response: direct, viaProxy: false };
+      } catch (error) {
+        if (allowProxy && (error instanceof TypeError || error?.name === 'TypeError') && !requestSignal.aborted) {
+          const proxied = await fetchViaProxy(base, path, requestSignal, init).catch(() => null);
+          if (isProxyHandled(proxied)) {
+            if (proxied.headers?.get?.('x-comfy-proxy-error') !== '1') rememberProxy(base);
+            return { response: proxied, viaProxy: true };
+          }
+        }
+        throw error;
+      }
+    };
 
     try {
-      const response = await fetch(base + path, {
-        ...init,
-        signal: requestSignal,
-        credentials: 'omit',
-        mode: 'cors',
-        redirect: 'error',
-        cache: 'no-store'
-      });
-      if (!response.ok) {
+      const { response, viaProxy } = await executeFetch();
+      if (viaProxy && response.headers?.get?.('x-comfy-proxy-error') === '1') {
         const payload = await response.json().catch(() => null);
         requestSignal.throwIfAborted();
-        const detail = serverError(payload);
+        const code = payload?.error?.code;
+        if (response.status === 504 || code === 'UPSTREAM_TIMEOUT') {
+          throw new Error('连接 ComfyUI 超时，请检查服务是否可用。');
+        }
+        throw new Error('无法连接 ComfyUI（' + base + '）。请确认 ComfyUI 服务已启动且端口监听正常。');
+      }
+      if (!response.ok) {
+        const rawText = await response.text().catch(() => '');
+        requestSignal.throwIfAborted();
+        let payload = null;
+        if (rawText) {
+          try { payload = JSON.parse(rawText); } catch {}
+        }
+        const detail = serverError(payload) || (rawText ? rawText.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : '');
         throw Object.assign(
           new Error('ComfyUI 返回 HTTP ' + response.status + (detail ? '。' + detail : '。')),
           { status: response.status }
@@ -66,19 +168,27 @@
     } catch (error) {
       signal?.throwIfAborted();
       if (timeout.aborted) throw new Error('连接 ComfyUI 超时，请检查服务是否可用。');
-      if (error instanceof SyntaxError) throw new Error('ComfyUI 返回了无效响应，请检查服务地址。');
-      if (error instanceof TypeError) {
+      if (error instanceof SyntaxError || error?.name === 'SyntaxError') throw new Error('ComfyUI 返回了无效响应，请检查服务地址。');
+      if (error instanceof TypeError || error?.name === 'TypeError') {
         throw new Error('无法连接 ComfyUI。请检查服务地址、CORS 设置和浏览器的本地网络访问权限。');
       }
       throw error;
     }
   }
 
+  async function requestJson(endpoint, path, { signal } = {}) {
+    const base = endpointBase(endpoint);
+    return request(base, path, signal);
+  }
+
   async function testConnection(endpoint, { signal } = {}) {
     const base = endpointBase(endpoint);
     const [checkpoints, controlnets, diffusion] = await Promise.all([
       request(base, '/models/checkpoints', signal),
-      request(base, '/models/controlnet', signal),
+      request(base, '/models/controlnet', signal).catch(error => {
+        if (error.status === 404) return [];
+        throw error;
+      }),
       request(base, '/models/diffusion_models', signal).catch(error => {
         if (error.status === 404) return [];
         throw error;
@@ -245,6 +355,23 @@
     };
   }
 
+  // P9 实时 latent 分辨率计算：蒸馏 SDXL/FLUX 底模优先使用其原生清晰长边（768/896/1024），
+  // 普通 SD1.5 保持与原 0.5 / 0.625 / 0.75 比例兼容，所有输出均严格 8 对齐。
+  function liveLatentSize(checkpoint, frame = { width: 1280, height: 1024 }, tier = 'balanced') {
+    const t = ['speed', 'balanced', 'quality'].includes(tier) ? tier : 'balanced';
+    const fw = Math.max(64, Number(frame?.width) || 1280);
+    const fh = Math.max(64, Number(frame?.height) || 1024);
+    const align8 = v => Math.max(64, Math.round(v / 8) * 8);
+    const profile = distilledProfile(checkpoint);
+    if (profile.distilled && profile.longEdge?.[t]) {
+      const targetLong = profile.longEdge[t];
+      const scale = targetLong / Math.max(fw, fh);
+      return { width: align8(fw * scale), height: align8(fh * scale) };
+    }
+    const latentScale = t === 'speed' ? .5 : t === 'quality' ? .75 : .625;
+    return { width: align8(fw * latentScale), height: align8(fh * latentScale) };
+  }
+
   function liveWorkflow({input,quality,checkpoint,controlnet,strength,prompt,negative='',inputImage,colorGuide,seed,latentWidth=640,latentHeight=512,finalWidth=1280,finalHeight=1024,tier='balanced',endPercent,controlStrength,denoiseOverride,sketchPreview}) {
     const node=(class_type,inputs)=>({class_type,inputs});
     const graph={
@@ -281,7 +408,7 @@
       const scaleId=lineControl?'15':'5';
       if(lineControl)graph[14]=node('LoadImage',{image:colorGuide||inputImage});
       graph[scaleId]=node('ImageScale',{
-        image:[lineControl?'14':'4',0],width:latentWidth,height:latentHeight,upscale_method:'bilinear',crop:'disabled'
+        image:[lineControl?'14':'4',0],width:latentWidth,height:latentHeight,upscale_method:'lanczos',crop:'disabled'
       });
       graph[8]=node('VAEEncode',{pixels:[scaleId,0],vae:['1',2]});
       // Higher shape strength retains more of the incoming form in img2img.
@@ -384,19 +511,34 @@
 
   // A separate client ID isolates preview traffic from other ComfyUI jobs.
   // P9 升级：支持持续逐帧推送 TAESD 采样预览（不再发完第一帧就截断）并透传采样步数进度。
+  // 首次直连遇 Comfy Desktop 403/CORS 拦截时自动切换同源 /api/comfy-proxy/ws，确保首帧即可看到实时采样预览。
   function openSamplingPreview(base, onPreview, signal, onProgress) {
     if ((!onPreview && !onProgress) || typeof WebSocket === 'undefined') return null;
-    const url = new URL(base + '/ws');
-    if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return null;
-    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    const targetUrl = new URL(base + '/ws');
+    if (!['localhost', '127.0.0.1', '[::1]'].includes(targetUrl.hostname)) return null;
     const clientId = crypto.randomUUID();
-    url.searchParams.set('clientId', clientId);
-    let socket;
-    try { socket = new WebSocket(url); } catch { return null; }
-    socket.binaryType = 'arraybuffer';
-    let ready = false, lastEmit = 0;
-    socket.addEventListener('message', event => {
-      if (signal.aborted) return;
+    const allowProxy = canUseLocalProxy();
+    const buildUrl = viaProxy => {
+      if (viaProxy) {
+        const u = new URL('/api/comfy-proxy/ws', window.location.origin);
+        u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+        u.searchParams.set('target', base);
+        u.searchParams.set('clientId', clientId);
+        return u;
+      }
+      const u = new URL(targetUrl.href);
+      u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      u.searchParams.set('clientId', clientId);
+      return u;
+    };
+
+    let socket = null, ready = false, closed = false, lastEmit = 0, settled = false;
+    let resolveOpened;
+    const opened = new Promise(resolve => { resolveOpened = resolve; });
+    const finishOpen = () => { if (!settled) { settled = true; resolveOpened(); } };
+
+    const handleMessage = event => {
+      if (signal.aborted || closed) return;
       const bytes = event.data;
       if (typeof bytes === 'string') {
         if (!onProgress) return;
@@ -422,28 +564,66 @@
       if (!['image/jpeg', 'image/png'].includes(mime)) return;
       lastEmit = now;
       onPreview(new Blob([bytes.slice(offset)], { type: mime }));
-    });
-    const opened = new Promise(resolve => {
-      socket.addEventListener('open', () => { ready = true; resolve(); }, { once: true });
-      socket.addEventListener('error', resolve, { once: true });
-      socket.addEventListener('close', resolve, { once: true });
-    });
+    };
+
+    const connect = (viaProxy, allowFallback) => {
+      if (closed || signal.aborted) { finishOpen(); return false; }
+      let ws;
+      try { ws = new WebSocket(buildUrl(viaProxy)); } catch {
+        if (allowFallback) return connect(true, false);
+        finishOpen();
+        return false;
+      }
+      socket = ws;
+      ws.binaryType = 'arraybuffer';
+      ws.addEventListener('message', handleMessage);
+      let failed = false;
+      const onFail = () => {
+        if (failed || ready) return;
+        failed = true;
+        if (allowFallback && !closed && !signal.aborted) {
+          connect(true, false);
+        } else {
+          finishOpen();
+        }
+      };
+      ws.addEventListener('open', () => {
+        if (closed) { try { ws.close(); } catch {} return; }
+        ready = true;
+        if (viaProxy) rememberProxy(base);
+        finishOpen();
+      }, { once: true });
+      ws.addEventListener('error', onFail, { once: true });
+      ws.addEventListener('close', onFail, { once: true });
+      return true;
+    };
+
+    const startProxy = allowProxy && proxyPreferred.has(base);
+    if (!connect(startProxy, allowProxy && !startProxy)) return null;
+
     return {
       clientId,
-      async ready() { await Promise.race([opened, delay(signal, 100)]); return ready && socket.readyState === 1; },
-      close() { socket.close(); }
+      async ready() {
+        await Promise.race([opened, delay(signal, 350)]);
+        return ready && !!socket && socket.readyState === 1;
+      },
+      close() {
+        closed = true;
+        finishOpen();
+        try { socket?.close(); } catch {}
+      }
     };
   }
 
   async function runWorkflow({
-    endpoint,inputBlob,guideBlob,maskBlob,signal,onStatus,build,slot,cancelPending=false,pollInterval=POLL_INTERVAL_MS,onPreview,previewMethod='auto'
+    endpoint,inputBlob,guideBlob,maskBlob,signal,onStatus,build,slot,cancelPending=false,pollInterval=POLL_INTERVAL_MS,onPreview,previewMethod='auto',timeoutMs
   }){
     signal?.throwIfAborted();
-    const base=endpointBase(endpoint),deadline=AbortSignal.timeout(GENERATION_TIMEOUT_MS);
+    const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : GENERATION_TIMEOUT_MS;
+    const base=endpointBase(endpoint),deadline=AbortSignal.timeout(effectiveTimeout);
     const generationSignal=signal?AbortSignal.any([signal,deadline]):deadline;
     const liveSlot=typeof slot==='string'&&/^[a-z0-9-]{1,100}$/i.test(slot);
-    let promptId;
-    const sampling=openSamplingPreview(base,onPreview,generationSignal,onPreview?(step,total)=>onStatus?.('采样中 '+step+'/'+total+' 步…'):null);
+    let promptId, sampling = null;
     async function uploadImage(blob,label){
       // 实时帧（liveSlot）用固定文件名 + overwrite：每帧一个随机名会让 temp 无限增长，
       // 攒到一定数量会触发 ComfyUI 的批量删除确认闸门并直接退出（历史上出现过整机渲染全挂）。
@@ -476,9 +656,11 @@
       }
       onStatus?.('正在提交生成任务…');
       generationSignal.throwIfAborted();
+      // 在上传完成后再建 WS 预览连接：既能复用上传阶段已探测出的同源代理首选项，也避免上传期占用空闲连接。
+      sampling=openSamplingPreview(base,onPreview,generationSignal,onPreview?(step,total)=>onStatus?.('采样中 '+step+'/'+total+' 步…'):null);
       // Let an already submitted live request return its ID so Stop can cancel it.
       const preview=await sampling?.ready();
-      const queued=await request(base,'/prompt',cancelPending?null:generationSignal,{
+      const queued=await request(base,'/prompt',cancelPending?deadline:generationSignal,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:build(inputImage,colorGuide,maskImage),
           ...(preview?{client_id:sampling.clientId,extra_data:{preview_method:previewMethod}}:{})})
       });
@@ -504,7 +686,12 @@
         }).catch(()=>{});
       }
       signal?.throwIfAborted();
-      if(deadline.aborted)throw new Error('ComfyUI 生成等待超过 5 分钟，请在后端查看队列。');
+      if(deadline.aborted){
+        const secs=Math.round(effectiveTimeout/1000);
+        throw new Error(secs<=120
+          ? 'ComfyUI 响应超时（超过 '+secs+' 秒），服务可能卡住，请检查后端后重试。'
+          : 'ComfyUI 生成等待超过 5 分钟，请在后端查看队列。');
+      }
       throw error;
     }finally{sampling?.close();}
   }
@@ -543,6 +730,7 @@
     return runWorkflow({endpoint,inputBlob:input==='text'?null:sourceImage,guideBlob:colorGuideImage,slot,signal,onStatus,
       cancelPending:true,pollInterval:quality==='live'?180:600,onPreview:quality==='live'?options.onPreview:undefined,
       previewMethod:options.previewMethod||'auto',
+      timeoutMs:options.timeoutMs||(quality==='live'?LIVE_TIMEOUT_MS:undefined),
       build:(inputImage,colorGuide)=>liveWorkflow({...options,inputImage,colorGuide,strength,seed})});
   }
 
@@ -624,6 +812,7 @@
       endpoint, inputBlob: primaryBlob, guideBlob: secondaryBlob, slot, signal, onStatus, pollInterval: options.cancelPending ? 300 : 600,
       onPreview: options.onPreview,
       previewMethod: options.previewMethod || 'latent2rgb',
+      timeoutMs: options.timeoutMs || (options.cancelPending ? LIVE_TIMEOUT_MS : undefined),
       // 实时通道（Qwen 慢速预览）需要取消挂起任务；默认保持旧行为。
       cancelPending: options.cancelPending === true,
       build: (reference, reference2) => qwenWorkflow({ checkpoint: checkpoint.trim(), prompt, negative, reference, reference2, seed, resolution, steps })
@@ -676,7 +865,7 @@
     return graph;
   }
 
-  async function renderRegion({ endpoint, checkpoint, prompt, negative, denoise, sourceImage, maskImage, guideImage, controlnet, controlStrength, liveTier, slot, signal, onStatus, seed }) {
+  async function renderRegion({ endpoint, checkpoint, prompt, negative, denoise, sourceImage, maskImage, guideImage, controlnet, controlStrength, liveTier, slot, signal, onStatus, onPreview, previewMethod, seed }) {
     signal?.throwIfAborted();
     if (!checkpoint?.trim() || !prompt?.trim()) throw new Error('请选择基础模型，并说明选区里要改什么。');
     if (!Number.isFinite(denoise) || denoise < .25 || denoise > .95) throw new Error('选区改动强度须在 25% 到 95% 之间。');
@@ -687,7 +876,10 @@
     const control = guideImage && typeof controlnet === 'string' && controlnet.trim() ? controlnet.trim() : '';
     const samplingSeed = Number.isInteger(seed) && seed >= 0 ? seed : crypto.getRandomValues(new Uint32Array(1))[0];
     return runWorkflow({
-      endpoint, inputBlob: sourceImage, maskBlob: maskImage, guideBlob: control ? guideImage : null, slot, signal, onStatus, cancelPending: true, pollInterval: liveTier?200:600,
+      endpoint, inputBlob: sourceImage, maskBlob: maskImage, guideBlob: control ? guideImage : null, slot, signal, onStatus,
+      onPreview: liveTier ? onPreview : undefined,
+      previewMethod: previewMethod || 'auto',
+      cancelPending: true, pollInterval: liveTier?180:600,
       build: (image, guide, mask) => regionWorkflow({ checkpoint, prompt, negative, denoise, seed: samplingSeed, image, mask, guide, controlnet: control, controlStrength, liveTier })
     });
   }
@@ -746,7 +938,7 @@
       pollInterval:600,build:image=>imageToolWorkflow({kind,image,model,size})});
   }
 
-  const api = { testConnection, testKreaConnection, generate, renderLive, renderQwen, renderKrea, renderRegion, liveWorkflow, distilledProfile, qwenWorkflow, kreaWorkflow, runImageTool, workflow };
+  const api = { endpointBase, requestJson, testConnection, testKreaConnection, generate, renderLive, renderQwen, renderKrea, renderRegion, liveWorkflow, distilledProfile, liveLatentSize, qwenWorkflow, kreaWorkflow, runImageTool, workflow };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof window !== 'undefined') window.WuyingComfy = api;
 }());

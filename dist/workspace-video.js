@@ -10,7 +10,7 @@
   const providers={comfy:'本机 ComfyUI 工作流',runninghub:'RunningHub · 可灵 V3 Turbo'};
   const tags={first:'{{FIRST_FRAME}}',last:'{{LAST_FRAME}}',prompt:'{{PROMPT}}',duration:'{{DURATION}}'};
   const urlOf=value=>{
-    const url=new URL(value);
+    const url=new URL(String(value||'').trim());
     if(url.protocol!=='http:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.username||
       url.password||url.pathname!=='/'||url.search||url.hash)throw new Error('填写本机 ComfyUI 地址，例如 http://127.0.0.1:8188。');
     return url.origin;
@@ -52,13 +52,54 @@
     });
   }
 
+  const videoProxyPreferred=new Set();
+  function canUseVideoProxy() {
+    try {
+      return typeof window!=='undefined'&&window.location?.protocol==='http:'&&['127.0.0.1','localhost'].includes(window.location.hostname);
+    } catch { return false; }
+  }
+
   async function localRequest(endpoint,path,{signal,data,media=false}={}) {
     const options={signal,cache:'no-store'};
     if(data instanceof FormData){options.method='POST';options.body=data;}
     else if(data){options.method='POST';options.headers={'Content-Type':'application/json'};options.body=JSON.stringify(data);}
+    const allowProxy=canUseVideoProxy();
+    const isProxyHandled=res=>!!res&&(res.headers?.get?.('x-comfy-proxied')==='1'||res.headers?.get?.('x-comfy-proxy-error')==='1'||res.status!==404);
+    const fetchProxy=()=>{
+      const headers=new Headers(options.headers||{});
+      headers.set('X-Comfy-Target',endpoint);
+      return fetch('/api/comfy-proxy'+path,{...options,headers,credentials:'same-origin',mode:'same-origin'});
+    };
     let response;
-    try { response=await fetch(endpoint+path,options); }
-    catch(error) { signal?.throwIfAborted();throw new Error('无法连接本机 ComfyUI 视频工作流。'); }
+    if(allowProxy&&videoProxyPreferred.has(endpoint)){
+      const proxied=await fetchProxy().catch(()=>null);
+      if(isProxyHandled(proxied)) response=proxied;
+      else videoProxyPreferred.delete(endpoint);
+    }
+    if(!response){
+      try {
+        response=await fetch(endpoint+path,options);
+        if(response.status===403&&allowProxy){
+          const proxied=await fetchProxy();
+          if(isProxyHandled(proxied)){
+            if(proxied.headers?.get?.('x-comfy-proxy-error')!=='1') videoProxyPreferred.add(endpoint);
+            response=proxied;
+          }
+        }
+      }
+      catch(error) {
+        signal?.throwIfAborted();
+        if(allowProxy){
+          const proxied=await fetchProxy().catch(()=>null);
+          if(isProxyHandled(proxied)){
+            if(proxied.headers?.get?.('x-comfy-proxy-error')!=='1') videoProxyPreferred.add(endpoint);
+            response=proxied;
+          }
+        }
+        if(!response) throw new Error('无法连接本机 ComfyUI 视频工作流。');
+      }
+    }
+    if(response.headers?.get?.('x-comfy-proxy-error')==='1')throw new Error('无法连接本机 ComfyUI 视频工作流。请确认 ComfyUI 已启动。');
     if(!response.ok)throw new Error('ComfyUI 请求失败（HTTP '+response.status+'）。请检查工作流和节点。');
     return media?response.blob():response.json();
   }

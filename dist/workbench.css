@@ -66,7 +66,10 @@ button.wb-primary:hover:not(:disabled),a.wb-primary:hover{background:#7b70ff}
 .wb-modes{display:flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:7px;background:var(--sunken)}
 .wb-modes a{padding:4px 11px;border-radius:5px;font-size:12px;color:var(--quiet)}
 .wb-modes a[aria-current=page]{background:var(--active-soft);color:#e3dfff}
-.wb-modes a:hover:not([aria-current]){color:var(--text)}
+.wb-modes a:hover:not([aria-current]):not(.is-disabled){color:var(--text)}
+.wb-modes a.is-disabled{opacity:.42;cursor:not-allowed}
+.wb-toast{position:fixed;top:66px;left:50%;translate:-50% 0;z-index:40;max-width:min(460px,calc(100vw - 32px));padding:9px 14px;border-radius:8px;border:1px solid #59576a;background:#26252ef5;color:var(--text);font-size:12px;line-height:1.45;box-shadow:0 10px 30px #00000066;pointer-events:none}
+.wb-toast[data-error=true]{border-color:#d86a5e;background:#3a2224f5;color:#ffd5ce}
 .wb-view-menu{top:calc(var(--header-h) + 4px);right:150px}
 .wb-view-menu label{display:flex;align-items:center;gap:8px;min-height:32px;padding:0 8px;font-size:12px;border-radius:5px;cursor:pointer}
 .wb-view-menu label:hover{background:#3b394c}

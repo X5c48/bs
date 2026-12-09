@@ -303,7 +303,7 @@
       const heading = element('div','run-heading');
       const date = job.createdAt ? new Date(job.createdAt).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
       const finish = job.kind==='instant' ? ' · '+(flow.fidelityStages[job.settings?.targetFidelity]?.label||'自动推进') : '';
-      const title = (job.settings?.delivery==='apilio'?'Apilio 精细渲染':kinds[job.kind] || '生成') + finish + (job.rerunOf ? ' · 按原输入重跑' : '');
+      const title = (job.settings?.delivery==='apilio'?'云端精细渲染':job.settings?.finalRender?'高清精细渲染':kinds[job.kind] || '生成') + finish + (job.rerunOf ? ' · 按原输入重跑' : '');
       heading.append(element('strong','',title),element('time','',date));
       if (job.outputs.length >= 2) {
         const compareButton = control('并排对比','link compare-open',() => openCompare(job.id));
@@ -334,26 +334,46 @@
       area.append(group);
     }
     const previewing = !!pickedOutput();
+    if (!previewing) candidateCurtain = false;
     $('#studioExitPreview').hidden=!previewing;
     $('#studioCandidateActions').hidden = !previewing;
     $('#studioPreviewBanner').hidden = !previewing;
     if(typeof syncLiveLayout==='function')syncLiveLayout();
     stage.dataset.preview = String(previewing);
-    $('#studioPreviewLabel').textContent = showInput ? '生成时的源图' : '候选预览';
-    $('#studioShowInput').hidden = !doc?.jobs?.[picked?.jobId]?.inputBlobId;
+    $('#studioPreviewLabel').textContent = candidateCurtain ? '拉帘对比（左源图 · 右候选）' : showInput ? '生成时的源图' : '候选预览';
+    const hasSourceBlob = !!doc?.jobs?.[picked?.jobId]?.inputBlobId;
+    $('#studioShowInput').hidden = !hasSourceBlob;
     $('#studioShowInput').textContent = showInput ? '查看候选' : '查看源图';
     $('#studioShowInput').setAttribute('aria-pressed',String(showInput));
+    if ($('#studioBannerSource')) {
+      $('#studioBannerSource').hidden = !hasSourceBlob;
+      $('#studioBannerSource').textContent = showInput ? '查看候选' : '查看源图';
+      $('#studioBannerSource').setAttribute('aria-pressed', String(showInput));
+    }
+    if ($('#studioCurtainToggle')) {
+      $('#studioCurtainToggle').hidden = !hasSourceBlob;
+      $('#studioCurtainToggle').setAttribute('aria-pressed', String(candidateCurtain));
+    }
     const toolOutput=pickedOutput();
     const pickedKind=doc?.jobs?.[picked?.jobId]?.kind;
     const enlarged=['upscale','outpaint','studio'].includes(pickedKind)&&(toolOutput?.width!==asset()?.width||toolOutput?.height!==asset()?.height);
     $('#studioApplyResult').disabled=showInput||enlarged;
     $('#studioApplyResult').textContent=toolOutput?.transparent&&!enlarged?'应用透明图层':'添加到图层';
     $('#studioApplyResult').title=enlarged?(pickedKind==='studio'?'呈现图尺寸与画布不同，请放到工作台，再在工作台上放大 2×':'放到工作台或导出可保留放大尺寸'):'';
+    if ($('#studioBannerApply')) {
+      $('#studioBannerApply').disabled = showInput || enlarged;
+      $('#studioBannerApply').textContent = toolOutput?.transparent && !enlarged ? '应用透明图层' : '采用到图层';
+      $('#studioBannerApply').title = $('#studioApplyResult').title;
+    }
+    if ($('#studioBannerRefine')) {
+      $('#studioBannerRefine').disabled = !toolOutput?.blobId;
+    }
     const onBoard = !!(pickedOutput() && doc.assets[pickedOutput().id]);
     $('#studioPromoteResult').disabled = showInput || onBoard;
     $('#studioPromoteResult').textContent = onBoard ? '已在工作台' : '放到工作台';
     $('#studioRerun').disabled = !!running || !doc?.jobs?.[picked?.jobId]?.inputBlobId;
     $('#studioCandidate3d').disabled = showInput || !pickedOutput()?.blobId;
+    void syncCurtainOverlay();
     syncSketchMultiview();
   }
 
@@ -663,8 +683,9 @@
     let transparent=compose.isTransparent(current);
     try {
       if (candidate) {
-        transparent=showInput?transparent:!!candidate.transparent;
-        const blobId = showInput ? doc.jobs[picked.jobId].inputBlobId : candidate.blobId;
+        const showingSourceBase = showInput || candidateCurtain;
+        transparent=showingSourceBase?transparent:!!candidate.transparent;
+        const blobId = showingSourceBase ? doc.jobs[picked.jobId].inputBlobId : candidate.blobId;
         const blob = await store.getBlob(blobId);
         if (!blob) throw new Error('未找到候选的图像。');
         const bitmap = await createImageBitmap(blob);
@@ -716,10 +737,11 @@
     void renderCanvas();
   }
 
-  // 实时辅助：Krea 式“左画右出图”并排视图，或 Krita 式把渲染叠在画布上。
-  // 画布始终显示草图本身，实时结果只在旁边或叠加层出现，不会覆盖正在画的笔触。
+  // 实时辅助：并排视图、拉帘对比视图或画布叠加视图。
+  // 画布始终显示草图本身，实时结果只在旁边、拉帘右侧或叠加层出现，不会覆盖正在画的笔触。
   let liveEnabled=false, liveBlob=null, liveUrl='', liveView='split', liveSeed=0, liveStarted=0, liveFrameAt=0, liveMoveAt=0, liveMovePoint=null, livePromptTimer;
   let liveTier='balanced', livePaused=false, hdBusy=null, liveFrames=[], liveViewIndex=0, historyButtons=[];
+  let candidateCurtain=false, curtainSplit=50, curtainCandidateUrl='', curtainCandidateBlobId='', curtainDragging=false;
   let contourGuideEnabled=false, contourOverlayUrl='', contourOverlayKey='', contourPreviewBlob=null, contourPreviewUrl='', contourPreviewKey='', contourReqToken=0;
   let contourPendingKey='', contourPendingPromise=null, contourBaseCanvas=null, contourBaseBlob=null, contourBaseSize='';
   const liveImage=$('#studioLiveImage'), liveBlend=$('#studioLiveBlend'), contourOverlay=$('#studioContourOverlay');
@@ -875,10 +897,48 @@
       liveTier, liveSeed, contourGuideEnabled?1:0,
       model.checkpoint||'', model.controlnet||'',
       $('#studioLiveStrength').value,
-      $('#studioPrompt').value.trim(),
+      ($('#studioLivePrompt')?.value || $('#studioPrompt').value || '').trim(),
       brief.category||'', brief.text||'',
       asset()?.theme?.text||'', asset()?.theme?.custom||''
     ].join('§');
+  }
+  function applyCurtainPosition(pct) {
+    curtainSplit = Math.max(5, Math.min(95, Math.round(Number(pct) || 50)));
+    const host = $('#studioCurtain');
+    const line = $('#studioCurtainLine');
+    if (host) host.style.setProperty('--curtain-pos', curtainSplit + '%');
+    if (line) line.setAttribute('aria-valuenow', String(curtainSplit));
+  }
+  async function syncCurtainOverlay() {
+    const host = $('#studioCurtain'), img = $('#studioCurtainImg');
+    if (!host || !img) return;
+    const cand = pickedOutput();
+    const liveCurtain = !cand && liveEnabled && liveView === 'curtain' && !!liveUrl;
+    const candCurtain = !!cand && candidateCurtain && !!cand.blobId;
+    if (!liveCurtain && !candCurtain) {
+      host.hidden = true;
+      return;
+    }
+    applyCurtainPosition(curtainSplit);
+    const beforeTag = $('#studioCurtainBeforeTag'), afterTag = $('#studioCurtainAfterTag');
+    if (liveCurtain) {
+      if (beforeTag) beforeTag.textContent = '实时手绘';
+      if (afterTag) afterTag.textContent = '实时渲染';
+      img.src = liveUrl;
+      host.hidden = false;
+      return;
+    }
+    if (beforeTag) beforeTag.textContent = '源图';
+    if (afterTag) afterTag.textContent = cand.name || '渲染结果';
+    if (curtainCandidateBlobId !== cand.blobId || !curtainCandidateUrl) {
+      const blob = await store.getBlob(cand.blobId).catch(() => null);
+      if (!blob || pickedOutput()?.id !== cand.id) return;
+      if (curtainCandidateUrl) URL.revokeObjectURL(curtainCandidateUrl);
+      curtainCandidateUrl = URL.createObjectURL(blob);
+      curtainCandidateBlobId = cand.blobId;
+    }
+    img.src = curtainCandidateUrl;
+    host.hidden = false;
   }
   function syncLiveLayout() {
     const on=liveEnabled&&!pickedOutput();
@@ -898,6 +958,7 @@
     renderTendencyGroups();
     syncExploreUI();
     void syncContourGuide();
+    void syncCurtainOverlay();
     fitCanvas();
   }
   function showFrame(index) {
@@ -907,6 +968,7 @@
     liveBlob=frame.blob;
     liveUrl=frame.url;
     liveImage.src=liveBlend.src=frame.url;
+    void syncCurtainOverlay();
     for(const [i,button] of historyButtons.entries())button.setAttribute('aria-pressed',String(i===index));
   }
   function renderLiveHistory() {
@@ -1235,15 +1297,36 @@
     event.returnValue = '';
   });
 
+  function setLiveStepProgress(step, total) {
+    const wrap = $('#studioLiveProgress'), bar = $('#studioLiveProgressBar'), badge = $('#studioLiveStepBadge');
+    if (!wrap || !bar) return;
+    if (!Number.isFinite(step) || !Number.isFinite(total) || total <= 0) {
+      wrap.hidden = true;
+      bar.style.width = '0%';
+      if (badge) { badge.hidden = true; badge.textContent = ''; }
+      return;
+    }
+    const pct = Math.max(4, Math.min(100, Math.round((step / total) * 100)));
+    wrap.hidden = false;
+    bar.style.width = pct + '%';
+    if (badge) {
+      badge.hidden = false;
+      badge.textContent = step + '/' + total + ' · ' + pct + '%';
+    }
+  }
+
   function showLive(state) {
     liveStatus = state.status || 'idle';
     const hasResult=!!state.result;
+    const isRunning=state.status==='running'||state.status==='hd';
     if(!hasResult && state.status!=='running') clearSamplingFrame();
+    if(!isRunning) setLiveStepProgress(null, null);
+    else if ($('#studioLiveProgress')?.hidden) setLiveStepProgress(0.5, 10);
     const dot=$('#studioLiveDot');
     dot.dataset.state=state.status;
-    $('#studioLiveFrame').dataset.running=String(state.status==='running'||state.status==='hd');
+    $('#studioLiveFrame').dataset.running=String(isRunning);
     clearInterval(liveTicker);
-    if(state.status==='running'||state.status==='hd'){
+    if(isRunning){
       liveStarted=performance.now();
       syncSavedStatus();
       const updateElapsed=()=>{
@@ -1299,10 +1382,15 @@
       const isQwen=qwenCheckpoint.test(model.checkpoint||'');
       const { category, text } = flowBrief();
       const briefText = [category, text].filter(Boolean).join(' · ');
-      const rawTheme = String(asset()?.theme?.text || '').trim();
+      const inlinePrompt = String($('#studioLivePrompt')?.value || $('#studioPrompt').value || '').trim();
+      const rawTheme = [String(asset()?.theme?.text || '').trim(), inlinePrompt].filter(Boolean).join('，');
       const liveStatusCb = msg => {
         if (signal.aborted || typeof msg !== 'string' || !msg.trim()) return;
         if (liveEnabled && !livePaused) $('#studioLiveState').textContent = msg;
+      };
+      const liveProgressCb = (step, total) => {
+        if (signal.aborted || !liveEnabled || livePaused) return;
+        setLiveStepProgress(step, total);
       };
       // 上传图片且开启「轮廓线条引导」：直接使用缓存的稳定轮廓线条并与隔离手绘图层合成，跳过冗余整画布 PNG 编码降延迟
       let source=null, contourExtracted=false;
@@ -1329,7 +1417,7 @@
       liveBadge = rationalized?.badge || (contourExtracted ? '稳定轮廓引导' : '');
       const themeHint=translateDesignHint(rawTheme);
       const prompt=exploreSel?[briefDirective(),rationalized?.summaryEn||'',themeHint?'Style hint: '+themeHint+'.':''].filter(Boolean).join(' '):[
-        $('#studioPrompt').value.trim()||'Industrial design concept preview.',
+        inlinePrompt||'Industrial design concept preview.',
         renderApi.themeDirective(asset()?.theme),
         briefDirective(),
         angleDirective()
@@ -1363,6 +1451,7 @@
           negative:qwenNegative,sourceImage:preparedSource,seed:liveSeed,
           resolution,steps:stepCount,slot:'qwen-live-'+assetId.slice(0,36),signal,cancelPending:true,
           onPreview:liveView==='split'?blob=>showSamplingFrame(blob,signal):undefined,
+          onProgress:liveProgressCb,
           onStatus:liveStatusCb
         }).then(result=>result.blob);
         try{
@@ -1420,6 +1509,7 @@
             liveTier,
             signal,
             onStatus: liveStatusCb,
+            onProgress: liveProgressCb,
             onPreview: liveView === 'split' ? blob => showSamplingFrame(blob, signal) : undefined
           });
           if (localBlob) {
@@ -1434,6 +1524,7 @@
       }
       const blob = await renderApi.generate({...options,
         onStatus: liveStatusCb,
+        onProgress: liveProgressCb,
         onPreview: liveView==='split'?blob=>showSamplingFrame(blob,signal):undefined});
       lastDrawnStroke = null;
       lastStableLive = { blob, seed: liveSeed, tier: exploreSel?.tier || '', style: exploreSel?.style || '', checkpoint: model.checkpoint, liveTier };
@@ -2155,7 +2246,7 @@
         void runMold();
       }else scheduleLive();
     }});
-    const savedCamera=renderState().mold?.angles;
+    const savedCamera=renderState().mold?.angles || renderState().camera;
     if(savedCamera) angleSphere.set(savedCamera.azimuth,savedCamera.elevation);
     $('#studioAngleSphere').append(angleSphere.root);
     syncAngleLabel();
@@ -2318,6 +2409,23 @@
     if(found.size!==3) throw new Error('三视图未齐全，请重新生成后再精细渲染。');
     return order.map(view=>found.get(view));
   }
+  function setRenderBarProgress(pct) {
+    const wrap = $('#renderProgressWrap'), bar = $('#renderProgressBar');
+    if (!wrap || !bar) return;
+    if (!Number.isFinite(pct) || pct <= 0) {
+      wrap.hidden = true;
+      bar.style.width = '0%';
+      return;
+    }
+    wrap.hidden = false;
+    bar.style.width = Math.max(6, Math.min(100, Math.round(pct))) + '%';
+  }
+  function parseStatusStepPct(msg) {
+    const m = typeof msg === 'string' && msg.match(/(\d+)\s*\/\s*(\d+)/);
+    if (!m) return null;
+    const step = Number(m[1]), total = Number(m[2]);
+    return total > 0 ? (step / total) * 100 : null;
+  }
   async function runFinal(){
     if(moldRunning) return;
     const mold=renderState().mold;
@@ -2326,26 +2434,46 @@
     const brief=flowBrief();
     const directionText=[brief.category,brief.text].filter(Boolean).join('；');
     const description=$('#finalPrompt').value.trim()||$('#studioThemeBrief').value.trim();
+    const freezeText = window.WuyingBlockRender?.freezePrompt ? window.WuyingBlockRender.freezePrompt(asset()) : '';
     const camera=mold.angles
       ? (window.WuyingAngleSphere?.describeCameraAngle
         ? window.WuyingAngleSphere.describeCameraAngle(mold.angles.azimuth,mold.angles.elevation,{lang:'en'})+' Keep the exact same camera projection, facing direction and perspective as the approved clay model in image 1.'
         : 'Use the confirmed camera: '+mold.view+', azimuth '+mold.angles.azimuth+' degrees, elevation '+mold.angles.elevation+' degrees. Keep the same projection as the clay image.')
       : '';
     const qualityGuard='Ultra-sharp commercial industrial product photography, razor-sharp edges, accurate panel seams and micro-details, physically realistic materials, clean three-point softbox lighting, complete visual consistency with the approved clay model';
-    const prompt=[description,mold.material,camera,directionText?'product direction: '+directionText:'',qualityGuard].filter(Boolean)
+    const prompt=[description,mold.material,freezeText,camera,directionText?'product direction: '+directionText:'',qualityGuard].filter(Boolean)
       .join('. ')||'photorealistic product render of the confirmed clay model, studio lighting, clean background';
     moldRunning=true;
     syncSavedStatus();
     $('#runFinal').disabled=true;
-    const finalTimer=startProgressTimer($('#flowStatus'),'正在准备云端精细渲染…','预计 1–2 分钟');
+    setRenderBarProgress(10);
+    const useApilio = settings.provider === 'imageapi';
+    const useRunningHub = settings.provider === 'runninghub';
+    const channelLabel = useApilio ? '正在准备云端精细渲染…' : useRunningHub ? '正在提交云端高清精修…' : '正在运行本机高清精细渲染…';
+    const finalTimer=startProgressTimer($('#flowStatus'),channelLabel,'预计 30–90 秒');
     try{
-      const references=await finalViews(msg=>finalTimer.update(msg));
-      const job=await flow.run(store,{
-        references,kind:'render',sourceId:mold.assetId,prompt,fidelity:'realistic',quantity:1,strength:.55,
-        delivery:'apilio',apiProfileId:settings.apiProfileId
-      },{onStatus:message=>finalTimer.update(typeof message==='string'?message:message?.message||'精细渲染中…')});
+      const references=await finalViews(msg=>{
+        finalTimer.update(msg);
+        setRenderBarProgress(28);
+      });
+      setRenderBarProgress(42);
+      const runPayload = {
+        references,kind:'render',sourceId:mold.assetId,prompt,fidelity:'realistic',quantity:1,strength:.55,finalRender:true,
+        ...(useApilio
+          ? { delivery:'apilio', apiProfileId:settings.apiProfileId }
+          : useRunningHub
+            ? { provider:'runninghub', cloudModel:settings.cloudModel }
+            : { provider:'comfy', endpoint:settings.endpoint, checkpoint:settings.checkpoint, controlnet:settings.controlnet })
+      };
+      const job=await flow.run(store,runPayload,{onStatus:message=>{
+        const text = typeof message==='string'?message:message?.message||'精细渲染中…';
+        finalTimer.update(text);
+        const stepPct = parseStatusStepPct(text);
+        if (stepPct != null) setRenderBarProgress(42 + stepPct * 0.54);
+      }});
       const output=job?.outputs?.[0];
       if(!output?.blobId) throw new Error('精细渲染没有产出，请检查模型连接。');
+      setRenderBarProgress(100);
       await store.change(current=>{
         flow.promoteOutput(current,job.id,output.id);
         const target=current.assets[assetId];
@@ -2355,17 +2483,34 @@
       doc=await store.read();
       picked=null;syncResults();void renderCanvas();
       finalTimer.stop();
-      status($('#flowStatus'),'精细渲染图已生成，结果在下方「展示结果」。');
+      status($('#flowStatus'),'精细渲染图已生成，结果在下方「展示结果」，可点击拉帘对比细节。');
     }catch(error){
       finalTimer.stop();
       status($('#flowStatus'),error.name==='AbortError'?'已取消。':error.message,true);
     }finally{
       finalTimer.stop();
+      setRenderBarProgress(0);
       moldRunning=false;$('#runFinal').disabled=!renderState().mold;syncRenderSteps();syncSavedStatus();
     }
   }
   $('#runMold')?.addEventListener('click',()=>void runMold());
   $('#runFinal')?.addEventListener('click',()=>void runFinal());
+  $('#renderMaterialChips')?.addEventListener('click',event=>{
+    const chip=event.target.closest('[data-cmf]');
+    if(!chip) return;
+    const phrase=chip.dataset.cmf;
+    const box=$('#finalPrompt');
+    const cur=box.value.trim();
+    if(cur.includes(phrase)){
+      box.value=cur.replace(phrase,'').replace(/^[，,；;\s]+|[，,；;\s]+$/g,'').replace(/[，,；;\s]{2,}/g,'，');
+      chip.setAttribute('aria-pressed','false');
+    }else{
+      box.value=cur?(cur+'，'+phrase):phrase;
+      chip.setAttribute('aria-pressed','true');
+    }
+    const moldMat=$('#moldMaterial');
+    if(moldMat&&!moldMat.disabled&&!moldMat.value.trim()) moldMat.value=chip.textContent.trim();
+  });
   $('#moldReset')?.addEventListener('click',()=>{
     void store.change(current=>{const target=current.assets[assetId];if(target?.render) target.render={...target.render,mold:null,final:null};})
       .then(async()=>{doc=await store.read();syncRenderSteps();status($('#flowStatus'),'白模已清除，可以重新生成。');});
@@ -2421,14 +2566,15 @@
       }
       if(!source) source=await compose.toPng(current,store);
       controller.signal.throwIfAborted();
+      const inlineHdPrompt=String($('#studioLivePrompt')?.value||$('#studioPrompt').value||'').trim();
       const prompt=exploreSel?briefDirective():[
-        $('#studioPrompt').value.trim()||'Industrial design concept preview.',
+        inlineHdPrompt||'Industrial design concept preview.',
         window.WuyingWorkspaceRender.themeDirective(asset()?.theme)
       ].filter(Boolean).join(' ');
       const renderApi=window.WuyingWorkspaceRender;
       const { category, text } = flowBrief();
       const qwenBrief=[category,text].filter(Boolean).join(' · ');
-      const qwenTheme=String(asset()?.theme?.text||'').trim();
+      const qwenTheme=[String(asset()?.theme?.text||'').trim(),inlineHdPrompt].filter(Boolean).join('，');
       const rationalized=exploreSel
         ? await renderApi.rationalizeSource(current,{brief:qwenBrief,theme:qwenTheme,tier:exploreSel.tier,target:qwen?'qwen':'sd',signal:controller.signal})
         : null;
@@ -2436,15 +2582,16 @@
         ? renderApi.buildQwenLivePrompt({ tier:exploreSel.tier, style:exploreSel.style, tendency:exploreSel.tendency, brief:qwenBrief, theme:qwenTheme, rationalizeSummary:rationalized?.summaryZh||'' })
         : [prompt, renderApi.qwenDirective].filter(Boolean).join(' ');
       const qwenSource=rationalized?.blob || (qwen&&exploreSel ? await renderApi.prepareQwenSketch(source,exploreSel.tier,controller.signal) : source);
+      const hdProgress=(step,total)=>setLiveStepProgress(step,total);
       const blob=qwen
         ? (await window.WuyingComfy.renderQwen({
             endpoint:model.endpoint,checkpoint:model.checkpoint,prompt:qwenPrompt,sourceImage:qwenSource,seed:liveSeed,
-            resolution:1024,steps:12,slot:'qwen-live-hd-'+assetId.slice(0,36),signal:controller.signal,cancelPending:true
+            resolution:1024,steps:12,slot:'qwen-live-hd-'+assetId.slice(0,36),signal:controller.signal,cancelPending:true,onProgress:hdProgress
           })).blob
         : await window.WuyingWorkspaceRender.generate({
           kind:'render',provider:'comfy',source,signal:controller.signal,endpoint:model.endpoint,checkpoint:model.checkpoint,
           controlnet:model.controlnet,strength:Number($('#studioLiveStrength').value)/100,seed:liveSeed,slot:'live-hd-'+assetId.slice(0,36),
-          liveTier,size:{width:current.width,height:current.height},
+          liveTier,size:{width:current.width,height:current.height},onProgress:hdProgress,
           prompt
         });
       if(hdBusy!==controller)return;
@@ -3396,9 +3543,60 @@
     closeTheme();
   });
   $('#studioPrompt').addEventListener('input',()=>{
+    if($('#studioLivePrompt')&&$('#studioLivePrompt').value!==$('#studioPrompt').value){
+      $('#studioLivePrompt').value=$('#studioPrompt').value;
+    }
     clearTimeout(livePromptTimer);
     if(liveEnabled)livePromptTimer=setTimeout(()=>scheduleLive(),500);
   });
+  $('#studioLivePrompt')?.addEventListener('input',()=>{
+    $('#studioPrompt').value=$('#studioLivePrompt').value;
+    clearTimeout(livePromptTimer);
+    if(liveEnabled)livePromptTimer=setTimeout(()=>scheduleLive(),450);
+  });
+  $('#studioCurtainToggle')?.addEventListener('click',()=>{
+    if(!pickedOutput()) return;
+    candidateCurtain=!candidateCurtain;
+    if(candidateCurtain) showInput=false;
+    syncResults();
+    void renderCanvas();
+  });
+  $('#studioBannerSource')?.addEventListener('click',()=>$('#studioShowInput').click());
+  $('#studioBannerApply')?.addEventListener('click',()=>$('#studioApplyResult').click());
+  $('#studioBannerRefine')?.addEventListener('click',async()=>{
+    const cand=pickedOutput();
+    if(!cand?.blobId||saving) return;
+    const blob=await store.getBlob(cand.blobId).catch(()=>null);
+    if(!blob) return;
+    liveBlob=blob;
+    await liveToRefine();
+  });
+  const curtainLineEl=$('#studioCurtainLine');
+  if(curtainLineEl){
+    const updateFromClientX=clientX=>{
+      const box=$('#studioCanvasBox')?.getBoundingClientRect();
+      if(!box||box.width<10) return;
+      applyCurtainPosition(((clientX-box.left)/box.width)*100);
+    };
+    curtainLineEl.addEventListener('pointerdown',event=>{
+      event.preventDefault();
+      event.stopPropagation();
+      curtainDragging=true;
+      curtainLineEl.setPointerCapture(event.pointerId);
+      updateFromClientX(event.clientX);
+    });
+    curtainLineEl.addEventListener('pointermove',event=>{
+      if(!curtainDragging) return;
+      updateFromClientX(event.clientX);
+    });
+    const stopCurtain=()=>{curtainDragging=false;};
+    curtainLineEl.addEventListener('pointerup',stopCurtain);
+    curtainLineEl.addEventListener('pointercancel',stopCurtain);
+    curtainLineEl.addEventListener('keydown',event=>{
+      if(event.key==='ArrowLeft'){event.preventDefault();applyCurtainPosition(curtainSplit-5);}
+      else if(event.key==='ArrowRight'){event.preventDefault();applyCurtainPosition(curtainSplit+5);}
+    });
+  }
   form.addEventListener('submit',generate);
   $('#studioCancelRun').addEventListener('click',() => running?.abort());
   $('#studioRetryRun').addEventListener('click',() => { const job = retryRun?.rerunJob; void generate(null,job); });

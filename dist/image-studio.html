@@ -132,12 +132,27 @@
       </div>
       <div class="editor-stage" id="studioStage" data-tool="brush">
         <div class="preview-banner" id="studioPreviewBanner" hidden>
-          <span id="studioPreviewLabel">候选预览</span><button class="button" id="studioExitPreview" type="button">返回编辑</button>
+          <span class="preview-badge" id="studioPreviewLabel">候选预览</span>
+          <div class="preview-banner-actions">
+            <button class="button" id="studioCurtainToggle" type="button" aria-pressed="false" title="拖动分界线对比生成前后的结构与光影变化">拉帘对比</button>
+            <button class="button" id="studioBannerSource" type="button" aria-pressed="false">查看源图</button>
+            <button class="button primary" id="studioBannerApply" type="button">采用到图层</button>
+            <button class="button" id="studioBannerRefine" type="button" title="将此结果送入精细微调拆分部件">拆分为部件</button>
+            <button class="button subtle" id="studioExitPreview" type="button">返回编辑</button>
+          </div>
         </div>
         <div class="canvas-box" id="studioCanvasBox">
           <canvas id="studioCanvas" aria-label="图像画布"></canvas>
           <img class="contour-guide" id="studioContourOverlay" alt="" hidden>
           <img class="live-blend" id="studioLiveBlend" alt="" hidden>
+          <div class="curtain-overlay" id="studioCurtain" hidden>
+            <img id="studioCurtainImg" alt="">
+            <div class="curtain-line" id="studioCurtainLine" role="slider" aria-label="前后拉帘对比滑杆" aria-valuemin="5" aria-valuemax="95" aria-valuenow="50" tabindex="0">
+              <span class="curtain-knob" aria-hidden="true">⇄</span>
+            </div>
+            <span class="curtain-tag is-before" id="studioCurtainBeforeTag">源图</span>
+            <span class="curtain-tag is-after" id="studioCurtainAfterTag">渲染结果</span>
+          </div>
           <canvas id="studioOverlay" tabindex="0" aria-label="使用画笔绘画或绘制选区"></canvas>
         </div>
         <!-- P4 标准四格三视图工程预览板（正视 / 侧视 / 俯视 + 对齐校验与尺寸标尺） -->
@@ -148,45 +163,62 @@
           </div>
           <div class="ortho-sheet-view" id="orthoSheetCanvas"></div>
         </div>
-        <figure class="live-pane" id="studioLivePane" hidden>          <div class="live-frame" id="studioLiveFrame"><img id="studioLiveImage" alt="造型线稿预览"><img id="studioSamplingImage" alt="采样中预览" hidden><span class="live-empty" id="studioLiveEmpty">画几笔，预览不同的造型线稿</span></div>
-          <figcaption><span class="live-dot" id="studioLiveDot" data-state="idle"></span><span id="studioLiveState">等待笔触</span><span class="live-size" id="studioLiveSize"></span><span class="live-time" id="studioLiveTime"></span><button type="button" class="button live-retry" id="studioLiveRetry" hidden>重试</button></figcaption>
+        <figure class="live-pane" id="studioLivePane" hidden>
+          <div class="live-frame" id="studioLiveFrame">
+            <img id="studioLiveImage" alt="造型线稿预览">
+            <img id="studioSamplingImage" alt="采样中预览" hidden>
+            <span class="live-empty" id="studioLiveEmpty">在左侧落笔绘制，右侧实时推演工业造型与光影</span>
+            <div class="live-progress" id="studioLiveProgress" hidden aria-hidden="true"><span class="live-progress-bar" id="studioLiveProgressBar"></span></div>
+          </div>
+          <figcaption><span class="live-dot" id="studioLiveDot" data-state="idle"></span><span id="studioLiveState">等待笔触</span><span class="live-step-badge" id="studioLiveStepBadge" hidden></span><span class="live-size" id="studioLiveSize"></span><span class="live-time" id="studioLiveTime"></span><button type="button" class="button live-retry" id="studioLiveRetry" hidden>重试</button></figcaption>
           <div class="live-candidates" id="studioLiveCandidates" hidden aria-label="造型候选"></div>
           <div class="live-history" id="studioLiveHistory" hidden aria-label="最近的历史帧"></div>
         </figure>
         <div class="live-bar" id="studioLiveBar" hidden>
-          <div class="segmented" role="group" aria-label="实时视图">
-            <button type="button" class="button" data-live-view="split" aria-pressed="true">并排</button>
-            <button type="button" class="button" data-live-view="blend" aria-pressed="false">叠加</button>
+          <div class="live-bar-row is-intent">
+            <div class="live-prompt-wrap">
+              <svg class="live-prompt-icon" aria-hidden="true"><use href="#i-spark"/></svg>
+              <input id="studioLivePrompt" class="live-prompt-input" type="text" maxlength="400" placeholder="描述材质、风格或造型细节（如：阳极氧化铝机身、磨砂灯罩、柔和棚拍光）…" aria-label="实时渲染提示词">
+            </div>
+            <div class="segmented" role="group" aria-label="探索幅度" id="studioExploreTier" hidden>
+              <button type="button" class="button" data-explore-tier="strict" aria-pressed="false" title="100% 忠实草图：严格锁住每一条草图线条，仅补专业明暗、材质与光影">忠实</button>
+              <button type="button" class="button" data-explore-tier="tight" aria-pressed="false" title="以草图轮廓为准，修顺线条与几何规范">贴线</button>
+              <button type="button" class="button" data-explore-tier="balanced" aria-pressed="true" title="以草图为参考，按产品方向深化造型与结构">推敲</button>
+              <button type="button" class="button" data-explore-tier="loose" aria-pressed="false" title="以草图为灵感，大胆发散新比例与形态语言">发散</button>
+            </div>
+            <div class="segmented" role="group" aria-label="实时风格" id="studioLiveStyle" hidden>
+              <button type="button" class="button" data-explore-style="studio" aria-pressed="true" title="照片级工业设计三维影棚渲染">影棚渲染</button>
+              <button type="button" class="button" data-explore-style="clay" aria-pressed="false" title="雕塑感暖灰油泥白模，专注体块与光影">油泥白模</button>
+              <button type="button" class="button" data-explore-style="sketch" aria-pressed="false" title="专业马克笔与针管笔工业设计手绘草图">概念草图</button>
+            </div>
+            <button type="button" class="button" id="studioTendency" aria-expanded="false" hidden title="给这一轮探索一个形态倾向：繁简 / 曲直 / 厚薄">造型倾向</button>
+            <button type="button" class="button" id="studioLiveTheme" aria-expanded="false" title="给这张方案设置主题，实时渲染会跟着主题走">主题</button>
           </div>
-          <label class="live-range" id="studioLiveBlendField" hidden>叠加 <input type="range" id="studioLiveOpacity" min="0" max="100" value="70" aria-label="叠加不透明度"></label>
-          <div class="segmented" role="group" aria-label="探索幅度" id="studioExploreTier" hidden>
-            <button type="button" class="button" data-explore-tier="strict" aria-pressed="false" title="100% 忠实草图：严格锁住每一条草图线条，仅补专业明暗、材质与光影">忠实</button>
-            <button type="button" class="button" data-explore-tier="tight" aria-pressed="false" title="以草图轮廓为准，修顺线条与几何规范">贴线</button>
-            <button type="button" class="button" data-explore-tier="balanced" aria-pressed="true" title="以草图为参考，按产品方向深化造型与结构">推敲</button>
-            <button type="button" class="button" data-explore-tier="loose" aria-pressed="false" title="以草图为灵感，大胆发散新比例与形态语言">发散</button>
+          <div class="live-bar-row is-controls">
+            <div class="segmented" role="group" aria-label="实时视图">
+              <button type="button" class="button" data-live-view="split" aria-pressed="true">并排</button>
+              <button type="button" class="button" data-live-view="curtain" aria-pressed="false" title="在画布上拖动分界滑杆实时对比手绘与渲染">拉帘</button>
+              <button type="button" class="button" data-live-view="blend" aria-pressed="false">叠加</button>
+            </div>
+            <label class="live-range" id="studioLiveBlendField" hidden>叠加 <input type="range" id="studioLiveOpacity" min="0" max="100" value="70" aria-label="叠加不透明度"></label>
+            <button type="button" class="button" id="studioLiveContour" aria-pressed="false" hidden title="按需叠加上传图片的透明轮廓线条引导（默认关闭，不干扰原图）">轮廓线条</button>
+            <label class="live-range" id="studioLiveStrengthField">AI 强度 <input type="range" id="studioLiveStrength" min="20" max="95" value="60" aria-label="AI 强度"><output id="studioLiveStrengthValue">60%</output></label>
+            <div class="segmented" role="group" aria-label="画质档">
+              <button type="button" class="button" data-live-tier="speed" aria-pressed="false" title="最快出帧，分辨率与步数最低">速度</button>
+              <button type="button" class="button" data-live-tier="balanced" aria-pressed="true" title="默认档，速度与细节均衡">均衡</button>
+              <button type="button" class="button" data-live-tier="quality" aria-pressed="false" title="更多步数与更高分辨率，出帧更慢">质量</button>
+            </div>
+            <label class="live-range" id="studioLiveModelField" hidden>模型 <select id="studioLiveModel" aria-label="实时渲染基础模型"></select></label>
+            <button type="button" class="button" id="studioLivePause" aria-pressed="false" title="暂停后画笔不再触发渲染，最后一帧保留">暂停</button>
+            <button type="button" class="button" id="studioLiveSeed" title="保持构图稳定的随机种子，点击换一组">换一组</button>
+            <button type="button" class="button" id="studioLiveHD" disabled title="沿用当前草图、提示词、主题与种子，重渲一帧高清图">高清增强</button>
+            <div class="live-bar-cta">
+              <button type="button" class="button" id="studioLive3d" disabled title="用当前实时帧生成体块，自由旋转查看">3D</button>
+              <button type="button" class="button" id="studioLiveTrace" disabled title="把当前帧作为半透明底图放回画布，在上面描下一稿">描回画布</button>
+              <button type="button" class="button" id="studioLiveApply" disabled>采用为图层</button>
+              <button type="button" class="button primary" id="studioLiveToRefine" disabled title="把当前选中的实时造型图送入下一步，自动提取轮廓并拆分为可编辑部件">拆分为部件 →</button>
+            </div>
           </div>
-          <div class="segmented" role="group" aria-label="实时风格" id="studioLiveStyle" hidden>
-            <button type="button" class="button" data-explore-style="studio" aria-pressed="true" title="照片级工业设计三维影棚渲染">影棚渲染</button>
-            <button type="button" class="button" data-explore-style="clay" aria-pressed="false" title="雕塑感暖灰油泥白模，专注体块与光影">油泥白模</button>
-            <button type="button" class="button" data-explore-style="sketch" aria-pressed="false" title="专业马克笔与针管笔工业设计手绘草图">概念草图</button>
-          </div>
-          <button type="button" class="button" id="studioTendency" aria-expanded="false" hidden title="给这一轮探索一个形态倾向：繁简 / 曲直 / 厚薄">造型倾向</button>
-          <button type="button" class="button" id="studioLiveContour" aria-pressed="false" hidden title="按需叠加上传图片的透明轮廓线条引导（默认关闭，不干扰原图）">轮廓线条</button>
-          <label class="live-range" id="studioLiveStrengthField">AI 强度 <input type="range" id="studioLiveStrength" min="20" max="95" value="60" aria-label="AI 强度"><output id="studioLiveStrengthValue">60%</output></label>
-          <div class="segmented" role="group" aria-label="画质档">
-            <button type="button" class="button" data-live-tier="speed" aria-pressed="false" title="最快出帧，分辨率与步数最低">速度</button>
-            <button type="button" class="button" data-live-tier="balanced" aria-pressed="true" title="默认档，速度与细节均衡">均衡</button>
-            <button type="button" class="button" data-live-tier="quality" aria-pressed="false" title="更多步数与更高分辨率，出帧更慢">质量</button>
-          </div>
-          <label class="live-range" id="studioLiveModelField" hidden>模型 <select id="studioLiveModel" aria-label="实时渲染基础模型"></select></label>
-          <button type="button" class="button" id="studioLivePause" aria-pressed="false" title="暂停后画笔不再触发渲染，最后一帧保留">暂停</button>
-          <button type="button" class="button" id="studioLiveSeed" title="保持构图稳定的随机种子，点击换一组">换一组</button>
-          <button type="button" class="button" id="studioLiveHD" disabled title="沿用当前草图、提示词、主题与种子，重渲一帧高清图">高清增强</button>
-          <button type="button" class="button" id="studioLiveTheme" aria-expanded="false" title="给这张方案设置主题，实时渲染会跟着主题走">主题</button>
-          <button type="button" class="button" id="studioLive3d" disabled title="用当前实时帧生成体块，自由旋转查看">3D</button>
-          <button type="button" class="button" id="studioLiveTrace" disabled title="把当前帧作为半透明底图放回画布，在上面描下一稿">描回画布</button>
-          <button type="button" class="button" id="studioLiveApply" disabled>采用为图层</button>
-          <button type="button" class="button primary" id="studioLiveToRefine" disabled title="把当前选中的实时造型图送入下一步，自动提取轮廓并拆分为可编辑部件">拆分为部件</button>
         </div>
         <div class="theme-pop tendency-pop" id="studioTendencyPop" hidden>
           <div class="theme-pop-head"><strong>造型倾向</strong><span>单选，再点一次取消；只改体积与轮廓气质</span></div>
@@ -234,16 +266,24 @@
         <header class="group-head">
           <div><h2 id="flowStepHeading">渲染流程</h2><p>先出白模定型，再做精细渲染</p></div>
         </header>
-        <label for="finalPrompt" class="field-block"><span>渲染描述</span>
+        <label for="finalPrompt" class="field-block"><span>渲染描述 · CMF 材质</span>
           <textarea id="finalPrompt" rows="2" maxlength="600" placeholder="例如：哑光白陶瓷机身，拉丝铝环，柔和影棚光"></textarea>
         </label>
+        <div class="cmf-chips" id="renderMaterialChips" role="group" aria-label="常用工业材质预设">
+          <button type="button" class="cmf-chip" data-cmf="阳极氧化铝外壳，细腻喷砂金属质感">阳极氧化铝</button>
+          <button type="button" class="cmf-chip" data-cmf="温润哑光白陶瓷机身，微倒角接缝">哑光陶瓷</button>
+          <button type="button" class="cmf-chip" data-cmf="精密拉丝不锈钢饰圈，冷冽高光边缘">拉丝不锈钢</button>
+          <button type="button" class="cmf-chip" data-cmf="半透明磨砂亚克力柔光罩，柔和内透光">磨砂玻璃</button>
+          <button type="button" class="cmf-chip" data-cmf="天然北美黑胡桃木饰面，细腻木纹哑光清漆">胡桃木</button>
+          <button type="button" class="cmf-chip" data-cmf="深空灰亲肤液态硅胶握持面，防滑微纹理">亲肤软胶</button>
+        </div>
         <ol class="render-steps">
           <li id="stepMold" data-state="ready">
             <div><b>① 白模</b><small>确认造型、材质倾向与机位</small></div>
             <button type="button" class="button" id="runMold">生成白模</button>
           </li>
           <li id="stepFinal" data-state="locked">
-            <div><b>② 精细渲染</b><small>结合白模与三视图云端精修</small></div>
+            <div><b>② 精细渲染</b><small>结合白模与多视角精修材质光影</small></div>
             <button type="button" class="button primary" id="runFinal" disabled>精细渲染</button>
           </li>
         </ol>
@@ -252,6 +292,7 @@
           <label for="moldMaterial">确认材质倾向<input id="moldMaterial" maxlength="120" placeholder="例如：哑光铝合金"></label>
           <figcaption><span id="moldMeta">白模已确认</span><button type="button" class="button primary" id="moldConfirm">确认白模与机位</button><button type="button" class="button subtle" id="moldReset">重做白模</button></figcaption>
         </figure>
+        <div class="render-progress" id="renderProgressWrap" hidden aria-hidden="true"><span class="render-progress-bar" id="renderProgressBar"></span></div>
         <p class="run-status" id="flowStatus" role="status" aria-live="polite"></p>
       </section>
 

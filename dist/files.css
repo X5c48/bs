@@ -1,16 +1,16 @@
 :root {
   color-scheme: dark;
-  font-family: Inter, "Microsoft YaHei UI", "PingFang SC", sans-serif;
-  color: #f2f3f5;
-  background: #17181a;
-  --background: #17181a;
-  --sidebar: #1b1c1e;
-  --surface: #202124;
-  --raised: #27282c;
-  --line: #303136;
-  --muted: #aaaeb8;
-  --accent: #b4a7ff;
-  --accent-ink: #141028;
+  font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  color: #f3f4f8;
+  background: #121317;
+  --background: #121317;
+  --sidebar: #16181e;
+  --surface: #1a1c23;
+  --raised: #222530;
+  --line: #2b2e3a;
+  --muted: #a2a5b4;
+  --accent: #a89eff;
+  --accent-ink: #120e24;
 }
 * { box-sizing: border-box; }
 body { margin: 0; }

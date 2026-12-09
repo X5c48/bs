@@ -16,7 +16,7 @@
   const store=project?window.WuyingWorkspace.open(project.id):null;
   const urls=new Map();
   const uid=()=>crypto.randomUUID();
-  let doc, selected=undefined, selectedIds=new Set(), trace=false, marqueeMode=false, gesture, busy=false, controller, comparison;
+  let doc, selected=undefined, selectedIds=new Set(), trace=false, marqueeMode=false, splitMode=false, gesture, busy=false, controller, comparison;
   let triView=false, orbit={az:0.5,el:0.42}, peekDrag=null;
   const undoStack=[], redoStack=[], MAX_UNDO=50;
 
@@ -220,7 +220,7 @@
         nodes.push(drawPolygon(shown,{selected:sel,invalid:invalid&&part.id===selected}));
       }
       const active=parts().find(part=>part.id===selected);
-      if(active&&!active.locked&&!trace&&!marqueeMode&&selectedIds.size<=1){
+      if(active&&!active.locked&&!trace&&!marqueeMode&&!splitMode&&selectedIds.size<=1){
         const shown=shownOf(active);
         for(const sx of [-1,1]) for(const sy of [-1,1]){
           const corner=model.world(shown,{x:sx*(.5+8/shown.width),y:sy*(.5+8/shown.height)});
@@ -241,6 +241,11 @@
         nodes.push(box);
       }
     }
+    if(gesture?.kind==='split'){
+      const cut=svg('line');cut.setAttribute('class','split-line');
+      cut.setAttribute('x1',gesture.start.x);cut.setAttribute('y1',gesture.start.y);cut.setAttribute('x2',gesture.current.x);cut.setAttribute('y2',gesture.current.y);
+      nodes.push(cut);
+    }
     if(gesture?.points){
       // 描线预览必须进 nodes 一起提交：之前是单独 append，紧接着 replaceChildren 就把它抹掉了，
       // 表现为「描轮廓时看不到自己画的线」。
@@ -255,8 +260,10 @@
     if(useRef) void cachedUrl(ref.blobId).then(url=>{if(url&&asset()?.draft.reference?.blobId===ref.blobId)image.src=url;});
     $('shapeSheet').dataset.trace=String(trace&&!layout);
     $('shapeSheet').dataset.marquee=String(marqueeMode&&!layout);
+    $('shapeSheet').dataset.split=String(splitMode&&!layout);
     $('tracePart').setAttribute('aria-pressed',String(trace));
     $('marqueeTool').setAttribute('aria-pressed',String(marqueeMode));
+    $('splitPart').setAttribute('aria-pressed',String(splitMode));
     renderPeek();
   }
 
@@ -333,6 +340,10 @@
     for(const key of ['tracePart','addRectangle','addEllipse','loadExample','toggleLock','vectorize','splitGranularity','lockOthers','marqueeTool','selectAllParts']) $(key).disabled=busy;
     $('tracePart').disabled=busy||triView;
     $('marqueeTool').disabled=busy||triView;
+    $('splitPart').disabled=busy||triView||!part||part.locked||multi;
+    if($('splitPart').disabled&&splitMode) splitMode=false;
+    $('mergeParts').textContent=unlockedPicked.length>=2?'合并部件 ('+unlockedPicked.length+')':'合并部件';
+    $('mergeParts').disabled=busy||unlockedPicked.length<2;
     $('selectAllParts').disabled=busy||!parts().length;
     $('undoDraft').disabled=busy||!undoStack.length;
     $('redoDraft').disabled=busy||!redoStack.length;
@@ -584,15 +595,21 @@
   $('undoDraft').onclick=()=>void undoDraft();
   $('redoDraft').onclick=()=>void redoDraft();
   $('selectAllParts').onclick=()=>selectAllParts();
-  $('marqueeTool').onclick=()=>{
-    marqueeMode=!marqueeMode;
-    if(marqueeMode) trace=false;
-    renderControls();renderCanvas();
-  };
-  $('tracePart').onclick=()=>{
-    trace=!trace;
-    if(trace) marqueeMode=false;
-    renderControls();renderCanvas();
+  function clearDesignParts(source,ids){
+    if(!source.design) return;
+    for(const rid of ids){ delete source.design.parts[rid]; delete source.design.locks[rid]; for(const v of Object.values(source.design.views||{})) if(v.outlines) delete v.outlines[rid]; }
+  }
+  $('marqueeTool').onclick=()=>{ marqueeMode=!marqueeMode; if(marqueeMode){ trace=false; splitMode=false; } renderControls(); renderCanvas(); };
+  $('tracePart').onclick=()=>{ trace=!trace; if(trace){ marqueeMode=false; splitMode=false; } renderControls(); renderCanvas(); };
+  $('splitPart').onclick=()=>{ splitMode=!splitMode; if(splitMode){ trace=false; marqueeMode=false; show('在选中部件上拖出一条切分线，将其一分为二。'); } renderControls(); renderCanvas(); };
+  $('mergeParts').onclick=()=>{
+    const targets=selectedParts().filter(p=>!p.locked);
+    if(targets.length<2) return;
+    const newId=uid();
+    void task(async()=>{
+      await saveDraft((items,source)=>{ const res=model.mergeParts(items,targets.map(p=>p.id),newId,source); clearDesignParts(source,res.removedIds); return res.parts; },'已将 '+targets.length+' 个部件合并为「'+targets[0].name+'」（Ctrl+Z 可撤回）。');
+      selectSingle(newId);
+    });
   };
   $('showReference').onchange=renderCanvas;
   $('triToggle').onchange=()=>{
@@ -600,6 +617,7 @@
     if(triView&&sceneCtrl?.isOpen()) sceneCtrl.setOpen(false);
     if(triView&&trace){ trace=false; $('tracePart').setAttribute('aria-pressed','false'); }
     if(triView&&marqueeMode){ marqueeMode=false; $('marqueeTool').setAttribute('aria-pressed','false'); }
+    if(triView&&splitMode){ splitMode=false; $('splitPart').setAttribute('aria-pressed','false'); }
     renderControls();renderCanvas();
   };
   $('loadExample').onclick=()=>void task(async()=>{
@@ -980,6 +998,9 @@
       const part=active();
       if(!part||part.locked) return;
       gesture={id:event.pointerId,kind:'scale',sx:Number(event.target.dataset.sx),sy:Number(event.target.dataset.sy),start,source:part,part};
+    }else if(splitMode&&!layout){
+      const part=active();
+      if(part&&!part.locked) gesture={id:event.pointerId,kind:'split',start,current:start,source:part};
     }else if(trace&&!layout){
       gesture={id:event.pointerId,points:[start]};
     }else if(marqueeMode&&!layout){
@@ -1055,7 +1076,7 @@
   }
   // P3 拖动中 140 ms 实时同步体块到右侧实时预览（免落盘直出预览）
   function scheduleDragLiveSync(){
-    if(!sceneCtrl?.isOpen()||!gesture||gesture.points||gesture.kind==='marquee') return;
+    if(!sceneCtrl?.isOpen()||!gesture||gesture.points||gesture.kind==='marquee'||gesture.kind==='split') return;
     const now=performance.now();
     const elapsed=now-lastDragSyncAt;
     if(elapsed>=140){
@@ -1097,7 +1118,7 @@
         const width=source.width+2*gesture.sx*(dx*Math.cos(rad)+dy*Math.sin(rad));
         const height=sample.shiftKey?source.height*width/source.width:source.height+2*gesture.sy*(dy*Math.cos(rad)-dx*Math.sin(rad));
         try{gesture.part=model.updatePart([source],source.id,{width,height},asset())[0];}catch{}
-      }else if(gesture.kind==='marquee'){
+      }else if(gesture.kind==='marquee'||gesture.kind==='split'){
         gesture.current=point;
       }else if(gesture.kind==='move-multi'){
         const dx=point.x-gesture.start.x, dy=point.y-gesture.start.y;
@@ -1130,6 +1151,19 @@
     clearTimeout(dragSyncTimer);dragSyncTimer=0;
     const final=gesture;
     gesture=undefined;renderCanvas();
+    if(final.kind==='split'){
+      splitMode=false; const idA=uid(),idB=uid();
+      void task(async()=>{
+        await saveDraft((items,source)=>{
+          const idx=items.findIndex(p=>p.id===final.source.id); if(idx<0) return items;
+          const [pA,pB]=model.splitPart(items[idx],final.start,final.current,[idA,idB],source);
+          clearDesignParts(source,[final.source.id]);
+          const next=[...items]; next.splice(idx,1,pA,pB); return next;
+        },'已将「'+final.source.name+'」切分为 2 个部件（Ctrl+Z 可撤回）。');
+        setSelection(new Set([idA,idB]),idA);
+      });
+      return;
+    }
     if(final.kind==='marquee'){
       const rect=marqueeRectOf(final);
       if(rect.width>=4||rect.height>=4){
@@ -1231,6 +1265,7 @@
       if(triView){triView=false;$('triToggle').checked=false;}
       if(trace){trace=false;$('tracePart').setAttribute('aria-pressed','false');}
       if(marqueeMode){marqueeMode=false;$('marqueeTool').setAttribute('aria-pressed','false');}
+      if(splitMode){splitMode=false;$('splitPart').setAttribute('aria-pressed','false');}
     },
     onAfterClose:()=>{renderControls();renderCanvas();}
   }):null;

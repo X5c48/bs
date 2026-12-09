@@ -1014,7 +1014,201 @@
     return result;
   }
 
-  return {labels,shapeNames,caption,polygon,createPart,tracePart,updatePart,removePart,variants,diff,editRegion,snapshot,moveNode,editNode,nearestSegment,outline,world,
+  // ── 交互式部件纠偏：画线切分（splitPart）与多选合并（mergeParts）──
+  function clipPolygonHalfPlane(pts,a,b,keepPositive){
+    const dx=b.x-a.x,dy=b.y-a.y;
+    const sign=keepPositive?1:-1;
+    const dist=p=>sign*((p.x-a.x)*dy-(p.y-a.y)*dx);
+    const out=[];
+    for(let i=0;i<pts.length;i++){
+      const cur=pts[i],prev=pts[(i-1+pts.length)%pts.length];
+      const dCur=dist(cur),dPrev=dist(prev);
+      const inCur=dCur>=-1e-6,inPrev=dPrev>=-1e-6;
+      if(inCur!==inPrev){
+        const t=dPrev/(dPrev-dCur);
+        out.push({x:prev.x+(cur.x-prev.x)*t,y:prev.y+(cur.y-prev.y)*t});
+      }
+      if(inCur) out.push({x:cur.x,y:cur.y});
+    }
+    const dedup=[];
+    for(const p of out){
+      if(!dedup.length||Math.hypot(p.x-dedup.at(-1).x,p.y-dedup.at(-1).y)>0.35) dedup.push(p);
+    }
+    if(dedup.length>2&&Math.hypot(dedup[0].x-dedup.at(-1).x,dedup[0].y-dedup.at(-1).y)<=0.35) dedup.pop();
+    return dedup;
+  }
+
+  function polyAreaAbs(pts){
+    let s=0;
+    for(let i=0;i<pts.length;i++){
+      const a=pts[i],b=pts[(i+1)%pts.length];
+      s+=a.x*b.y-b.x*a.y;
+    }
+    return Math.abs(s)/2;
+  }
+
+  function polyToPart(id,name,worldPts,template,size){
+    let pts=worldPts;
+    if(pts.length>88){
+      const simp=rules.simplifyStroke(pts,1.2);
+      if(simp.length>=3) pts=simp;
+    }
+    const check=rules.inspect({closed:true,nodes:pts.map(point=>({point,in:point,out:point}))});
+    if(!check.ok) throw new Error('切分或合并后的轮廓退化或自交，请调整操作。');
+    const {x,y,width,height}=check.bounds;
+    if(width<3||height<3||polyAreaAbs(pts)<16) throw new Error('生成的部件面积过小，请调整切分线。');
+    const values={
+      x:x+width/2,y:y+height/2,width,height,angle:0,
+      depth:template.depth,z:template.z,locked:false,
+      points:pts.map(p=>({x:(p.x-x)/width-.5,y:(p.y-y)/height-.5}))
+    };
+    if(Number.isFinite(template.depthLayer)) values.depthLayer=template.depthLayer;
+    if(typeof template.parentId==='string'&&template.parentId) values.parentId=template.parentId;
+    return createPart(id,'polygon',name,values,size);
+  }
+
+  function splitPart(part,lineA,lineB,ids,size){
+    if(!part) throw new Error('请先选择一个部件。');
+    if(part.locked) throw new Error('该部件已锁定，先解锁再切分。');
+    if(!lineA||!lineB||Math.hypot(lineB.x-lineA.x,lineB.y-lineA.y)<4){
+      throw new Error('切分线过短，请拖出穿过部件的线段。');
+    }
+    const pts=polygon(part);
+    const pos=clipPolygonHalfPlane(pts,lineA,lineB,true);
+    const neg=clipPolygonHalfPlane(pts,lineA,lineB,false);
+    if(pos.length<3||neg.length<3||polyAreaAbs(pos)<16||polyAreaAbs(neg)<16){
+      throw new Error('切分线未穿过部件内部，请从部件一侧拖到另一侧。');
+    }
+    const baseName=String(part.name||'部件').slice(0,56);
+    const idA=Array.isArray(ids)&&ids[0]?ids[0]:part.id+'-1';
+    const idB=Array.isArray(ids)&&ids[1]?ids[1]:part.id+'-2';
+    return [
+      polyToPart(idA,baseName+'-1',pos,part,size),
+      polyToPart(idB,baseName+'-2',neg,part,size)
+    ];
+  }
+
+  function convexHull(points){
+    const pts=points.map(p=>({x:p.x,y:p.y})).sort((a,b)=>a.x-b.x||a.y-b.y);
+    if(pts.length<=3) return pts;
+    const cross=(o,a,b)=>(a.x-o.x)*(b.y-o.y)-(a.y-o.y)*(b.x-o.x);
+    const lower=[],upper=[];
+    for(const p of pts){
+      while(lower.length>=2&&cross(lower.at(-2),lower.at(-1),p)<=0) lower.pop();
+      lower.push(p);
+    }
+    for(let i=pts.length-1;i>=0;i--){
+      const p=pts[i];
+      while(upper.length>=2&&cross(upper.at(-2),upper.at(-1),p)<=0) upper.pop();
+      upper.push(p);
+    }
+    lower.pop();upper.pop();
+    return lower.concat(upper);
+  }
+
+  function pointInPoly(px,py,pts){
+    let inside=false;
+    for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+      const xi=pts[i].x,yi=pts[i].y,xj=pts[j].x,yj=pts[j].y;
+      if(((yi>py)!==(yj>py))&&(px<(xj-xi)*(py-yi)/((yj-yi)||1e-12)+xi)) inside=!inside;
+    }
+    return inside;
+  }
+
+  function rasterUnionOutline(polys){
+    let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+    for(const poly of polys) for(const p of poly){
+      if(p.x<minX) minX=p.x; if(p.y<minY) minY=p.y;
+      if(p.x>maxX) maxX=p.x; if(p.y>maxY) maxY=p.y;
+    }
+    const spanW=Math.max(1,maxX-minX),spanH=Math.max(1,maxY-minY);
+    const maxDim=144;
+    const scale=Math.min(1,maxDim/Math.max(spanW,spanH));
+    const pad=2;
+    const gw=Math.max(8,Math.ceil(spanW*scale)+pad*2);
+    const gh=Math.max(8,Math.ceil(spanH*scale)+pad*2);
+    const grid=new Uint8Array(gw*gh);
+    for(let gy=1;gy<gh-1;gy++){
+      const wy=minY+(gy-pad+0.5)/scale;
+      for(let gx=1;gx<gw-1;gx++){
+        const wx=minX+(gx-pad+0.5)/scale;
+        for(const poly of polys){
+          if(pointInPoly(wx,wy,poly)){ grid[gy*gw+gx]=1; break; }
+        }
+      }
+    }
+    const dil=new Uint8Array(gw*gh);
+    for(let y=1;y<gh-1;y++) for(let x=1;x<gw-1;x++){
+      let hit=0;
+      for(let dy=-1;dy<=1&&!hit;dy++) for(let dx=-1;dx<=1;dx++) if(grid[(y+dy)*gw+(x+dx)]){ hit=1; break; }
+      dil[y*gw+x]=hit;
+    }
+    const closed=new Uint8Array(gw*gh);
+    for(let y=1;y<gh-1;y++) for(let x=1;x<gw-1;x++){
+      let all=1;
+      for(let dy=-1;dy<=1&&all;dy++) for(let dx=-1;dx<=1;dx++) if(!dil[(y+dy)*gw+(x+dx)]){ all=0; break; }
+      closed[y*gw+x]=all;
+    }
+    const seen=new Uint8Array(gw*gh);
+    let compCount=0,startIdx=-1;
+    for(let i=0;i<closed.length;i++){
+      if(!closed[i]||seen[i]) continue;
+      compCount++;
+      if(compCount>1) return null;
+      startIdx=i;
+      const stack=[i];seen[i]=1;
+      while(stack.length){
+        const cur=stack.pop(),cx=cur%gw,cy=(cur-cx)/gw;
+        for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+          const nx=cx+dx,ny=cy+dy,ni=ny*gw+nx;
+          if(nx>=0&&nx<gw&&ny>=0&&ny<gh&&closed[ni]&&!seen[ni]){ seen[ni]=1; stack.push(ni); }
+        }
+      }
+    }
+    if(startIdx<0) return null;
+    const dirs=[[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]];
+    const sx=startIdx%gw,sy=(startIdx-sx)/gw;
+    let cx=sx,cy=sy,backDir=4;
+    const raw=[];
+    for(let step=0;step<gw*gh*2;step++){
+      raw.push({x:minX+(cx-pad+0.5)/scale,y:minY+(cy-pad+0.5)/scale});
+      let found=false;
+      for(let k=1;k<=8;k++){
+        const d=(backDir+k)%8;
+        const nx=cx+dirs[d][0],ny=cy+dirs[d][1];
+        if(nx>=0&&nx<gw&&ny>=0&&ny<gh&&closed[ny*gw+nx]){
+          cx=nx;cy=ny;backDir=(d+4)%8;found=true;break;
+        }
+      }
+      if(!found||(cx===sx&&cy===sy&&raw.length>2)) break;
+    }
+    if(raw.length<3) return null;
+    const tol=Math.max(1.5,1.2/scale);
+    const simp=rules.simplifyStroke(raw,tol*tol);
+    if(simp.length<3||simp.length>88) return null;
+    const check=rules.inspect({closed:true,nodes:simp.map(point=>({point,in:point,out:point}))});
+    return check.ok?simp:null;
+  }
+
+  function mergeParts(items,targetIds,newId,size){
+    const idSet=new Set(Array.isArray(targetIds)?targetIds:[]);
+    const targets=(items||[]).filter(p=>idSet.has(p.id));
+    if(targets.length<2) throw new Error('请至少选中 2 个部件再合并。');
+    if(targets.some(p=>p.locked)) throw new Error('选中的部件包含已锁定项，请先解锁再合并。');
+    const polys=targets.map(p=>polygon(p));
+    let mergedPts=rasterUnionOutline(polys);
+    if(!mergedPts) mergedPts=convexHull(polys.flat());
+    const avgZ=round(targets.reduce((sum,p)=>sum+(p.z||0),0)/targets.length);
+    const maxDepth=round(Math.max(...targets.map(p=>p.depth||defaultDepth(p))));
+    const template={depth:maxDepth,z:avgZ};
+    const merged=polyToPart(newId||targets[0].id,targets[0].name,mergedPts,template,size);
+    const firstIdx=items.findIndex(p=>idSet.has(p.id));
+    const remaining=items.filter(p=>!idSet.has(p.id));
+    remaining.splice(firstIdx>=0?firstIdx:remaining.length,0,merged);
+    return {parts:remaining,merged,removedIds:targets.map(p=>p.id)};
+  }
+
+  return {labels,shapeNames,caption,polygon,createPart,tracePart,updatePart,removePart,splitPart,mergeParts,variants,diff,editRegion,snapshot,moveNode,editNode,nearestSegment,outline,world,
     needsNormalize,normalizeParts,outlineBounds,sideRect,topRect,depthSpan,blockFaces,blockDepth,sortProjectedFaces,defaultDepth,harmonizeStructure,
     regularize,describeOutline,measureOutline,suggestShape,standardPoints};
 });

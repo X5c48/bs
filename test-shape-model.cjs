@@ -402,3 +402,51 @@ test('复杂造型 3D 装配（harmonizeStructure）：多层级前表面内嵌�
   assert.ok(carAsm[1].z<carAsm[0].z,'部分重叠部件应相对父体前移错层（-z），避免共面闪烁');
   assert.equal(carAsm[1].parentId,'car');
 });
+
+/* ── 交互式部件纠偏：画线切分（splitPart）与多选合并（mergeParts）── */
+
+test('splitPart：垂直/斜向切分部件并保留厚度与 Z 深度，锁定或未穿过时拒绝',()=>{
+  const sz={width:800,height:600};
+  const body=parts.createPart('body','rectangle','机身',{x:400,y:300,width:200,height:120,depth:60,z:-10,angle:0},sz);
+  // 垂直平分
+  const [p1,p2]=parts.splitPart(body,{x:400,y:200},{x:400,y:400},['b-1','b-2'],sz);
+  assert.equal(p1.id,'b-1');
+  assert.equal(p2.id,'b-2');
+  assert.equal(p1.name,'机身-1');
+  assert.equal(p2.name,'机身-2');
+  assert.equal(p1.depth,60);
+  assert.equal(p2.z,-10);
+  assert.ok(Math.abs(p1.width-100)<1&&Math.abs(p2.width-100)<1,'平分后两半宽度应各为 100px');
+  assert.ok(Math.abs(p1.x-p2.x-100)<1||Math.abs(p2.x-p1.x-100)<1);
+  // 斜向切分
+  const [d1,d2]=parts.splitPart(body,{x:280,y:220},{x:520,y:380},['d-1','d-2'],sz);
+  assert.equal(d1.shape,'polygon');
+  assert.equal(d2.shape,'polygon');
+  assert.ok(parts.polygon(d1).length>=3&&parts.polygon(d2).length>=3);
+  // 锁定拒绝
+  assert.throws(()=>parts.splitPart({...body,locked:true},{x:400,y:200},{x:400,y:400},['x','y'],sz),/已锁定/);
+  // 未穿过部件拒绝
+  assert.throws(()=>parts.splitPart(body,{x:50,y:50},{x:50,y:500},['x','y'],sz),/未穿过部件内部/);
+});
+
+test('mergeParts：重叠/相邻部件合并为单轮廓，分离部件走凸包兜底，锁定项拒绝',()=>{
+  const sz={width:800,height:600};
+  const a=parts.createPart('a','rectangle','底座',{x:300,y:300,width:120,height:80,depth:40,z:0,angle:0},sz);
+  const b=parts.createPart('b','rectangle','侧翼',{x:380,y:300,width:100,height:80,depth:50,z:-10,angle:0},sz);
+  const c=parts.createPart('c','ellipse','远端装饰',{x:620,y:300,width:60,height:60,depth:20,z:0,angle:0},sz);
+  // 重叠合并
+  const res=parts.mergeParts([a,b,c],['a','b'],'merged-ab',sz);
+  assert.equal(res.parts.length,2,'合并 2 个部件后列表总数应减少 1');
+  assert.equal(res.merged.id,'merged-ab');
+  assert.equal(res.merged.name,'底座');
+  assert.equal(res.merged.depth,50,'合并后厚度取最大值');
+  assert.equal(res.merged.z,-5,'合并后 Z 取均值');
+  assert.ok(res.merged.width>=160&&res.merged.width<=205,'合并宽度应覆盖两矩形并集');
+  // 远距离分离部件：自动回落凸包不报错
+  const sep=parts.mergeParts([a,c],['a','c'],'merged-ac',sz);
+  assert.equal(sep.parts.length,1);
+  assert.ok(sep.merged.width>350,'凸包合并应覆盖两分离部件跨度');
+  // 锁定拒绝 & 少于 2 个拒绝
+  assert.throws(()=>parts.mergeParts([{...a,locked:true},b],['a','b'],'m',sz),/已锁定/);
+  assert.throws(()=>parts.mergeParts([a],['a'],'m',sz),/至少选中 2 个/);
+});

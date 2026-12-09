@@ -44,11 +44,12 @@ a{color:inherit;text-decoration:none}
 .shape-sheet img,.shape-sheet svg{position:absolute;inset:0;width:100%;height:100%}
 .shape-sheet img{object-fit:contain;opacity:.67;pointer-events:none}
 .shape-sheet svg{touch-action:none}
-.shape-sheet[data-trace=true] svg,.shape-sheet[data-marquee=true] svg{cursor:crosshair}
+.shape-sheet[data-trace=true] svg,.shape-sheet[data-marquee=true] svg,.shape-sheet[data-split=true] svg{cursor:crosshair}
 .shape-stroke{fill:#f8f7f4;stroke:#2e2c3a;stroke-width:1.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}
 .shape-sheet .shape-stroke{cursor:grab}
-.shape-sheet[data-trace=true] .shape-stroke,.shape-sheet[data-marquee=true] .shape-stroke{cursor:crosshair}
+.shape-sheet[data-trace=true] .shape-stroke,.shape-sheet[data-marquee=true] .shape-stroke,.shape-sheet[data-split=true] .shape-stroke{cursor:crosshair}
 .marquee-box{fill:#5645bb26;stroke:#5645bb;stroke-width:1.5;stroke-dasharray:5 3;vector-effect:non-scaling-stroke;pointer-events:none}
+.split-line{fill:none;stroke:#e05a2b;stroke-width:2;stroke-dasharray:6 4;vector-effect:non-scaling-stroke;pointer-events:none}
 .shape-sheet[data-reference=true] .shape-stroke{fill-opacity:.15}
 .shape-stroke[data-selected=true]{fill:#d9d5ff;stroke:#5645bb;stroke-width:2.5}
 .shape-stroke[data-locked=true]{stroke:#47576c;stroke-dasharray:5 3}

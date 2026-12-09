@@ -199,3 +199,35 @@ test('Krea 手绘笔迹与强度归一化、Qwen 实景提示词编译', () => {
   assert.equal(sig1, sig2, '相同场景状态应产生一致签名用于去重');
   assert.notEqual(sig1, sigMoved, '产品位置变化后签名必须变化');
 });
+
+test('手绘笔迹包围盒与平移/缩放纯函数，及白模/成品场景提示词分流', () => {
+  const api = board();
+  const st = api.newStroke({ color: '#d64538', size: .06, points: [{ x: .2, y: .6 }, { x: .4, y: .8 }] });
+  const box = api.strokeBounds(st, 500, 400);
+  assert.ok(box && box.width > 100 && box.height > 80);
+  const moved = api.moveStroke(st, .15, -.1);
+  assert.ok(Math.abs(moved.points[0].x - .35) < 1e-6 && Math.abs(moved.points[0].y - .5) < 1e-6);
+  const scaled = api.scaleStroke(st, 1.5, 1.5, .3, .7);
+  assert.ok(scaled.size > st.size && Math.abs(scaled.points[1].x - .45) < 1e-6);
+
+  const clayPrompt = api.sceneQwenPrompt({
+    product: { blobId: 'b1', source: 'block', x: .5, y: .75, scale: .5 },
+    prompt: '户外草地'
+  });
+  assert.match(clayPrompt, /纯白油泥白模|White Clay Model/);
+  const matPrompt = api.sceneQwenPrompt({
+    product: { blobId: 'b1', source: 'block', x: .5, y: .75, scale: .5 },
+    material: 'brushed',
+    prompt: '户外草地'
+  });
+  assert.match(matPrompt, /成品级真实工业产品/);
+  assert.match(matPrompt, /拉丝金属/);
+  const strokePrompt = api.sceneQwenPrompt({
+    product: { blobId: 'b1', source: 'block', x: .5, y: .75, scale: .5 },
+    strokes: [api.newStroke({ color: '#d64538', layer: 'back', points: [{ x: .2, y: .7 }, { x: .6, y: .8 }] })],
+    strength: .82,
+    prompt: '草地，红色毛毯'
+  });
+  assert.match(strokePrompt, /切勿死板照描粗糙的笔刷形状/);
+  assert.match(strokePrompt, /位于产品下方\/背景层/);
+});

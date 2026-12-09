@@ -391,4 +391,14 @@ test('复杂造型 3D 装配（harmonizeStructure）：多层级前表面内嵌�
   const bLens=br.faces.findIndex(f=>f.partId==='lens'&&f.id==='front');
   const bGlass=br.faces.findIndex(f=>f.partId==='glass'&&f.id==='front');
   assert.ok(bBody>=0&&bLens>bBody&&bGlass>bLens,'block-render 多视角面片顺序应与 shape-peek 一致');
+
+  // 5) 部分重叠部件（overlapParentIndex）自动前移错层，消除共面 Z-fighting
+  const car=parts.createPart('car','rectangle','车身',{x:500,y:400,width:420,height:160,angle:0},sz);
+  const wheel=parts.createPart('wheel','ellipse','前轮',{x:360,y:470,width:96,height:96,angle:0},sz);
+  const carAsm=parts.harmonizeStructure([car,wheel],[
+    {role:'body',proportionClass:'body',depthLayer:0,parentIndex:-1,overlapParentIndex:-1},
+    {role:'part',proportionClass:'part',depthLayer:0,parentIndex:-1,overlapParentIndex:0}
+  ],sz);
+  assert.ok(carAsm[1].z<carAsm[0].z,'部分重叠部件应相对父体前移错层（-z），避免共面闪烁');
+  assert.equal(carAsm[1].parentId,'car');
 });

@@ -498,9 +498,11 @@
       : 1;
     const bboxFill=fgCount/bboxCells;
     // 实拍/渲染图必须具备真实的实心体块内部占比（interiorRatio）与前景包围盒实心填充率（bboxFill）；
-    // 若为纯灰度浅底且去除纯黑阴影底板后几乎全为细线框（nonBlackInteriorRatio < 0.24 且 bboxFill < 0.46），则判定为工业线框草图而非渲染图
+    // 若为纯灰度浅底且去除纯黑阴影底板后几乎全为细线框（nonBlackInteriorRatio < 0.24 且 bboxFill < 0.46），则判定为工业线框草图而非渲染图；
+    // 细长型实心产品（如极简台灯、细支架渲染图）包围盒留白大（bboxFill 约 0.12~0.27），但非黑实心内部占比高（>= 0.45），也应识别为渲染图。
     const isWireframeWithBlackBase=chromaRatio<0.06&&bgLum>0.76&&nonBlackFg>20&&nonBlackInteriorRatio<0.24&&bboxFill<0.46;
-    const hasSolidMass=!isWireframeWithBlackBase&&(bboxFill>=0.28||(chromaRatio>=0.25&&bboxFill>=0.18));
+    const isSlenderSolid=!isWireframeWithBlackBase&&interiorRatio>=0.45&&nonBlackInteriorRatio>=0.45&&bboxFill>=0.12;
+    const hasSolidMass=!isWireframeWithBlackBase&&(bboxFill>=0.28||(chromaRatio>=0.25&&bboxFill>=0.18)||isSlenderSolid);
     const isSolidRender=hasSolidMass&&(interiorRatio>=0.42||(interiorRatio>=0.30&&(chromaRatio>=0.25||(shadedRatio>=0.55&&fgRatio>=0.15))));
     return {
       shaded:fgRatio>=0.035&&isSolidRender,
@@ -645,15 +647,442 @@
     const sorted=[...parts].sort((a,b)=>b.area-a.area);
     const kept=[];
     for(const item of sorted){
+      const cA=item.centroid||centroidOf(item.points);
       const dup=kept.some(prev=>{
         const iou=boxIou(prev.bounds,item.bounds);
-        if(iou<iouLimit) return false;
-        const ratio=Math.min(prev.area,item.area)/Math.max(prev.area,item.area);
-        return ratio>=0.82;
+        const ratio=Math.min(prev.area,item.area)/Math.max(1,Math.max(prev.area,item.area));
+        if(iou>=iouLimit&&ratio>=0.82) return true;
+        // 同一轮廓的内外双壳重影（如粗描边内外沿）：IoU 与面积比均高且质心几乎重合，区别于同心内嵌部件
+        if(iou>=0.74&&ratio>=0.72){
+          const cB=prev.centroid||centroidOf(prev.points);
+          const minSpan=Math.max(1,Math.min(prev.bounds.width,prev.bounds.height,item.bounds.width,item.bounds.height));
+          if(Math.hypot(cA.x-cB.x,cA.y-cB.y)<=Math.max(4,minSpan*0.06)) return true;
+        }
+        return false;
       });
       if(!dup) kept.push(item);
     }
     return kept;
+  }
+
+  // 1px 拓扑骨架细化（限定在 regionMask 内部）：用于准确找回粗线（2~6px）的内部悬空断点与切线方向
+  function thinMaskInRegion(wallMask,regionMask,sw,sh,maxPasses=5){
+    const n=sw*sh;
+    const img=new Uint8Array(n);
+    const active=[];
+    for(let y=1;y<sh-1;y++){
+      for(let x=1;x<sw-1;x++){
+        const i=y*sw+x;
+        if(wallMask[i]&&(!regionMask||regionMask[i])){ img[i]=1; active.push(i); }
+      }
+    }
+    if(active.length<6) return img;
+    const toRemove=[];
+    for(let pass=0;pass<maxPasses;pass++){
+      let changed=false;
+      for(let sub=0;sub<2;sub++){
+        toRemove.length=0;
+        for(let k=0;k<active.length;k++){
+          const i=active[k];
+          if(!img[i]) continue;
+          const p2=img[i-sw],p3=img[i-sw+1],p4=img[i+1],p5=img[i+sw+1];
+          const p6=img[i+sw],p7=img[i+sw-1],p8=img[i-1],p9=img[i-sw-1];
+          const nb=p2+p3+p4+p5+p6+p7+p8+p9;
+          if(nb<2||nb>6) continue;
+          const trans=(!p2&&p3)+(!p3&&p4)+(!p4&&p5)+(!p5&&p6)+(!p6&&p7)+(!p7&&p8)+(!p8&&p9)+(!p9&&p2);
+          if(trans!==1) continue;
+          if(sub===0){
+            if((p2*p4*p6)!==0||(p4*p6*p8)!==0) continue;
+          }else{
+            if((p2*p4*p8)!==0||(p2*p6*p8)!==0) continue;
+          }
+          toRemove.push(i);
+        }
+        if(toRemove.length){
+          changed=true;
+          for(let k=0;k<toRemove.length;k++) img[toRemove[k]]=0;
+        }
+      }
+      if(!changed) break;
+    }
+    return img;
+  }
+
+  // 内部断口方向性桥接：在 regionMask 内部沿真实分件线断点切线方向向前延伸，
+  // 闭合手绘/高光穿透导致的 4~18px 内部隔墙缺口与 T 型未收口接缝，且不加粗线条、不破坏细长部件。
+  function bridgeInternalSeams(wallMask,regionMask,sw,sh,maxGap=14){
+    const out=wallMask.slice();
+    if(maxGap<3) return out;
+    const skel=thinMaskInRegion(wallMask,regionMask,sw,sh,5);
+    const n=sw*sh;
+    const dirs8=[[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]];
+    const drawLine=(x0,y0,x1,y1)=>{
+      let dx=Math.abs(x1-x0),dy=Math.abs(y1-y0);
+      let sx=x0<x1?1:-1,sy=y0<y1?1:-1,err=dx-dy,x=x0,y=y0;
+      const limit=dx+dy+4;
+      for(let s=0;s<limit;s++){
+        if(x>=0&&y>=0&&x<sw&&y<sh){
+          const idx=y*sw+x;
+          if(!regionMask||regionMask[idx]) out[idx]=1;
+        }
+        if(x===x1&&y===y1) break;
+        const e2=err*2;
+        if(e2>-dy){ err-=dy; x+=sx; }
+        if(e2<dx){ err+=dx; y+=sy; }
+      }
+    };
+    const endpoints=[];
+    for(let y=2;y<sh-2;y++){
+      for(let x=2;x<sw-2;x++){
+        const i=y*sw+x;
+        if(!skel[i]) continue;
+        let deg=0,trans=0;
+        let prev=skel[(y+dirs8[7][1])*sw+(x+dirs8[7][0])];
+        for(let d=0;d<8;d++){
+          const cur=skel[(y+dirs8[d][1])*sw+(x+dirs8[d][0])];
+          if(cur) deg++;
+          if(!prev&&cur) trans++;
+          prev=cur;
+        }
+        if(deg===1||(deg===2&&trans===1)) endpoints.push(i);
+      }
+    }
+    if(!endpoints.length) return out;
+
+    const tReach=Math.min(11,Math.max(4,Math.round(maxGap*0.65)));
+    const epData=[];
+    for(const tip of endpoints){
+      // 沿骨架回溯最多 8 步计算稳定切线方向（短链直接线性查重，零 Set 分配开销）
+      let cur=tip;
+      const chain=[tip];
+      for(let step=0;step<8;step++){
+        const cx=cur%sw,cy=(cur-cx)/sw;
+        let next=-1;
+        for(const [dx,dy] of dirs8){
+          const nx=cx+dx,ny=cy+dy;
+          if(nx<0||ny<0||nx>=sw||ny>=sh) continue;
+          const ni=ny*sw+nx;
+          if(skel[ni]&&!chain.includes(ni)){ next=ni; break; }
+        }
+        if(next<0) break;
+        chain.push(next);
+        cur=next;
+      }
+      if(chain.length<5) continue;
+      const tail=chain[chain.length-1];
+      const tx=tip%sw,ty=(tip-tx)/sw;
+      const bx=tail%sw,by=(tail-bx)/sw;
+      const vx=tx-bx,vy=ty-by,len=Math.hypot(vx,vy);
+      if(len<2.5) continue;
+      epData.push({tip,x:tx,y:ty,ux:vx/len,uy:vy/len});
+    }
+
+    // 1) 优先配对「相向对指」的内部断点（同一条隔墙被高光/断笔打断的两端）
+    const paired=new Uint8Array(epData.length);
+    for(let i=0;i<epData.length;i++){
+      if(paired[i]) continue;
+      const a=epData[i];
+      let bestJ=-1,bestDist=maxGap+1;
+      for(let j=i+1;j<epData.length;j++){
+        if(paired[j]) continue;
+        const b=epData[j];
+        const dx=b.x-a.x,dy=b.y-a.y,dist=Math.hypot(dx,dy);
+        if(dist<3||dist>maxGap||dist>=bestDist) continue;
+        const nx=dx/dist,ny=dy/dist;
+        // 两端切线相向（a 指向 b，b 指向 a）
+        if(a.ux*nx+a.uy*ny<0.68||(-b.ux*nx-b.uy*ny)<0.68) continue;
+        // 中间必须跨越空白内部区（而非已连通的同一条墙）
+        let emptyCnt=0,outRegion=false;
+        const steps=Math.max(4,Math.ceil(dist));
+        for(let s=1;s<steps;s++){
+          const px=Math.round(a.x+dx*s/steps),py=Math.round(a.y+dy*s/steps);
+          const pi=py*sw+px;
+          if(regionMask&&!regionMask[pi]){ outRegion=true; break; }
+          if(!wallMask[pi]) emptyCnt++;
+        }
+        if(outRegion||emptyCnt<2) continue;
+        bestDist=dist; bestJ=j;
+      }
+      if(bestJ>=0){
+        paired[i]=1; paired[bestJ]=1;
+        drawLine(a.x,a.y,epData[bestJ].x,epData[bestJ].y);
+      }
+    }
+
+    // 2) 未配对的内部断点：沿切线小角度扇形向前延伸，闭合差几像素未顶到垂直接缝/外墙的 T 型断口
+    const fanAngles=[0,0.18,-0.18];
+    for(let i=0;i<epData.length;i++){
+      if(paired[i]) continue;
+      const a=epData[i];
+      let bestHit=null,bestSteps=tReach+1;
+      for(const ang of fanAngles){
+        const ca=Math.cos(ang),sa=Math.sin(ang);
+        const rx=a.ux*ca-a.uy*sa,ry=a.ux*sa+a.uy*ca;
+        let leftWall=false,emptySteps=0,exitX=a.x,exitY=a.y;
+        for(let step=1;step<=tReach+3;step++){
+          const px=Math.round(a.x+rx*step),py=Math.round(a.y+ry*step);
+          if(px<0||py<0||px>=sw||py>=sh) break;
+          const pi=py*sw+px;
+          if(regionMask&&!regionMask[pi]){
+            if(leftWall&&emptySteps>=1&&emptySteps<bestSteps){
+              bestSteps=emptySteps; bestHit={x:px,y:py,ex:exitX,ey:exitY};
+            }
+            break;
+          }
+          if(!wallMask[pi]){
+            if(!leftWall){ leftWall=true; exitX=Math.round(a.x+rx*(step-1)); exitY=Math.round(a.y+ry*(step-1)); }
+            emptySteps++;
+            if(emptySteps>tReach) break;
+          }else if(leftWall&&emptySteps>=2){
+            if(emptySteps<bestSteps){
+              bestSteps=emptySteps; bestHit={x:px,y:py,ex:exitX,ey:exitY};
+            }
+            break;
+          }
+        }
+      }
+      if(bestHit) drawLine(bestHit.ex,bestHit.ey,bestHit.x,bestHit.y);
+    }
+    return out;
+  }
+
+  // 几何凹颈与反凹缺口对（Hoffman-Richards Minima Rule）拆分：
+  // 专治同材质/无明显内部接缝的相邻、接触或重叠部件（如叠合圆、哑光黑机身+突出镜头、纯白油泥台灯灯罩+灯臂+底座），
+  // 严格保护 L 形单件、斜向平行四边形与 C 形镂空把手不被误切。
+  function splitByConcaveNeck(region,sw,sh,minSubPixels,allowNotchCut=true){
+    const rW=region.maxX-region.minX+1,rH=region.maxY-region.minY+1;
+    const regArea=region.pixels.length;
+    if(Math.min(rW,rH)<16||regArea<minSubPixels*2.2) return null;
+    const pad=2,lw=rW+pad*2,lh=rH+pad*2;
+    const local=new Uint8Array(lw*lh);
+    const member=new Set();
+    let start=-1;
+    for(const idx of region.pixels){
+      const lx=(idx%sw)-region.minX+pad,ly=Math.floor(idx/sw)-region.minY+pad;
+      const li=ly*lw+lx;
+      local[li]=1;
+      member.add(li);
+    }
+    // 填充内部封闭孔洞用于外包络实心度与瓶颈评估，防止带内嵌圆孔的主机身（如相机镜头孔）被误从中间劈成两半！
+    const extL=new Uint8Array(lw*lh);
+    const eq=[0]; extL[0]=1;
+    while(eq.length){
+      const ci=eq.pop(),cx=ci%lw,cy=(ci-cx)/lw;
+      if(cx>0&&!extL[ci-1]&&!local[ci-1]){ extL[ci-1]=1; eq.push(ci-1); }
+      if(cx<lw-1&&!extL[ci+1]&&!local[ci+1]){ extL[ci+1]=1; eq.push(ci+1); }
+      if(cy>0&&!extL[ci-lw]&&!local[ci-lw]){ extL[ci-lw]=1; eq.push(ci-lw); }
+      if(cy<lh-1&&!extL[ci+lw]&&!local[ci+lw]){ extL[ci+lw]=1; eq.push(ci+lw); }
+    }
+    const solidLocal=new Uint8Array(lw*lh);
+    let solidArea=0;
+    for(let i=0;i<lw*lh;i++) if(!extL[i]){ solidLocal[i]=1; solidArea++; }
+    const solBefore=solidArea/Math.max(1,rW*rH);
+    for(let y=pad;y<lh-pad&&start<0;y++){
+      for(let x=pad;x<lw-pad;x++){
+        const li=y*lw+x;
+        if(local[li]){ start=li; break; }
+      }
+    }
+    const mapBack=comps=>comps.map(c=>{
+      const pixels=[];
+      let minX=sw,maxX=-1,minY=sh,maxY=-1;
+      for(const li of c.pixels){
+        const gx=(li%lw)-pad+region.minX,gy=Math.floor(li/lw)-pad+region.minY;
+        const gi=gy*sw+gx;
+        pixels.push(gi);
+        if(gx<minX)minX=gx; if(gx>maxX)maxX=gx; if(gy<minY)minY=gy; if(gy>maxY)maxY=gy;
+      }
+      return {pixels,minX,maxX,minY,maxY};
+    });
+
+    // Pass 1：双反凹缺口配对切割（精确切开重叠/接触双部件的 V 型凹角）
+    if(allowNotchCut&&start>=0){
+      const raw=traceBoundary(member,lw,lh,start);
+      if(raw.length>=16){
+        const tol=Math.max(1.4,Math.min(rW,rH)*0.022);
+        let ring=simplifyClosedRing(raw,tol*tol);
+        if(ring.length>=6){
+          let signed=0;
+          for(let i=0;i<ring.length;i++){
+            const a=ring[i],b=ring[(i+1)%ring.length];
+            signed+=a.x*b.y-b.x*a.y;
+          }
+          if(signed<0) ring=ring.slice().reverse();
+          const m=ring.length;
+          const cum=[0];
+          for(let i=0;i<m;i++){
+            const a=ring[i],b=ring[(i+1)%m];
+            cum.push(cum[i]+Math.hypot(b.x-a.x,b.y-a.y));
+          }
+          const perim=cum[m]||1;
+          const armStep=Math.max(4,Math.min(12,Math.min(rW,rH)*0.055));
+          const pointAlong=(idx,deltaDist)=>{
+            let cur=idx,rem=Math.abs(deltaDist),dir=deltaDist>=0?1:-1;
+            for(let g=0;g<m;g++){
+              const nxt=(cur+dir+m)%m;
+              const seg=Math.hypot(ring[nxt].x-ring[cur].x,ring[nxt].y-ring[cur].y);
+              if(seg>=rem&&seg>1e-5){
+                const t=rem/seg;
+                return {x:ring[cur].x+(ring[nxt].x-ring[cur].x)*t,y:ring[cur].y+(ring[nxt].y-ring[cur].y)*t};
+              }
+              rem-=seg; cur=nxt;
+            }
+            return ring[cur];
+          };
+          const rawReflex=[];
+          for(let i=0;i<m;i++){
+            const p0=pointAlong(i,-armStep),p1=ring[i],p2=pointAlong(i,armStep);
+            const v1x=p1.x-p0.x,v1y=p1.y-p0.y,v2x=p2.x-p1.x,v2y=p2.y-p1.y;
+            const l1=Math.hypot(v1x,v1y),l2=Math.hypot(v2x,v2y);
+            if(l1<2||l2<2) continue;
+            const cross=v1x*v2y-v1y*v2x;
+            if(cross>=-1e-3) continue; // 屏幕坐标 CW：cross < 0 才为内凹（reflex）
+            const dot=v1x*v2x+v1y*v2y;
+            const angle=Math.atan2(-cross,dot);
+            if(angle>=0.38) rawReflex.push({idx:i,pt:p1,arc:cum[i],angle});
+          }
+          // 合并相邻过近的反凹点，每处凹口只保留最深顶点
+          const reflex=[];
+          for(const r of rawReflex){
+            const prev=reflex[reflex.length-1];
+            if(prev&&Math.hypot(r.pt.x-prev.pt.x,r.pt.y-prev.pt.y)<=Math.max(4,armStep*0.75)){
+              if(r.angle>prev.angle) reflex[reflex.length-1]=r;
+            }else reflex.push(r);
+          }
+          if(reflex.length>1&&Math.hypot(reflex[0].pt.x-reflex.at(-1).pt.x,reflex[0].pt.y-reflex.at(-1).pt.y)<=Math.max(4,armStep*0.75)){
+            if(reflex.at(-1).angle>reflex[0].angle) reflex[0]=reflex.at(-1);
+            reflex.pop();
+          }
+          if(reflex.length>=2){
+            let bestCut=null,bestScore=Infinity;
+            for(let i=0;i<reflex.length;i++){
+              for(let j=i+1;j<reflex.length;j++){
+                const a=reflex[i],b=reflex[j];
+                const arc1=Math.abs(b.arc-a.arc),arc2=perim-arc1;
+                const minArc=Math.min(arc1,arc2);
+                if(minArc<Math.max(18,perim*0.13)) continue;
+                const L=Math.hypot(b.pt.x-a.pt.x,b.pt.y-a.pt.y);
+                if(L<3||L>minArc*0.66||L>Math.max(rW,rH)*0.82) continue;
+                // 严格校验切线穿过实体内部（拒绝跨空腔/C形把手外侧切线）
+                const steps=Math.max(8,Math.ceil(L));
+                let inCnt=0,sampleCnt=0;
+                for(let s=1;s<steps;s++){
+                  const t=s/steps;
+                  if(t<0.14||t>0.86) continue;
+                  const sx=Math.round(a.pt.x+(b.pt.x-a.pt.x)*t);
+                  const sy=Math.round(a.pt.y+(b.pt.y-a.pt.y)*t);
+                  sampleCnt++;
+                  if(sx>=0&&sy>=0&&sx<lw&&sy<lh&&local[sy*lw+sx]) inCnt++;
+                }
+                if(!sampleCnt||inCnt/sampleCnt<0.88) continue;
+                // 在副本上切开 1~2px 缝并测试两半实心度提升
+                const cutMask=local.slice();
+                const cutSteps=Math.max(4,Math.ceil(L*1.6));
+                for(let s=0;s<=cutSteps;s++){
+                  const t=s/cutSteps;
+                  const cx=Math.round(a.pt.x+(b.pt.x-a.pt.x)*t);
+                  const cy=Math.round(a.pt.y+(b.pt.y-a.pt.y)*t);
+                  if(cx>=0&&cy>=0&&cx<lw&&cy<lh) cutMask[cy*lw+cx]=0;
+                  if(cx+1<lw&&cy>=0&&cy<lh) cutMask[cy*lw+cx+1]=0;
+                  if(cx>=0&&cy+1<lh&&cx<lw) cutMask[(cy+1)*lw+cx]=0;
+                }
+                const subs=components(cutMask,lw,lh,minSubPixels);
+                if(subs.length<2) continue;
+                const keptArea=subs.reduce((s,c)=>s+c.pixels.length,0);
+                if(keptArea<regArea*0.80) continue;
+                const validDims=subs.every(c=>(c.maxX-c.minX+1)>=6&&(c.maxY-c.minY+1)>=6);
+                if(!validDims) continue;
+                let solSum=0;
+                for(const c of subs){
+                  const cs=c.pixels.length/Math.max(1,(c.maxX-c.minX+1)*(c.maxY-c.minY+1));
+                  solSum+=cs*c.pixels.length;
+                }
+                const avgSol=solSum/Math.max(1,keptArea);
+                const rawSolBefore=regArea/Math.max(1,rW*rH);
+                const solGain=avgSol-rawSolBefore;
+                const sharpPinch=L<=minArc*0.38&&(a.angle+b.angle)>=1.25&&solGain>=0.008;
+                const strongGain=solGain>=0.05&&(avgSol>=0.50||L<=minArc*0.45);
+                if(!sharpPinch&&!strongGain&&(avgSol<0.66||solGain<0.045)) continue;
+                const score=(L/Math.max(1,minArc))-solGain*1.35-(a.angle+b.angle)*0.08;
+                if(score<bestScore){ bestScore=score; bestCut=subs; }
+              }
+            }
+            if(bestCut){
+              // 把切缝占掉的 1px 像素按多源 BFS 归还两半，保持无缝紧贴
+              const labelsL=new Int32Array(lw*lh);
+              const q=new Int32Array(regArea+16);
+              let qh=0,qt=0;
+              bestCut.forEach((c,ci)=>{
+                const lb=ci+1;
+                for(const li of c.pixels){ labelsL[li]=lb; q[qt++]=li; }
+              });
+              while(qh<qt){
+                const i=q[qh++],lb=labelsL[i],x=i%lw;
+                if(x>0&&local[i-1]&&!labelsL[i-1]){ labelsL[i-1]=lb; q[qt++]=i-1; }
+                if(x<lw-1&&local[i+1]&&!labelsL[i+1]){ labelsL[i+1]=lb; q[qt++]=i+1; }
+                if(i>=lw&&local[i-lw]&&!labelsL[i-lw]){ labelsL[i-lw]=lb; q[qt++]=i-lw; }
+                if(i<lw*lh-lw&&local[i+lw]&&!labelsL[i+lw]){ labelsL[i+lw]=lb; q[qt++]=i+lw; }
+              }
+              const buckets=Array.from({length:bestCut.length},()=>({pixels:[],minX:lw,maxX:-1,minY:lh,maxY:-1}));
+              for(const li of member){
+                const lb=labelsL[li];
+                if(!lb) continue;
+                const b=buckets[lb-1];
+                b.pixels.push(li);
+                const x=li%lw,y=(li-x)/lw;
+                if(x<b.minX)b.minX=x; if(x>b.maxX)b.maxX=x; if(y<b.minY)b.minY=y; if(y>b.maxY)b.maxY=y;
+              }
+              return mapBack(buckets.filter(b=>b.pixels.length>=minSubPixels));
+            }
+          }
+        }
+      }
+    }
+
+    // Pass 2：垂直截面宽比腐蚀瓶颈拆分（基于去孔后的 solidLocal，防止带内嵌孔的主机身被误劈，同时绝不误切平行四边形）
+    if(solBefore>=0.74||regArea<minSubPixels*2.8) return null;
+    const measurePerpWidth=(cx,cy,vx,vy)=>{
+      let span=0;
+      const sx0=Math.round(cx),sy0=Math.round(cy);
+      if(sx0<0||sy0<0||sx0>=lw||sy0>=lh||!solidLocal[sy0*lw+sx0]) return 0;
+      span=1;
+      for(const dir of [1,-1]){
+        for(let step=1;step<=Math.max(lw,lh);step++){
+          const px=Math.round(cx+vx*dir*step),py=Math.round(cy+vy*dir*step);
+          if(px<0||py<0||px>=lw||py>=lh||!solidLocal[py*lw+px]) break;
+          span++;
+        }
+      }
+      return span;
+    };
+    const maxR=Math.min(8,Math.max(2,Math.round(Math.min(rW,rH)*0.11)));
+    for(let r=2;r<=maxR;r++){
+      const eroded=erodeMask(solidLocal,lw,lh,r);
+      const cores=components(eroded,lw,lh,Math.max(10,Math.floor(minSubPixels*0.6)));
+      if(cores.length>=2){
+        const coreTotal=cores.reduce((s,c)=>s+c.pixels.length,0);
+        if(coreTotal>=solidArea*0.24){
+          const bySize=[...cores].sort((a,b)=>b.pixels.length-a.pixels.length);
+          const c0=bySize[0],c1=bySize[1];
+          const x0=(c0.minX+c0.maxX)/2,y0=(c0.minY+c0.maxY)/2;
+          const x1=(c1.minX+c1.maxX)/2,y1=(c1.minY+c1.maxY)/2;
+          const dx=x1-x0,dy=y1-y0,dist=Math.hypot(dx,dy);
+          if(dist<4) continue;
+          const vx=-dy/dist,vy=dx/dist;
+          const w0=measurePerpWidth(x0,y0,vx,vy);
+          const w1=measurePerpWidth(x1,y1,vx,vy);
+          let minNeck=Infinity;
+          for(const t of [0.28,0.38,0.5,0.62,0.72]){
+            const w=measurePerpWidth(x0+dx*t,y0+dy*t,vx,vy);
+            if(w<minNeck) minNeck=w;
+          }
+          const isTrueNeck=minNeck===0||(w0>0&&w1>0&&minNeck<=Math.min(w0,w1)*0.66);
+          if(!isTrueNeck) continue;
+          return mapBack(cores);
+        }
+      }
+    }
+    return null;
   }
 
   const SPLIT_PROFILES={
@@ -884,15 +1313,16 @@
           if(!seam[nb]&&fg[nb]&&edge[nb]>=low){ seam[nb]=1; stack.push(nb); }
         }
       }
-      // 闭运算桥接高光穿透产生的 2px 断口，并把靠近外边界的轮廓线端点封口
+      // 闭运算桥接高光穿透产生的 2px 断口，外沿封口 + 方向性内部断点桥接（闭合 4~12px 高光穿透断口）
       const closed=closeMask(seam,sw,sh,1);
       for(let i=0;i<n;i++) if(seam[i]) closed[i]=1;
-      const sealed=sealContoursToBorder(closed,fg,sw,sh,4);
+      const sealedBase=sealContoursToBorder(closed,fg,sw,sh,4);
+      const seamGap=Math.min(12,Math.max(5,Math.round(Math.min(sw,sh)*0.032)));
+      const sealed=bridgeInternalSeams(sealedBase,fg,sw,sh,seamGap);
 
-      // 种子严格限定在内部像素，避免 1px 外沿皮肤连通导致两个部件在种子阶段粘连
-      let best=[];
-      for(const radius of [0,1,2,3]){
-        const wall=radius===0?sealed:dilateMask(sealed,sw,sh,radius);
+      // 种子严格限定在内部像素，避免 1px 外沿皮肤连通导致两个部件在种子阶段粘连；
+      // 按单区域递归检查局部膨胀（不再于 radius=0 拆出 2 件后全局 break，彻底解决多件中其余带 2~4px 断口接缝仍粘连的问题！）
+      const buildInterior=wall=>{
         const interior=new Uint8Array(n);
         for(let y=1;y<sh-1;y++){
           for(let x=1;x<sw-1;x++){
@@ -900,18 +1330,128 @@
             if(fg[i]&&fg[i-1]&&fg[i+1]&&fg[i-sw]&&fg[i+sw]&&!wall[i]) interior[i]=1;
           }
         }
-        const comps=components(interior,sw,sh,minPartPixels);
-        if(comps.length>=2){ best=comps; break; }
-        if(comps.length>best.length) best=comps;
+        return interior;
+      };
+      let initial=components(buildInterior(sealed),sw,sh,minPartPixels);
+      const wall1=dilateMask(sealed,sw,sh,1);
+      const wall2=dilateMask(sealed,sw,sh,2);
+      if(initial.length<2){
+        for(const wall of [wall1,wall2,dilateMask(sealed,sw,sh,3)]){
+          const comps=components(buildInterior(wall),sw,sh,minPartPixels);
+          if(comps.length>initial.length) initial=comps;
+          if(comps.length>=2) break;
+        }
       }
-      return {seeds:best,high};
+      // 逐区域递归细拆：对仍含内部接缝像素的大区域局部尝试 wall1 / wall2，既拆开断口粘连又不腐蚀已干净分离的细件
+      const refined=[];
+      const pending=initial.map(c=>({c,depth:0}));
+      while(pending.length){
+        const {c:region,depth}=pending.shift();
+        let splitDone=false;
+        if(depth<2&&region.pixels.length>=minPartPixels*2.2){
+          const rW=region.maxX-region.minX+1,rH=region.maxY-region.minY+1;
+          if(Math.min(rW,rH)>=12){
+            for(const wall of [wall1,wall2]){
+              const subMask=new Uint8Array(n);
+              for(const idx of region.pixels) if(!wall[idx]) subMask[idx]=1;
+              const subs=components(subMask,sw,sh,Math.max(10,Math.floor(minPartPixels*0.75)));
+              if(subs.length>=2){
+                const subTotal=subs.reduce((s,u)=>s+u.pixels.length,0);
+                if(subTotal>=region.pixels.length*0.32){
+                  for(const u of subs) pending.push({c:u,depth:depth+1});
+                  splitDone=true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if(!splitDone) refined.push(region);
+      }
+      return {seeds:refined,high};
     };
 
     let {seeds,high}=buildSeeds(profile.highPct);
-    // 标准模式下若主阈值未拆出 2+ 部件，自动降低一档阈值重试一次
+    // 标准模式下若主阈值未拆出 2+ 部件，自动明显降低阈值重试一次（旧版 0.68→0.66 几乎无变化）
     if(seeds.length<2&&granularity==='standard'){
-      const retry=buildSeeds(0.66);
+      const retry=buildSeeds(0.50);
       if(retry.seeds.length>=2){ seeds=retry.seeds; high=retry.high; }
+    }
+    // 局部对比度二次补拆：若某个较大区域内部仍存在清晰的次级对比度闭合轮廓（如深色镜头筒内的更深镜片、浅灰机身上的同色系按键），
+    // 全局高阈值被强外边界拉高时会漏拆，这里按该区域自身局部梯度再拆一次。
+    const localSplitSeeds=[];
+    for(const reg of seeds){
+      let didLocal=false;
+      const rW=reg.maxX-reg.minX+1,rH=reg.maxY-reg.minY+1;
+      if(reg.pixels.length>=minPartPixels*3.2&&Math.min(rW,rH)>=18){
+        const regMask=new Uint8Array(n);
+        const localSamples=[];
+        for(const idx of reg.pixels){
+          regMask[idx]=1;
+          if(ridge[idx]>0.025) localSamples.push(ridge[idx]);
+        }
+        if(localSamples.length>=12){
+          localSamples.sort((a,b)=>a-b);
+          const lHigh=Math.min(high*0.88,Math.max(0.052,localSamples[Math.floor(localSamples.length*0.76)]));
+          if(lHigh<high*0.92){
+            const lLow=lHigh*0.46;
+            const lSeam=new Uint8Array(n);
+            const st=[];
+            for(const idx of reg.pixels){
+              if(ridge[idx]>=lHigh){ lSeam[idx]=1; st.push(idx); }
+            }
+            while(st.length){
+              const ci=st.pop(),cx=ci%sw,cy=(ci-cx)/sw;
+              for(let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++){
+                if(!dx&&!dy) continue;
+                const nx=cx+dx,ny=cy+dy;
+                if(nx<=0||ny<=0||nx>=sw-1||ny>=sh-1) continue;
+                const nb=ny*sw+nx;
+                if(!lSeam[nb]&&regMask[nb]&&edge[nb]>=lLow){ lSeam[nb]=1; st.push(nb); }
+              }
+            }
+            const lClosed=sealContoursToBorder(closeMask(lSeam,sw,sh,1),regMask,sw,sh,3);
+            const lInterior=new Uint8Array(n);
+            for(const idx of reg.pixels) if(!lClosed[idx]) lInterior[idx]=1;
+            const lSubs=components(lInterior,sw,sh,Math.max(12,Math.floor(minPartPixels*0.85)));
+            if(lSubs.length>=2){
+              const meanRgb=c=>{
+                let r=0,g=0,b=0;
+                for(const idx of c.pixels){ const p=idx*4; r+=smooth[p]; g+=smooth[p+1]; b+=smooth[p+2]; }
+                const k=Math.max(1,c.pixels.length);
+                return [r/k,g/k,b/k];
+              };
+              const sortedSubs=[...lSubs].sort((a,b)=>b.pixels.length-a.pixels.length);
+              const c0=meanRgb(sortedSubs[0]),c1=meanRgb(sortedSubs[1]);
+              const dColor=Math.hypot(c0[0]-c1[0],c0[1]-c1[1],c0[2]-c1[2]);
+              if(dColor>=24&&sortedSubs.reduce((s,c)=>s+c.pixels.length,0)>=reg.pixels.length*0.55){
+                for(const s of sortedSubs) localSplitSeeds.push(s);
+                didLocal=true;
+              }
+            }
+          }
+        }
+      }
+      if(!didLocal) localSplitSeeds.push(reg);
+    }
+    seeds=localSplitSeeds;
+
+    // 几何凹颈/反凹缺口拆分：针对同色/同材质接触或重叠体块（如单色油泥台灯、哑光黑机身+突出镜头、叠合圆）
+    if(seeds.length<maxParts){
+      const geoSeeds=[];
+      const geoQueue=(seeds.length?seeds:components(fg,sw,sh,minPartPixels)).map(r=>({r,depth:0}));
+      while(geoQueue.length){
+        const {r,depth}=geoQueue.shift();
+        if(depth<3&&r.pixels.length>=minPartPixels*2.5){
+          const cut=splitByConcaveNeck(r,sw,sh,Math.max(14,Math.floor(minPartPixels*0.9)),true);
+          if(cut&&cut.length>=2){
+            for(const piece of cut) geoQueue.push({r:piece,depth:depth+1});
+            continue;
+          }
+        }
+        geoSeeds.push(r);
+      }
+      if(geoSeeds.length>seeds.length) seeds=geoSeeds;
     }
     if(seeds.length<2) return [];
 
@@ -959,12 +1499,16 @@
     const find=a=>{ while(parent[a]!==a){ parent[a]=parent[parent[a]]; a=parent[a]; } return a; };
     const statCount=new Int32Array(numLabels+1);
     const statR=new Float64Array(numLabels+1),statG=new Float64Array(numLabels+1),statB=new Float64Array(numLabels+1);
+    const statMinX=new Int32Array(numLabels+1).fill(sw),statMaxX=new Int32Array(numLabels+1).fill(-1);
+    const statMinY=new Int32Array(numLabels+1).fill(sh),statMaxY=new Int32Array(numLabels+1).fill(-1);
     for(let i=0;i<n;i++){
       const lb=labels[i];
       if(!lb) continue;
-      const p=i*4;
+      const p=i*4,x=i%sw,y=(i-x)/sw;
       statCount[lb]++;
       statR[lb]+=smooth[p];statG[lb]+=smooth[p+1];statB[lb]+=smooth[p+2];
+      if(x<statMinX[lb])statMinX[lb]=x; if(x>statMaxX[lb])statMaxX[lb]=x;
+      if(y<statMinY[lb])statMinY[lb]=y; if(y>statMaxY[lb])statMaxY[lb]=y;
     }
     const buildAdjacency=()=>{
       const edges=new Map();
@@ -997,6 +1541,8 @@
       parent[rd]=rk;
       statCount[rk]+=statCount[rd];
       statR[rk]+=statR[rd];statG[rk]+=statG[rd];statB[rk]+=statB[rd];
+      statMinX[rk]=Math.min(statMinX[rk],statMinX[rd]); statMaxX[rk]=Math.max(statMaxX[rk],statMaxX[rd]);
+      statMinY[rk]=Math.min(statMinY[rk],statMinY[rd]); statMaxY[rk]=Math.max(statMaxY[rk],statMaxY[rd]);
       statCount[rd]=0;
     };
     const activeRoots=()=>{
@@ -1025,13 +1571,31 @@
         const sharpRatio=rec.sharpCnt/Math.max(1,rec.len);
         const {dist:cDist,chromaDist}=colorMetrics(rec.a,rec.b);
         const minCount=Math.min(statCount[rec.a],statCount[rec.b]);
-        const isSmallWeak=minCount<fgCount*profile.mergeAreaPct&&meanEdge<high*profile.mergeEdgeRatio&&cDist<profile.mergeColor&&chromaDist<18;
-        // 曲面明暗误拆抑制：接缝缺乏锐利脊峰且色度几乎一致时合并（允许将误拆的单一平滑曲面合回 1 件）
-        const isSoftShading=sharpRatio<0.28&&meanEdge<high*.55&&chromaDist<12&&cDist<profile.mergeColor*2.4;
+        const smallRoot=statCount[rec.a]<=statCount[rec.b]?rec.a:rec.b;
+        const bigRoot=smallRoot===rec.a?rec.b:rec.a;
+        const sW=Math.max(1,statMaxX[smallRoot]-statMinX[smallRoot]+1),sH=Math.max(1,statMaxY[smallRoot]-statMinY[smallRoot]+1);
+        const sAspect=Math.max(sW,sH)/Math.max(1,Math.min(sW,sH));
+        const sSol=statCount[smallRoot]/Math.max(1,sW*sH);
+        const lumOf=r=>(0.299*statR[r]+0.587*statG[r]+0.114*statB[r])/Math.max(1,statCount[r]*255);
+        const isSmallWeak=minCount<fgCount*profile.mergeAreaPct&&meanEdge<high*profile.mergeEdgeRatio&&cDist<profile.mergeColor&&chromaDist<18&&sharpRatio<0.45;
+        // 曲面明暗误拆抑制：接缝缺乏锐利脊峰且色度几乎一致时合并（同色系凹颈切开的独立件若外廓有真实几何收颈则保留）
+        const isSoftShading=sharpRatio<0.24&&meanEdge<high*.48&&chromaDist<12&&cDist<profile.mergeColor*2.2;
+        // 高光细条/同材质受光切片抑制：仅合并细长反光条或明显更亮且缺乏锐利沟槽的高光切片，绝不吞并紧凑小按键/旋钮
+        const isBrighterHighlight=lumOf(smallRoot)>lumOf(bigRoot)+0.06;
+        const isSpecularSliver=minCount<fgCount*0.015&&chromaDist<14&&cDist<profile.mergeColor*2.8&&meanEdge<high*1.35
+          &&((sAspect>=3.2||sSol<0.55)||(sharpRatio<0.46&&isBrighterHighlight));
         const isTiny=minCount<minPartPixels;
-        const allowMerge=roots.size===2?(isSoftShading||isTiny):(overCap||isSmallWeak||isSoftShading||isTiny);
+        const allowMerge=roots.size===2?(isTiny||(isSoftShading&&sSol<0.72&&cDist<28)):(overCap||isSmallWeak||isSoftShading||isSpecularSliver||isTiny);
         if(!allowMerge) continue;
-        const cost=meanEdge*220+sharpRatio*90+cDist*.55+chromaDist*1.1+(isTiny?0:40);
+        // 几何凹颈/低对比但紧凑的独立部件（如单色油泥台灯、哑光黑镜头）：仅当不是清晰双体块拼接时才允许 softShading 合并
+        const bwU=Math.max(1,Math.max(statMaxX[rec.a],statMaxX[rec.b])-Math.min(statMinX[rec.a],statMinX[rec.b])+1);
+        const bhU=Math.max(1,Math.max(statMaxY[rec.a],statMaxY[rec.b])-Math.min(statMinY[rec.a],statMinY[rec.b])+1);
+        const uSol=(statCount[rec.a]+statCount[rec.b])/(bwU*bhU);
+        const bW=Math.max(1,statMaxX[bigRoot]-statMinX[bigRoot]+1),bH=Math.max(1,statMaxY[bigRoot]-statMinY[bigRoot]+1);
+        const avgPieceSol=(sSol*statCount[smallRoot]+(statCount[bigRoot]/(bW*bH))*statCount[bigRoot])/(statCount[rec.a]+statCount[rec.b]);
+        // 若合并后整体实心度显著暴跌（说明是两个拼接/凸出独立体块，如灯罩+灯臂、机身+突出镜头），严禁 softShading 粘回！
+        if(!isTiny&&!overCap&&isSoftShading&&avgPieceSol-uSol>=0.055&&minCount>=minPartPixels*1.4) continue;
+        const cost=meanEdge*220+sharpRatio*90+cDist*.55+chromaDist*1.1+(isTiny?0:isSpecularSliver?18:40);
         if(cost<bestCost){ bestCost=cost; bestPair=rec; }
       }
       if(!bestPair) break;
@@ -1100,15 +1664,19 @@
       if(touchesEdge&&minDim<=5&&maxDim/Math.max(1,minDim)>12) return false;
       return true;
     });
-    // 2. 保护内嵌部件的去重
+    // 2. 保护内嵌部件的去重（同时过滤粗描边双壳重影）
     const sorted=[...filtered].sort((a,b)=>b.area-a.area);
     const kept=[];
     for(const item of sorted){
+      const cA=item.centroid||centroidOf(item.points);
       const dup=kept.some(prev=>{
         const iou=boxIou(prev.bounds,item.bounds);
-        if(iou>=0.84){
-          const ratio=Math.min(prev.area,item.area)/Math.max(prev.area,item.area);
-          if(ratio>=0.80) return true;
+        const ratio=Math.min(prev.area,item.area)/Math.max(1,Math.max(prev.area,item.area));
+        if(iou>=0.84&&ratio>=0.80) return true;
+        if(iou>=0.74&&ratio>=0.72){
+          const cB=prev.centroid||centroidOf(prev.points);
+          const minSpan=Math.max(1,Math.min(prev.bounds.width,prev.bounds.height,item.bounds.width,item.bounds.height));
+          if(Math.hypot(cA.x-cB.x,cA.y-cB.y)<=Math.max(4,minSpan*0.06)) return true;
         }
         return false;
       });
@@ -1127,25 +1695,33 @@
     const subjectBounds={x:sMinX,y:sMinY,width:Math.max(1,sMaxX-sMinX),height:Math.max(1,sMaxY-sMinY)};
     const subjectCx=subjectBounds.x+subjectBounds.width/2;
 
-    // 4. 容器-内嵌层级关系解析（小部件 >= 82% 包围盒落在大部件内、质心真实落在多边形内部且面积 <= 65% 才判为内嵌）
+    // 4. 容器-内嵌层级关系解析（小部件 >= 82% 包围盒落在大部件内、质心真实落在多边形内部且面积 <= 65% 才判为内嵌；
+    //    若部分重叠 >= 42% 且面积较小，标记 overlapParentIndex 供 3D 装配做自然阶梯错层，避免共面 Z-fighting）
     const meta=capped.map((item,index)=>{
       const c=item.centroid||centroidOf(item.points);
-      return {item,index,centroid:c,parentIndex:-1,depthLayer:0,role:'part',zone:'center'};
+      return {item,index,centroid:c,parentIndex:-1,overlapParentIndex:-1,depthLayer:0,role:'part',zone:'center'};
     });
     for(let i=0;i<meta.length;i++){
       let bestParent=-1,bestParentArea=Infinity;
+      let bestOverlap=-1,bestOverlapArea=Infinity;
       for(let j=0;j<meta.length;j++){
         if(i===j) continue;
         const outer=meta[j].item,inner=meta[i].item;
-        if(inner.area>outer.area*0.65) continue;
-        if(boxContainment(inner.bounds,outer.bounds)>=0.82
+        if(inner.area>outer.area*0.68) continue;
+        const cont=boxContainment(inner.bounds,outer.bounds);
+        if(inner.area<=outer.area*0.65
+          &&cont>=0.82
           &&pointInPolygon(meta[i].centroid,outer.points)
           &&outer.area<bestParentArea){
           bestParent=j;
           bestParentArea=outer.area;
+        }else if(cont>=0.42&&outer.area<bestOverlapArea){
+          bestOverlap=j;
+          bestOverlapArea=outer.area;
         }
       }
       meta[i].parentIndex=bestParent;
+      if(bestParent<0) meta[i].overlapParentIndex=bestOverlap;
     }
     for(const node of meta){
       let depth=0,cur=node.parentIndex,guard=0;
@@ -1220,6 +1796,7 @@
         layout:{
           role,
           parentIndex:node.parentIndex,
+          overlapParentIndex:node.overlapParentIndex,
           depthLayer:node.depthLayer,
           vZone,
           hZone,
@@ -1264,12 +1841,13 @@
       }
     }
 
-    // 7b. 结构邻接检测 + 接缝微缝温和咬合（仅延展朝向接缝的端边，不破坏外轮廓）
+    // 7b. 结构邻接检测 + 接缝微缝温和咬合（仅对 <= 5px 描边级微缝做轻微端边贴合，严禁大跨度拉扯变形或跨件重叠）
     const extendFacingEdge=(item,axis,side,delta)=>{
       if(!Number.isFinite(delta)||Math.abs(delta)<0.5) return false;
       const b=item.bounds;
       const span=axis==='y'?b.height:b.width;
-      const band=Math.max(3,Math.min(span*0.26,18));
+      if(span<18||Math.abs(delta)>Math.min(6,span*0.12)) return false;
+      const band=Math.max(1.5,Math.min(span*0.12,4));
       const edge=axis==='y'?(side==='min'?b.y:b.y+b.height):(side==='min'?b.x:b.x+b.width);
       let moved=0;
       const nextPts=item.points.map(p=>{
@@ -1313,10 +1891,10 @@
         a.layout.connections.push(j);
         b.layout.connections.push(i);
         connections.push({from:i,to:j,axis:vertLinked?'y':'x',gap:Math.round((vertLinked?vGap:hGap)*10)/10});
-        // 当存在正间隙（由描边厚度或断开笔触引起）时，让较窄/较小件端边延展并咬合入配对件 2~4px
+        // 仅在存在 <= 5px 描边厚度微缝时轻微闭合，避免拉长独立部件导致错位与重叠
         const gap=vertLinked?vGap:hGap;
-        if(gap>0.5&&gap<=seamGapLimit){
-          const seatOverlap=Math.min(4,Math.max(2,gap*0.18));
+        if(gap>0.5&&gap<=5){
+          const seatOverlap=Math.min(1.5,gap*0.25);
           const moverIdx=a.area<=b.area?i:j;
           const targetIdx=moverIdx===i?j:i;
           const mover=enriched[moverIdx],target=enriched[targetIdx];
@@ -1335,7 +1913,7 @@
       }
     }
 
-    // 7c. 形态体积分类与主附着父件推导
+    // 7c. 形态体积分类与主附着父件推导（优先判定横向宽扁底座 plinth 与宽顶盖 canopy，防止宽扁底座因小长宽比被误判为细杆 stem！）
     for(let i=0;i<enriched.length;i++){
       const item=enriched[i],lay=item.layout,b=item.bounds;
       const minDim=Math.min(b.width,b.height),maxDim=Math.max(1,Math.max(b.width,b.height));
@@ -1344,12 +1922,16 @@
         lay.proportionClass='inset';
         lay.attachTo=lay.parentIndex;
       }else{
-        if(aspect<=0.30&&item.area<bodyRefArea*0.55){
-          lay.proportionClass='stem';
-        }else if(lay.role==='support'||(lay.vZone==='bottom'&&b.width>b.height*1.45&&(b.y+b.height)>=subjectBounds.y+subjectBounds.height*0.84)){
+        const isWidePlinth=(lay.role==='support'||lay.vZone==='bottom')
+          &&b.width>=b.height*1.45&&(b.y+b.height)>=subjectBounds.y+subjectBounds.height*0.82;
+        const isWideCanopy=lay.role==='top'&&b.width>=b.height*1.22&&b.width>=subjectBounds.width*0.30;
+        const isSlenderStem=aspect<=0.30&&item.area<bodyRefArea*0.55&&(b.height>=b.width*1.4||b.width<=subjectBounds.width*0.42);
+        if(isWidePlinth){
           lay.proportionClass='plinth';
-        }else if(lay.role==='top'&&b.width>b.height*1.22&&b.width>=subjectBounds.width*0.32){
+        }else if(isWideCanopy){
           lay.proportionClass='canopy';
+        }else if(isSlenderStem){
+          lay.proportionClass='stem';
         }else if(lay.role==='body'||(i===0&&item.area>=subjectBounds.width*subjectBounds.height*0.10)){
           lay.proportionClass='body';
         }else if(item.area<bodyRefArea*0.26){
@@ -1377,6 +1959,7 @@
       hierarchy:enriched.map((p,i)=>({
         index:i,
         parentIndex:p.layout.parentIndex,
+        overlapParentIndex:p.layout.overlapParentIndex,
         attachTo:p.layout.attachTo,
         depthLayer:p.layout.depthLayer,
         role:p.layout.role,
@@ -1422,8 +2005,9 @@
       const diffLR=Math.max(Math.abs(lr-rr),Math.abs(lg-rg0),Math.abs(lb-rb));
       const diffLSeed=Math.max(Math.abs(lr-bgR),Math.abs(lg-bgG),Math.abs(lb-bgB));
       const diffRSeed=Math.max(Math.abs(rr-bgR),Math.abs(rg0-bgG),Math.abs(rb-bgB));
+      const lerpCap=Math.max(68,Math.min(135,52+bgSpread*1.1));
       if(diffLR<=24&&diffLSeed<=42) return {mode:'flat',r:(lr+rr)*.5,g:(lg+rg0)*.5,b:(lb+rb)*.5};
-      if(diffLSeed<=60&&diffRSeed<=60&&diffLR<=68) return {mode:'lerp',lr,lg,lb,rr,rg:rg0,rb};
+      if(diffLSeed<=lerpCap&&diffRSeed<=lerpCap&&diffLR<=lerpCap+12) return {mode:'lerp',lr,lg,lb,rr,rg:rg0,rb};
       return {mode:'flat',r:bgR,g:bgG,b:bgB};
     });
     const bgAt=(x,y)=>{
@@ -1432,8 +2016,8 @@
       const t=sw>1?x/(sw-1):0;
       return [m.lr+(m.rr-m.lr)*t,m.lg+(m.rg-m.lg)*t,m.lb+(m.rb-m.lb)*t];
     };
-    // 洁净影棚背景收紧严格背景容差（最低 15），避免把低对比浅白陶瓷产品直接当背景吃掉
-    const strictBg=bgSpread<=8?15:Math.min(28,Math.round(16+bgSpread*0.4));
+    // 洁净影棚背景收紧严格背景容差（bgSpread <= 4 时最低 8），避免把低对比浅白产品（如白色极简台灯）直接当背景吃掉
+    const strictBg=bgSpread<=4?8:bgSpread<=8?13:Math.min(28,Math.round(16+bgSpread*0.4));
 
     const isBg=new Uint8Array(n);
     const stack=[];
@@ -1443,8 +2027,13 @@
       if(ds.rgba[p+3]<90){ isBg[idx]=1; stack.push(idx); return; }
       const x=idx%sw,y=(idx-x)/sw;
       const [rr,rg0,rb]=bgAt(x,y);
-      const diff=Math.max(Math.abs(ds.rgba[p]-rr),Math.abs(ds.rgba[p+1]-rg0),Math.abs(ds.rgba[p+2]-rb));
-      if(diff<=Math.max(strictBg,24)){ isBg[idx]=1; stack.push(idx); }
+      const r=ds.rgba[p],g=ds.rgba[p+1],b=ds.rgba[p+2];
+      const diff=Math.max(Math.abs(r-rr),Math.abs(g-rg0),Math.abs(b-rb));
+      const chroma=Math.max(r,g,b)-Math.min(r,g,b);
+      // 支持影棚聚光灯/暗角渐变四边起种：四边无色平滑像素（低梯度、无色度）同样作为背景种子
+      const innerIdx=Math.min(sh-2,Math.max(1,y))*sw+Math.min(sw-2,Math.max(1,x));
+      const isSmoothVignetteBorder=bgSpread>=24&&chroma<=14&&bgGrad[innerIdx]<0.018&&diff<=Math.max(48,bgSpread*1.35);
+      if(diff<=Math.max(strictBg,24)||isSmoothVignetteBorder){ isBg[idx]=1; stack.push(idx); }
     };
     for(let x=0;x<sw;x++){ trySeed(x); trySeed((sh-1)*sw+x); }
     for(let y=1;y<sh-1;y++){ trySeed(y*sw); trySeed(y*sw+sw-1); }
@@ -1465,9 +2054,10 @@
         const diffStep=a0<90?diffBg:Math.max(Math.abs(r-r0),Math.abs(g-g0),Math.abs(b-b0));
         const chroma=Math.max(r,g,b)-Math.min(r,g,b);
         const grad=bgGrad[nb];
-        // 严格背景容差 OR 梯度极低的柔和背景渐变/无色柔阴影（遇到产品锐利边缘立刻止步，防止吃掉浅色主体）
-        const isSoftBg=diffBg<=48&&diffStep<=8&&grad<0.034;
-        const isSoftShadow=diffBg<=70&&diffStep<=8&&chroma<=15&&grad<0.032&&(r+g+b)<(rr+rg0+rb);
+        // 严格背景容差 OR 梯度极低的柔和背景渐变/聚光灯晕/无色柔阴影（遇到产品清晰边缘立刻止步，防止吃掉浅白产品）
+        const softBgCap=bgSpread>=24?Math.min(135,48+bgSpread*1.25):48;
+        const isSoftBg=diffBg<=softBgCap&&diffStep<=(bgSpread>=24&&chroma<=14?6:7)&&grad<(bgSpread>=24?0.016:0.020);
+        const isSoftShadow=diffBg<=76&&diffStep<=7&&chroma<=14&&grad<0.026&&(r+g+b)<(rr+rg0+rb);
         if(diffBg<=strictBg||isSoftBg||isSoftShadow){ isBg[nb]=1; stack.push(nb); }
       };
       if(x>0) push(idx-1); if(x<sw-1) push(idx+1);
@@ -1487,6 +2077,35 @@
     for(const hole of components(bgInv,sw,sh,1)){
       if(hole.minX===0||hole.minY===0||hole.maxX===sw-1||hole.maxY===sh-1) continue;
       if(hole.pixels.length<=maxHole) for(const idx of hole.pixels) fg[idx]=1;
+    }
+    // 裁剪底部接触阴影细须（仅针对底部 12px 范围内、上方为空背景且无色贴近背景的薄影条，不伤及任何实心底座或支架）
+    let rawMaxY=-1;
+    for(let y=sh-1;y>=0&&rawMaxY<0;y--){
+      for(let x=0;x<sw;x++) if(fg[y*sw+x]){ rawMaxY=y; break; }
+    }
+    if(rawMaxY>=12){
+      const bandTop=Math.max(1,rawMaxY-11);
+      for(let x=0;x<sw;x++){
+        if(fg[(bandTop-1)*sw+x]) continue;
+        let run=0;
+        for(let y=bandTop;y<=rawMaxY;y++) if(fg[y*sw+x]) run++;
+        if(run>0&&run<=9){
+          let neutralShadow=true;
+          for(let y=bandTop;y<=rawMaxY;y++){
+            const idx=y*sw+x;
+            if(!fg[idx]) continue;
+            const p=idx*4;
+            const r=ds.rgba[p],g=ds.rgba[p+1],b=ds.rgba[p+2];
+            const chroma=Math.max(r,g,b)-Math.min(r,g,b);
+            const [rr,rg0,rb]=bgAt(x,y);
+            const diffBg=Math.max(Math.abs(r-rr),Math.abs(g-rg0),Math.abs(b-rb));
+            if(chroma>14||diffBg>95){ neutralShadow=false; break; }
+          }
+          if(neutralShadow){
+            for(let y=bandTop;y<=rawMaxY;y++) fg[y*sw+x]=0;
+          }
+        }
+      }
     }
 
     const mapCoord=(v,inv,maxVal)=>inv===1?v:Math.min(maxVal,Math.max(0,Math.round(((v+0.5)*inv-0.5)*10)/10));
@@ -1512,10 +2131,53 @@
       return cnt===0||sum/cnt>=0.055;
     };
 
+    // 过滤被产品围住的背景透孔（如穿孔内露出的纯白影棚背景）与底部封闭软阴影（如车底双轮间接地阴影）
+    let fgMinY=sh,fgMaxY=-1;
+    for(let y=0;y<sh;y++){
+      for(let x=0;x<sw;x++){
+        if(fg[y*sw+x]){ if(y<fgMinY)fgMinY=y; if(y>fgMaxY)fgMaxY=y; }
+      }
+    }
+    const fgSpanH=Math.max(1,fgMaxY-fgMinY+1);
+    const isShadowOrBgPocket=part=>{
+      const b=part.bounds;
+      const x0=Math.max(0,Math.floor(b.x)),x1=Math.min(sw-1,Math.ceil(b.x+b.width));
+      const y0=Math.max(0,Math.floor(b.y)),y1=Math.min(sh-1,Math.ceil(b.y+b.height));
+      let cnt=0,rSum=0,gSum=0,bSum=0,gradSum=0,bgLike=0;
+      const step=Math.max(1,Math.floor(Math.sqrt((x1-x0+1)*(y1-y0+1)/160)));
+      for(let y=y0;y<=y1;y+=step){
+        for(let x=x0;x<=x1;x+=step){
+          if(!pointInPolygon({x,y},part.points)) continue;
+          const idx=y*sw+x,p=idx*4;
+          const r=ds.rgba[p],g=ds.rgba[p+1],bl=ds.rgba[p+2];
+          rSum+=r; gSum+=g; bSum+=bl; gradSum+=bgGrad[idx]; cnt++;
+          const [rr,rg0,rb]=bgAt(x,y);
+          if(Math.max(Math.abs(r-rr),Math.abs(g-rg0),Math.abs(bl-rb))<=20) bgLike++;
+        }
+      }
+      if(cnt<4) return false;
+      const mr=rSum/cnt,mg=gSum/cnt,mb=bSum/cnt,mGrad=gradSum/cnt;
+      const mChroma=Math.max(mr,mg,mb)-Math.min(mr,mg,mb);
+      const mDiffBg=Math.max(Math.abs(mr-bgR),Math.abs(mg-bgG),Math.abs(mb-bgB));
+      // 1) 封闭背景透孔：几乎与影棚背景同色且内部平滑无纹理
+      if(bgLike/cnt>=0.72&&mDiffBg<=18&&mChroma<=10&&mGrad<0.032) return true;
+      // 1b) 紧贴画幅四边的无色平滑影棚光晕残块（如聚光灯核心亮斑贴边未被泛洪时，无色度且内部零纹理）
+      const hugsBorder=b.x<=2||b.y<=2||b.x+b.width>=sw-2||b.y+b.height>=sh-2;
+      if(hugsBorder&&mChroma<=14&&mGrad<0.018&&(b.width>=sw*0.18||b.height>=sh*0.18)) return true;
+      // 2) 底部封闭柔和接地阴影（如车底双轮间无色平滑浅灰影）或底部扁平接触投影细条
+      const atBottom=(b.y+b.height)>=fgMaxY-4&&b.y>=fgMinY+fgSpanH*0.48;
+      const isFlatBottomStrip=atBottom&&b.height<=fgSpanH*0.14&&b.width>=b.height*2.2;
+      const maxShadowDiff=isFlatBottomStrip?76:58;
+      if(atBottom&&mChroma<=9&&mGrad<(isFlatBottomStrip?0.065:0.024)&&mDiffBg<=maxShadowDiff&&(mr+mg+mb)<(bgR+bgG+bgB)){
+        if(mr>bgR-maxShadowDiff&&mg>bgG-maxShadowDiff&&mb>bgB-maxShadowDiff) return true;
+      }
+      return false;
+    };
+
     // 优先：识别内部轮廓线与分件接缝，把产品拆成多个无缝独立部件
     const splitRaw=splitForegroundByContours(ds.rgba,sw,sh,fg,{
       minArea:sMinArea,maxParts,tolerance:Math.max(1.2,tolerance*ds.scale),granularity,minDim:sMinDim
-    });
+    }).filter(p=>!isShadowOrBgPocket(p));
     const split=rescale(splitRaw);
     if(split.length>=2){
       // 补检显著深色/高对比内嵌部件（如大车身内未触边的小表盘/车窗/轮胎），避免遗漏且不产生重复碎块
@@ -1537,6 +2199,12 @@
           if(lum<darkThresh) darkMask[i]=1;
         }
         const totalFgArea=split.reduce((s,item)=>s+item.area,0);
+        const overlapSmall=(a,b)=>{
+          const x0=Math.max(a.x,b.x),y0=Math.max(a.y,b.y);
+          const x1=Math.min(a.x+a.width,b.x+b.width),y1=Math.min(a.y+a.height,b.y+b.height);
+          if(x1<=x0||y1<=y0) return 0;
+          return ((x1-x0)*(y1-y0))/Math.max(1,Math.min(a.width*a.height,b.width*b.height));
+        };
         for(const comp of components(darkMask,sw,sh,Math.max(sMinPixels,Math.floor(sMinArea*.55)))){
           if(!hasSharpInternalEdge(comp,darkMask)) continue;
           const sub=contour(comp,sw,sh,Math.max(1.2,tolerance*ds.scale),sMinArea,sMinDim);
@@ -1545,26 +2213,49 @@
           if(comp.pixels.length<sub.area*0.5) continue;
           const scaledSub=rescale([sub])[0];
           if(!scaledSub||scaledSub.area>totalFgArea*.45) continue;
-          const maxIou=split.reduce((m,existing)=>Math.max(m,boxIou(existing.bounds,scaledSub.bounds)),0);
-          if(maxIou>=0.58) continue;
-          const cleanlyNested=split.some(existing=>scaledSub.area<=existing.area*0.55&&boxContainment(scaledSub.bounds,existing.bounds)>=0.80&&pointInPolygon(scaledSub.centroid,existing.points));
-          if(cleanlyNested||maxIou<0.25) extras.push(scaledSub);
+          const existingAll=[...split,...extras];
+          const maxIou=existingAll.reduce((m,existing)=>Math.max(m,boxIou(existing.bounds,scaledSub.bounds)),0);
+          if(maxIou>=0.52) continue;
+          const wrapsExisting=existingAll.some(existing=>boxContainment(existing.bounds,scaledSub.bounds)>=0.72);
+          if(wrapsExisting) continue;
+          // 仅允许嵌入「大型主容器部件」内部，且不得与其余已拆出小部件产生跨件/内部阴影重影交叠
+          const host=split.find(existing=>existing.area>=totalFgArea*0.20&&scaledSub.area<=existing.area*0.42
+            &&boxContainment(scaledSub.bounds,existing.bounds)>=0.84&&pointInPolygon(scaledSub.centroid,existing.points));
+          const hitsOther=existingAll.some(existing=>existing!==host&&(overlapSmall(existing.bounds,scaledSub.bounds)>=0.22||boxIou(existing.bounds,scaledSub.bounds)>=0.18));
+          if(hitsOther) continue;
+          if(host||maxIou<0.15) extras.push(scaledSub);
         }
       }
       const combined=[...split,...extras];
       return combined.sort((a,b)=>b.area-a.area).slice(0,maxParts);
     }
 
-    // 兜底：无明显内部接缝时，提取主体外轮廓 + 显著深色独立部件（过滤平滑曲面阴影）
+    // 兜底：无明显内部接缝时，提取主体外轮廓 + 几何凹颈拆解（解决单色/同材质接触重叠部件如纯白油泥台灯、叠合双件）+ 深色独立部件
     const found=[];
     const mainComps=components(fg,sw,sh,Math.max(sMinPixels,Math.floor(sMinArea*.6)));
     let fgLums=[];
     for(const comp of mainComps){
-      const out=contour(comp,sw,sh,Math.max(1.2,tolerance*ds.scale),sMinArea,sMinDim);
-      if(out) found.push(out);
       for(let i=0;i<comp.pixels.length;i+=2){
         const p=comp.pixels[i]*4;
         fgLums.push((0.299*ds.rgba[p]+0.587*ds.rgba[p+1]+0.114*ds.rgba[p+2])/255);
+      }
+      // 递归尝试凹颈/反凹缺口拆分，把无色差粘连的多部件拆回独立轮廓
+      const queue=[{c:comp,depth:0}];
+      const splitPieces=[];
+      while(queue.length){
+        const {c,depth}=queue.shift();
+        if(depth<3&&c.pixels.length>=sMinArea*2.0){
+          const cut=splitByConcaveNeck(c,sw,sh,Math.max(sMinPixels,Math.floor(sMinArea*0.55)),true);
+          if(cut&&cut.length>=2){
+            for(const p of cut) queue.push({c:p,depth:depth+1});
+            continue;
+          }
+        }
+        splitPieces.push(c);
+      }
+      for(const piece of splitPieces){
+        const out=contour(piece,sw,sh,Math.max(1.2,tolerance*ds.scale),sMinArea,sMinDim);
+        if(out&&!isShadowOrBgPocket(out)) found.push(out);
       }
     }
     if(!found.length) return [];
@@ -1901,17 +2592,19 @@
     }
 
     const strongDark=granularity==='coarse'
-      ? Math.max(0.24,Math.min(0.48,p85*0.72))
+      ? Math.max(0.24,Math.min(0.62,p85*0.74))
       : granularity==='fine'
-        ? Math.max(0.14,Math.min(0.36,p85*0.46))
-        : Math.max(0.19,Math.min(0.42,p85*0.60));
-    const weakDark=Math.max(0.08,strongDark*0.48);
+        ? Math.max(0.14,Math.min(0.46,p85*0.50))
+        : Math.max(0.19,Math.min(0.56,p85*0.64));
+    const weakDark=Math.max(0.11,strongDark*0.58);
 
-    // 2. 双阈值滞后提线：强轮廓线作种子，沿 8 邻域连回抗锯齿淡段，自动剥离孤立的淡灰透视框线
+    // 2. 双阈值滞后提线：强轮廓线作种子，沿 8 邻域连回抗锯齿淡段，自动剥离孤立或搭边的淡灰透视辅助框线；
+    //    对于 >= 6px 粗黑描边中心（5×5 局部对比度趋零），直接凭绝对深墨度纳入线网，彻底杜绝粗描边内部掏空形成套壳重影！
+    const thickInkDark=Math.max(0.55,strongDark*1.25);
     const rawLine=new Uint8Array(n);
     const stack=[];
     for(let i=0;i<n;i++){
-      if((dark[i]>=strongDark&&localContrast[i]>=0.09)||edgeGrad[i]>=0.105){
+      if((dark[i]>=strongDark&&localContrast[i]>=0.09)||(edgeGrad[i]>=0.105&&dark[i]>=weakDark)||(dark[i]>=thickInkDark&&avgLum[i]<0.28)){
         rawLine[i]=1; stack.push(i);
       }
     }
@@ -1923,7 +2616,7 @@
         const nx=x+dx,ny=y+dy;
         if(nx<0||ny<0||nx>=sw||ny>=sh) continue;
         const nb=ny*sw+nx;
-        if(!rawLine[nb]&&((dark[nb]>=weakDark&&localContrast[nb]>=0.055)||edgeGrad[nb]>=0.065)){
+        if(!rawLine[nb]&&((dark[nb]>=weakDark&&localContrast[nb]>=0.075)||(edgeGrad[nb]>=0.085&&dark[nb]>=weakDark*0.85))){
           rawLine[nb]=1; stack.push(nb);
         }
       }
@@ -1981,12 +2674,21 @@
     };
     const solidTol=Math.max(1.5,tolerance*ds.scale*1.15);
     for(const comp of components(solidClosed,sw,sh,Math.max(sMinPixels*2,Math.floor(sMinArea*0.75)))){
+      const rW=comp.maxX-comp.minX+1,rH=comp.maxY-comp.minY+1;
+      const minSide=Math.min(rW,rH),maxSide=Math.max(rW,rH);
+      // 跳过粗描边外框留下的极窄条段（宽/高 <= 8px 且长宽比 >= 7），避免误把粗黑边框段拆成独立部件
+      if(minSide<=8&&maxSide/Math.max(1,minSide)>=7) continue;
       const filled=fillCompHoles(comp);
       const out=contour(filled,sw,sh,solidTol,sMinArea*0.65,sMinDim);
-      if(out){
-        solidPartsRaw.push(out);
-        for(const idx of filled.pixels) solidClaimed[idx]=1;
-      }
+      if(!out) continue;
+      // 严禁把 6~10px 粗黑外框空心线稿误判为实心黑块产生巨型重复套壳！
+      if(comp.pixels.length<out.area*0.45) continue;
+      let darkSum=0;
+      for(let k=0;k<filled.pixels.length;k+=2) darkSum+=Math.max(0,bgLum-avgLum[filled.pixels[k]]);
+      const meanFilledDark=darkSum/Math.max(1,Math.ceil(filled.pixels.length/2));
+      if(meanFilledDark<strongDark*0.58) continue;
+      solidPartsRaw.push(out);
+      for(const idx of filled.pixels) solidClaimed[idx]=1;
     }
     // 纯黑白线稿上（如「一键转线稿」产出），辐条车轮/精密机械部件会变成高密度闭合线团而非实心黑块：
     // 用 O(W*H) 可分离 15×15 局部线密度图（基于 avgLum 暗像素防降采样加粗粘连）自动切断细线框连接，
@@ -2094,10 +2796,14 @@
       let extHits=0;
       for(const idx of comp.pixels) if(unbridgedExt[idx]) extHits++;
       if(extHits<=comp.pixels.length*0.8) return true;
-      // 仅靠大半径桥接才闭合的区域：检查外边界中真正贴靠真实墨线（wall1）的比例，排除两分离件间的走廊空隙
+      // 仅靠大半径桥接才闭合的区域：
+      // 1) 检查外边界贴靠真实墨线（wall1）的比例；
+      // 2) 检查非墨线开口段数：两件之间的平行间隙/杯把镂空有 >= 2 处独立通向外部的开口，而手绘未收口单件只有 1 处开口！
       const inComp=new Uint8Array(n);
       for(const idx of comp.pixels) inComp[idx]=1;
       let bTotal=0,bInk=0;
+      const openBorder=[];
+      const openMask=new Uint8Array(n);
       for(const idx of comp.pixels){
         const x=idx%sw,y=(idx-x)/sw;
         const isBorder=(x===0||!inComp[idx-1])||(x===sw-1||!inComp[idx+1])||(y===0||!inComp[idx-sw])||(y===sh-1||!inComp[idx+sw]);
@@ -2105,8 +2811,30 @@
         bTotal++;
         const touchesInk=(x>0&&wall1[idx-1])||(x<sw-1&&wall1[idx+1])||(y>0&&wall1[idx-sw])||(y<sh-1&&wall1[idx+sw]);
         if(touchesInk) bInk++;
+        else{ openBorder.push(idx); openMask[idx]=1; }
       }
-      return bTotal>0&&(bInk/bTotal)>=0.65;
+      if(!bTotal||(bInk/bTotal)<0.65) return false;
+      if(openBorder.length>=4){
+        const openDilated=dilateMask(openMask,sw,sh,1);
+        const seenO=new Uint8Array(n);
+        let openings=0;
+        for(const s of openBorder){
+          if(seenO[s]) continue;
+          openings++;
+          const q=[s]; seenO[s]=1;
+          while(q.length){
+            const ci=q.pop(),cx=ci%sw,cy=(ci-cx)/sw;
+            for(let dy=-1;dy<=1;dy++) for(let dx=-1;dx<=1;dx++){
+              const nx=cx+dx,ny=cy+dy;
+              if(nx<0||ny<0||nx>=sw||ny>=sh) continue;
+              const ni=ny*sw+nx;
+              if(openDilated[ni]&&!seenO[ni]){ seenO[ni]=1; q.push(ni); }
+            }
+          }
+        }
+        if(openings>=2) return false;
+      }
+      return true;
     };
     const rawSeeds=components(interior,sw,sh,minSeedPixels).filter(isGenuineSeed);
     // 补捞被 wall1 膨胀压扁到 minSeedPixels 以下或完全捏断的独立细长闭合腔（如细支架、杯把手）：
@@ -2116,55 +2844,23 @@
     for(let i=0;i<n;i++) if(productMask[i]&&!lineMask[i]) thinInterior[i]=1;
     const thinMinPixels=Math.max(8,Math.min(minSeedPixels,Math.floor(productCount*0.004)));
     for(const comp of components(thinInterior,sw,sh,thinMinPixels)){
-      let hasSeed=false;
-      for(const idx of comp.pixels){ if(seededMask[idx]){ hasSeed=true; break; } }
-      if(!hasSeed&&isGenuineSeed(comp)){
+      let hasSeed=false,inkSum=0;
+      for(const idx of comp.pixels){
+        if(seededMask[idx]){ hasSeed=true; break; }
+        inkSum+=Math.max(0,bgLum-avgLum[idx]);
+      }
+      // 拒绝误落在粗黑描边内部的暗墨腔体
+      if(!hasSeed&&(inkSum/Math.max(1,comp.pixels.length))<strongDark*0.72&&isGenuineSeed(comp)){
         rawSeeds.push(comp);
         for(const idx of comp.pixels) seededMask[idx]=1;
       }
     }
     const wall2=dilateMask(lineMask,sw,sh,2);
     const wall3=Math.min(sw,sh)>=120?dilateMask(lineMask,sw,sh,3):null;
-
-    const splitBottleneck=region=>{
-      const rW=region.maxX-region.minX+1,rH=region.maxY-region.minY+1;
-      const sol=region.pixels.length/Math.max(1,rW*rH);
-      if(sol>=0.66||Math.min(rW,rH)<18||region.pixels.length<minSeedPixels*2.8) return null;
-      const pad=2,lw=rW+pad*2,lh=rH+pad*2;
-      const local=new Uint8Array(lw*lh);
-      for(const idx of region.pixels){
-        const lx=(idx%sw)-region.minX+pad,ly=Math.floor(idx/sw)-region.minY+pad;
-        local[ly*lw+lx]=1;
-      }
-      const maxR=Math.min(6,Math.max(2,Math.round(Math.min(rW,rH)*0.085)));
-      for(let r=2;r<=maxR;r++){
-        const eroded=erodeMask(local,lw,lh,r);
-        const cores=components(eroded,lw,lh,Math.max(10,Math.floor(minSeedPixels*0.65)));
-        if(cores.length>=2){
-          const coreTotal=cores.reduce((s,c)=>s+c.pixels.length,0);
-          if(coreTotal>=region.pixels.length*0.26){
-            // 凸性守卫：仅当两个最大核的连线中点落在区域外部（真正的凹颈粘连）时才拆开，避免误把斜向平行四边形底板劈成两半！
-            const bySize=[...cores].sort((a,b)=>b.pixels.length-a.pixels.length);
-            const c0=bySize[0],c1=bySize[1];
-            const mx=Math.round(((c0.minX+c0.maxX)/2+(c1.minX+c1.maxX)/2)/2);
-            const my=Math.round(((c0.minY+c0.maxY)/2+(c1.minY+c1.maxY)/2)/2);
-            if(mx>=0&&mx<lw&&my>=0&&my<lh&&local[my*lw+mx]) continue;
-            return cores.map(c=>{
-              const pixels=[];
-              let minX=sw,maxX=-1,minY=sh,maxY=-1;
-              for(const li of c.pixels){
-                const gx=(li%lw)-pad+region.minX,gy=Math.floor(li/lw)-pad+region.minY;
-                const gi=gy*sw+gx;
-                pixels.push(gi);
-                if(gx<minX)minX=gx; if(gx>maxX)maxX=gx; if(gy<minY)minY=gy; if(gy>maxY)maxY=gy;
-              }
-              return {pixels,minX,maxX,minY,maxY};
-            });
-          }
-        }
-      }
-      return null;
-    };
+    // 方向性内部隔墙断口桥接（闭合 6~18px 手绘隔墙断口与 T 型未收口接缝）
+    const lineGapReach=Math.min(18,Math.max(8,Math.round(Math.min(sw,sh)*0.045)));
+    const bridgedInternalLine=bridgeInternalSeams(lineMask,productMask,sw,sh,lineGapReach);
+    const wallBridged=dilateMask(bridgedInternalLine,sw,sh,1);
 
     const seeds=[];
     const queueRegions=[...rawSeeds.map(r=>({r,depth:0}))];
@@ -2173,12 +2869,13 @@
       const rW=region.maxX-region.minX+1,rH=region.maxY-region.minY+1;
       const sol=region.pixels.length/Math.max(1,rW*rH);
       let didSplit=false;
-      if(depth<2&&region.pixels.length>=minSeedPixels*2.4&&Math.min(rW,rH)>=14&&(sol<0.74||region.pixels.length>=sMinArea*2.2)){
-        for(const wall of [wall2,wall3]){
+      if(depth<2&&region.pixels.length>=minSeedPixels*2.2&&Math.min(rW,rH)>=14){
+        // 先试方向性内部断口桥接墙（不加粗线条，可拆开 8~18px 隔墙断口且保护细件），再试 wall2 / wall3
+        for(const wall of [wallBridged,wall2,wall3]){
           if(!wall) continue;
           const subMask=new Uint8Array(n);
           for(const idx of region.pixels) if(!wall[idx]) subMask[idx]=1;
-          const subs=components(subMask,sw,sh,Math.max(10,Math.floor(minSeedPixels*0.85)));
+          const subs=components(subMask,sw,sh,Math.max(10,Math.floor(minSeedPixels*0.80)));
           if(subs.length>=2){
             const subTotal=subs.reduce((s,c)=>s+c.pixels.length,0);
             if(subTotal>=region.pixels.length*0.34){
@@ -2190,8 +2887,9 @@
         }
       }
       if(!didSplit&&depth<2){
-        const bottle=splitBottleneck(region);
-        if(bottle){
+        // 使用升级后的几何凹颈拆分（不启用无墙时的过度切角，仅在显著凹颈/瓶颈处拆解）
+        const bottle=splitByConcaveNeck(region,sw,sh,Math.max(12,Math.floor(minSeedPixels*0.85)),sol<0.74);
+        if(bottle&&bottle.length>=2){
           for(const b of bottle) queueRegions.push({r:b,depth:depth+1});
           didSplit=true;
         }
@@ -2265,10 +2963,12 @@
       if(y>0) tryGrow(idx-sw,lb,curDist);
       if(y<sh-1) tryGrow(idx+sw,lb,curDist);
     }
+    // 回收沿粗描边/外沿爬行的 1px 细须，杜绝相邻部件包围盒串连拉长
+    reclaimLabelFilaments(labels,sw,sh,keepSeeds.length,minSeedPixels);
 
     // 6. 结构几何感知的区域邻接图（RAG）合并：
-    //    - 仅合并过碎透视小块与「合并后几何紧致度/实心度提升」的同体块弱线切分（如被辅助线劈成两半的按键）；
-    //    - 严格保护独立突出结构（旋钮、按键、握把、底板）与内嵌结构（圆孔、表盘），禁止跨强轮廓粘连合并！
+    //    - 仅合并过碎透视小块、被双件交叠夹住的极窄交叠碎条与弱辅助线切分；
+    //    - 严格保护由连续清晰墨线分隔的独立部件（含粗黑外框+浅灰内缝草图），禁止跨清晰轮廓粘连合并！
     const numLabels=keepSeeds.length;
     const parent=Int32Array.from({length:numLabels+1},(_,i)=>i);
     const find=a=>{ while(parent[a]!==a){ parent[a]=parent[parent[a]]; a=parent[a]; } return a; };
@@ -2276,6 +2976,9 @@
     const statMinX=new Int32Array(numLabels+1).fill(sw),statMaxX=new Int32Array(numLabels+1).fill(-1);
     const statMinY=new Int32Array(numLabels+1).fill(sh),statMaxY=new Int32Array(numLabels+1).fill(-1);
     const statPerim=new Int32Array(numLabels+1);
+    const statExtPerim=new Int32Array(numLabels+1);
+    // 用真实外背景邻域（!productMask 2px 外扩）判定真正贴靠产品外轮廓的边界，避免把粗内部墨线中心未标号像素误算为外轮廓！
+    const trueExtZone=dilateMask((()=>{ const m=new Uint8Array(n); for(let i=0;i<n;i++) if(!productMask[i]) m[i]=1; return m; })(),sw,sh,2);
     for(let y=0;y<sh;y++){
       for(let x=0;x<sw;x++){
         const idx=y*sw+x,lb=labels[idx];
@@ -2283,8 +2986,10 @@
         statCount[lb]++;
         if(x<statMinX[lb])statMinX[lb]=x; if(x>statMaxX[lb])statMaxX[lb]=x;
         if(y<statMinY[lb])statMinY[lb]=y; if(y>statMaxY[lb])statMaxY[lb]=y;
-        if(x===0||labels[idx-1]!==lb||x===sw-1||labels[idx+1]!==lb||y===0||labels[idx-sw]!==lb||y===sh-1||labels[idx+sw]!==lb){
+        const nL=x>0?labels[idx-1]:0,nR=x<sw-1?labels[idx+1]:0,nU=y>0?labels[idx-sw]:0,nD=y<sh-1?labels[idx+sw]:0;
+        if(nL!==lb||nR!==lb||nU!==lb||nD!==lb){
           statPerim[lb]++;
+          if(trueExtZone[idx]) statExtPerim[lb]++;
         }
       }
     }
@@ -2305,24 +3010,35 @@
 
     const buildAdj=()=>{
       const edges=new Map();
-      const addPair=(a,b,dVal)=>{
+      const nbrCounts=new Map();
+      const addPair=(a,b,dVal,onLine)=>{
         const ra=find(a),rb=find(b);
         if(!ra||!rb||ra===rb) return;
         const key=ra<rb?ra*4096+rb:rb*4096+ra;
         let rec=edges.get(key);
-        if(!rec){ rec={a:Math.min(ra,rb),b:Math.max(ra,rb),len:0,darkSum:0,strongCnt:0}; edges.set(key,rec); }
+        if(!rec){
+          rec={a:Math.min(ra,rb),b:Math.max(ra,rb),len:0,darkSum:0,strongCnt:0,lineCnt:0};
+          edges.set(key,rec);
+          nbrCounts.set(ra,(nbrCounts.get(ra)||0)+1);
+          nbrCounts.set(rb,(nbrCounts.get(rb)||0)+1);
+        }
         rec.len++; rec.darkSum+=dVal;
         if(dVal>=strongDark*0.92) rec.strongCnt++;
+        if(onLine) rec.lineCnt++;
       };
       for(let y=0;y<sh;y++){
         for(let x=0;x<sw;x++){
           const idx=y*sw+x,la=labels[idx];
           if(!la) continue;
-          if(x+1<sw&&labels[idx+1]&&labels[idx+1]!==la) addPair(la,labels[idx+1],Math.max(dark[idx],dark[idx+1]));
-          if(y+1<sh&&labels[idx+sw]&&labels[idx+sw]!==la) addPair(la,labels[idx+sw],Math.max(dark[idx],dark[idx+sw]));
+          if(x+1<sw&&labels[idx+1]&&labels[idx+1]!==la){
+            addPair(la,labels[idx+1],Math.max(dark[idx],dark[idx+1]),lineMask[idx]||lineMask[idx+1]||bridgedInternalLine[idx]||bridgedInternalLine[idx+1]);
+          }
+          if(y+1<sh&&labels[idx+sw]&&labels[idx+sw]!==la){
+            addPair(la,labels[idx+sw],Math.max(dark[idx],dark[idx+sw]),lineMask[idx]||lineMask[idx+sw]||bridgedInternalLine[idx]||bridgedInternalLine[idx+sw]);
+          }
         }
       }
-      return edges;
+      return {edges,nbrCounts};
     };
     const activeRoots=()=>{
       const s=new Set();
@@ -2334,47 +3050,57 @@
     for(let round=0;round<numLabels;round++){
       const roots=activeRoots();
       if(roots.size<=1) break;
-      const adj=buildAdj();
+      const {edges:adj,nbrCounts}=buildAdj();
       let bestPair=null,bestCost=Infinity;
       const overCap=roots.size>regionBudget;
       for(const rec of adj.values()){
         const ra=rec.a,rb=rec.b;
         const meanDark=rec.darkSum/Math.max(1,rec.len);
         const strongRatio=rec.strongCnt/Math.max(1,rec.len);
+        const lineRatio=rec.lineCnt/Math.max(1,rec.len);
         const minCount=Math.min(statCount[ra],statCount[rb]);
         const smallRoot=statCount[ra]<=statCount[rb]?ra:rb;
+        const bigRoot=smallRoot===ra?rb:ra;
         const wrapRatio=rec.len/Math.max(1,statPerim[smallRoot]);
+        const extRatio=statExtPerim[smallRoot]/Math.max(1,statPerim[smallRoot]);
         const solA=regionSolidity(ra),solB=regionSolidity(rb);
         const uSol=unionSolidity(ra,rb);
         const solGain=uSol-Math.max(solA,solB);
         const improvesShape=uSol>=Math.max(solA,solB)-0.04&&uSol>=0.64;
-        // 同轴对齐的子面板判定（如竖直框架被横梁切成上下两段、或左右两段共边对齐）
         const bwA=statMaxX[ra]-statMinX[ra]+1,bhA=statMaxY[ra]-statMinY[ra]+1;
         const bwB=statMaxX[rb]-statMinX[rb]+1,bhB=statMaxY[rb]-statMinY[rb]+1;
+        const sW=statMaxX[smallRoot]-statMinX[smallRoot]+1,sH=statMaxY[smallRoot]-statMinY[smallRoot]+1;
+        const sMinDimCur=Math.min(sW,sH),sAspect=Math.max(sW,sH)/Math.max(1,sMinDimCur);
         const sameCols=Math.abs(statMinX[ra]-statMinX[rb])<=Math.max(6,Math.min(bwA,bwB)*0.16)&&Math.abs(statMaxX[ra]-statMaxX[rb])<=Math.max(6,Math.min(bwA,bwB)*0.16);
         const sameRows=Math.abs(statMinY[ra]-statMinY[rb])<=Math.max(6,Math.min(bhA,bhB)*0.16)&&Math.abs(statMaxY[ra]-statMaxY[rb])<=Math.max(6,Math.min(bhA,bhB)*0.16);
         const coAligned=(sameCols||sameRows)&&uSol>=0.74;
-        // 强结构聚拢（如 X 交叉斜撑或内部网格把同一矩形框/壳体切成的三角/方格，合并后实心度显著跃升至 >= 0.72）；
-        // 禁止把由强分模线隔开的独立上下壳/底座/主结构，或被主体包裹的内嵌部件（圆孔/按钮/表盘）合并回主体！
-        const bothMajor=minCount>=productCount*0.14&&strongRatio>=0.42;
+        // 连续清晰分件墨线（含粗黑外框+中灰内缝草图）：只要边界 >= 72% 落在清晰墨线上且非极淡草稿辅助线，一律视为真实分件墙！
+        const hasCrispLineWall=lineRatio>=0.72&&meanDark>=Math.max(0.18,weakDark*1.12);
+        const hasStrongWall=(strongRatio>=0.48&&meanDark>=strongDark*0.82)||hasCrispLineWall;
+        const bothMajor=minCount>=productCount*0.12&&(strongRatio>=0.42||hasCrispLineWall);
         const ruinsShape=uSol<Math.max(solA,solB)-0.11||uSol<0.50;
-        const isNestedFeature=(wrapRatio>=0.66&&minCount>=tinyLimit*0.8)||(strongRatio>=0.52&&minCount>=productCount*0.04&&!coAligned);
+        // 关节交叠极窄碎条（如耳机支臂伸入耳罩形成的 37×9 交叠狭条）：几乎无外轮廓、被 2+ 较大邻居夹死且面积极小
+        const isJointOverlapSliver=(nbrCounts.get(smallRoot)||0)>=2&&extRatio<0.14
+          &&minCount<Math.max(tinyLimit*2.6,statCount[bigRoot]*0.16)
+          &&(sMinDimCur<=10||(sAspect>=2.8&&minCount<productCount*0.014))
+          &&uSol>=Math.max(solA,solB)-0.08;
+        const isNestedFeature=!isJointOverlapSliver&&((wrapRatio>=0.64&&minCount>=tinyLimit*0.8)
+          ||(hasStrongWall&&minCount>=Math.max(tinyLimit*1.1,Math.min(sMinArea*0.6,productCount*0.008))&&!coAligned));
         const isTiny=minCount<tinyLimit;
+        const isDiagonalBraceSplit=solA<0.62&&solB<0.62&&uSol>=0.76&&solGain>=0.14&&rec.len>=Math.sqrt(minCount)*0.7;
         const formsCleanVolume=!bothMajor&&!isNestedFeature&&(
-          (uSol>=0.74&&solGain>=0.07&&rec.len>=Math.sqrt(minCount)*0.65)
-          ||(coAligned&&minCount<productCount*0.045&&strongRatio<0.55)
+          isDiagonalBraceSplit
+          ||(!hasStrongWall&&uSol>=0.74&&solGain>=0.07&&rec.len>=Math.sqrt(minCount)*0.65)
+          ||(!hasStrongWall&&coAligned&&minCount<productCount*0.045&&strongRatio<0.48)
         );
-        // 同一小部件被淡辅助线劈开的两半（如小按键/小饰板）：仅限较小区域且分界线明显弱于主轮廓时合并
-        const isWireframeSplit=!isNestedFeature&&minCount<productCount*0.032&&improvesShape&&rec.len>=Math.sqrt(minCount)*0.75&&strongRatio<0.38&&meanDark<strongDark*0.92;
-        const isCoarseMerge=granularity==='coarse'&&!isNestedFeature&&!bothMajor&&!ruinsShape&&minCount<productCount*0.045&&strongRatio<0.45;
-        // 仅允许结构合理的合并（碎块清理 / 同体块共轴或实心度显著跃升 / 弱辅助线切分 / 粗分模式）；
-        // 即使当前部件数超过预算，也严禁为了凑数量强行把两个不相关的独立主结构或内嵌部件粘连成「大片概括」！
-        if(!(isTiny||formsCleanVolume||isWireframeSplit||isCoarseMerge||(overCap&&!ruinsShape&&!isNestedFeature&&!bothMajor&&minCount<productCount*0.09))) continue;
-        if(!isTiny&&(isNestedFeature||bothMajor)) continue;
-        if(!isTiny&&!formsCleanVolume&&ruinsShape) continue;
-        // 代价函数：优先合并极小碎块、共轴对齐同框与显著提升几何紧致度的网格切分，重罚跨主结构 L 形粘连与吞并内嵌部件
-        const cost=meanDark*160+strongRatio*120+(isTiny?0:45)+(formsCleanVolume?-105:0)+(coAligned?-55:0)+(isWireframeSplit?-40:0)
-          +(bothMajor?320:0)+(ruinsShape?300:0)+(isNestedFeature?260:0)-(uSol-Math.min(solA,solB))*125-Math.min(30,rec.len*0.2);
+        const isWeakConstructionSeam=!hasStrongWall&&!isNestedFeature&&!ruinsShape&&lineRatio<0.68&&strongRatio<0.22&&meanDark<strongDark*0.76&&minCount<productCount*0.18;
+        const isWireframeSplit=!hasStrongWall&&!isNestedFeature&&minCount<productCount*0.032&&improvesShape&&rec.len>=Math.sqrt(minCount)*0.75&&strongRatio<0.38&&meanDark<strongDark*0.88;
+        const isCoarseMerge=granularity==='coarse'&&!hasStrongWall&&!isNestedFeature&&!bothMajor&&!ruinsShape&&minCount<productCount*0.045&&strongRatio<0.40;
+        if(!(isTiny||isJointOverlapSliver||formsCleanVolume||isWeakConstructionSeam||isWireframeSplit||isCoarseMerge||(overCap&&!hasStrongWall&&!ruinsShape&&!isNestedFeature&&!bothMajor&&minCount<productCount*0.07))) continue;
+        if(!isTiny&&!isJointOverlapSliver&&!isDiagonalBraceSplit&&(isNestedFeature||bothMajor||hasStrongWall)) continue;
+        if(!isTiny&&!isJointOverlapSliver&&!formsCleanVolume&&ruinsShape) continue;
+        const cost=meanDark*160+strongRatio*120+(isTiny?0:isJointOverlapSliver?8:45)+(formsCleanVolume?-105:0)+(isWeakConstructionSeam?-85:0)+(coAligned?-55:0)+(isWireframeSplit?-40:0)
+          +(bothMajor?320:0)+(ruinsShape?300:0)+(isNestedFeature?260:0)+(hasStrongWall&&!isJointOverlapSliver?240:0)-(uSol-Math.min(solA,solB))*125-Math.min(30,rec.len*0.2);
         if(cost<bestCost){ bestCost=cost; bestPair=rec; }
       }
       if(!bestPair) break;
@@ -2387,25 +3113,59 @@
       statMinY[keep]=Math.min(statMinY[keep],statMinY[drop]);
       statMaxY[keep]=Math.max(statMaxY[keep],statMaxY[drop]);
       statPerim[keep]=Math.max(1,statPerim[keep]+statPerim[drop]-bestPair.len*2);
+      statExtPerim[keep]+=statExtPerim[drop];
       statCount[drop]=0;
     }
 
-    // 7. 逐个区域追踪简化轮廓并合并先期提取的实心暗色结构件（车轮/底板等），映射回原图坐标
+    // 7. 剔除侧边环状把手/镂空提手围合出的背景透孔（如杯把内侧空白区：同时贴靠杯身与C形外环且落在C形外包络内），再逐个追踪轮廓
+    const finalAdj=buildAdj().edges;
+    const nbrMap=new Map();
+    for(const rec of finalAdj.values()){
+      if(!nbrMap.has(rec.a)) nbrMap.set(rec.a,[]);
+      if(!nbrMap.has(rec.b)) nbrMap.set(rec.b,[]);
+      nbrMap.get(rec.a).push({other:rec.b,len:rec.len});
+      nbrMap.get(rec.b).push({other:rec.a,len:rec.len});
+    }
     const bucketMap=new Map();
+    const darkSumByLb=new Float64Array(numLabels+1);
     for(let i=0;i<n;i++){
       const rawLb=labels[i];
       if(!rawLb) continue;
       const lb=find(rawLb);
+      darkSumByLb[lb]+=Math.max(0,bgLum-avgLum[i]);
       let b=bucketMap.get(lb);
       if(!b){ b={pixels:[],minX:sw,maxX:-1,minY:sh,maxY:-1}; bucketMap.set(lb,b); }
       b.pixels.push(i);
       const x=i%sw,y=(i-x)/sw;
       if(x<b.minX)b.minX=x; if(x>b.maxX)b.maxX=x; if(y<b.minY)b.minY=y; if(y>b.maxY)b.maxY=y;
     }
+    const isLoopThroughHole=(lb,b)=>{
+      const meanDk=darkSumByLb[lb]/Math.max(1,b.pixels.length);
+      if(meanDk>=0.12) return false; // 孔内必须是浅色背景而非着色实心块
+      if(statExtPerim[lb]>statPerim[lb]*0.12) return false;
+      const nbrs=nbrMap.get(lb)||[];
+      if(nbrs.length<2) return false;
+      const boxH={x:b.minX,y:b.minY,width:b.maxX-b.minX+1,height:b.maxY-b.minY+1};
+      let loopNb=null,bodyNb=null;
+      for(const nb of nbrs){
+        const cand=bucketMap.get(nb.other);
+        if(!cand) continue;
+        const boxC={x:cand.minX,y:cand.minY,width:cand.maxX-cand.minX+1,height:cand.maxY-cand.minY+1};
+        const solC=cand.pixels.length/Math.max(1,boxC.width*boxC.height);
+        const extC=statExtPerim[nb.other]/Math.max(1,statPerim[nb.other]);
+        if(solC<0.72&&extC>=0.16&&boxContainment(boxH,boxC)>=0.70){
+          loopNb=nb;
+        }else if(cand.pixels.length>b.pixels.length*1.5){
+          bodyNb=nb;
+        }
+      }
+      return !!(loopNb&&bodyNb&&(loopNb.len+bodyNb.len)>=statPerim[lb]*0.65);
+    };
     const parts=[...solidPartsRaw];
     const cleanTol=Math.max(1.4,tolerance*ds.scale*1.12);
-    for(const b of bucketMap.values()){
+    for(const [lb,b] of bucketMap.entries()){
       if(b.pixels.length<sMinPixels) continue;
+      if(isLoopThroughHole(lb,b)) continue;
       const out=contour(b,sw,sh,cleanTol,sMinArea*0.5,sMinDim);
       if(out) parts.push(out);
     }
@@ -2426,7 +3186,12 @@
         const cw=comp.maxX-comp.minX+1,ch=comp.maxY-comp.minY+1;
         if(Math.max(cw,ch)<minSpan) continue;
         const out=contour(comp,sw,sh,cleanTol,Math.max(24,sMinArea*0.25),Math.max(3,sMinDim*0.5));
-        if(out) parts.push(out);
+        if(!out) continue;
+        // 过滤粗描边外沿残环产生的巨型空心套壳：真实开放细笔迹实心率较高，且不会包住已拆出的多个内部部件
+        if(comp.pixels.length<out.area*0.42) continue;
+        const wrapsExisting=parts.some(existing=>boxContainment(existing.bounds,out.bounds)>=0.72);
+        if(wrapsExisting) continue;
+        parts.push(out);
       }
     }
     return dedupeParts(rescale(parts)).sort((a,b)=>b.area-a.area).slice(0,maxParts);
@@ -2499,6 +3264,7 @@
         const overlapsExisting=existingBoxes.some(({box,points})=>box&&(
           boxIou(cBox,box)>0.08
           || boxOverlapRatio(cBox,box)>=0.15
+          || boxContainment(box,cBox)>=0.65
           || (cCenter&&points&&pointInPolygon(cCenter,points))
         ));
         if(!overlapsExisting){

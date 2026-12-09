@@ -546,6 +546,7 @@
     if(ortho){job.ortho=ortho;job.settings.provider='projection';}
     if(referenceOnly) job.referenceOnly=true;
     if(apilioDelivery)job.settings.delivery='apilio';
+    if(prior?priorSettings.finalRender:options.finalRender)job.settings.finalRender=true;
     if(outpaint)job.settings.outpaint=outpaint;
     if(partSource) Object.assign(job,{partSource,protectedAreas});
     if(scene) job.scene=sceneIds;

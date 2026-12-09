@@ -616,7 +616,7 @@
   }
 
   async function runWorkflow({
-    endpoint,inputBlob,guideBlob,maskBlob,signal,onStatus,build,slot,cancelPending=false,pollInterval=POLL_INTERVAL_MS,onPreview,previewMethod='auto',timeoutMs
+    endpoint,inputBlob,guideBlob,maskBlob,signal,onStatus,onProgress,build,slot,cancelPending=false,pollInterval=POLL_INTERVAL_MS,onPreview,previewMethod='auto',timeoutMs
   }){
     signal?.throwIfAborted();
     const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : GENERATION_TIMEOUT_MS;
@@ -657,7 +657,11 @@
       onStatus?.('正在提交生成任务…');
       generationSignal.throwIfAborted();
       // 在上传完成后再建 WS 预览连接：既能复用上传阶段已探测出的同源代理首选项，也避免上传期占用空闲连接。
-      sampling=openSamplingPreview(base,onPreview,generationSignal,onPreview?(step,total)=>onStatus?.('采样中 '+step+'/'+total+' 步…'):null);
+      const progressCb=(onPreview||onProgress)?(step,total)=>{
+        onProgress?.(step,total);
+        onStatus?.('采样中 '+step+'/'+total+' 步…');
+      }:null;
+      sampling=openSamplingPreview(base,onPreview,generationSignal,progressCb);
       // Let an already submitted live request return its ID so Stop can cancel it.
       const preview=await sampling?.ready();
       const queued=await request(base,'/prompt',cancelPending?deadline:generationSignal,{
@@ -727,7 +731,7 @@
     // 实时滑块上限 95%，不受 1.5 影响；出图链路的影响力可到 1.5，经 endPercent 提前截断。
     const strength=Math.min(1.5,Math.max(0,Number(options.strength)||0));
     const seed=Number.isInteger(options.seed)&&options.seed>=0?options.seed:crypto.getRandomValues(new Uint32Array(1))[0];
-    return runWorkflow({endpoint,inputBlob:input==='text'?null:sourceImage,guideBlob:colorGuideImage,slot,signal,onStatus,
+    return runWorkflow({endpoint,inputBlob:input==='text'?null:sourceImage,guideBlob:colorGuideImage,slot,signal,onStatus,onProgress:options.onProgress,
       cancelPending:true,pollInterval:quality==='live'?180:600,onPreview:quality==='live'?options.onPreview:undefined,
       previewMethod:options.previewMethod||'auto',
       timeoutMs:options.timeoutMs||(quality==='live'?LIVE_TIMEOUT_MS:undefined),
@@ -809,7 +813,7 @@
     // 质量档加步是唯一还能挖的画质余量（Turbo 默认 8 步）；实时帧固定 8 步保响应。
     const steps = Number.isInteger(options.steps) && options.steps >= 4 && options.steps <= 24 ? options.steps : 8;
     return runWorkflow({
-      endpoint, inputBlob: primaryBlob, guideBlob: secondaryBlob, slot, signal, onStatus, pollInterval: options.cancelPending ? 300 : 600,
+      endpoint, inputBlob: primaryBlob, guideBlob: secondaryBlob, slot, signal, onStatus, onProgress: options.onProgress, pollInterval: options.cancelPending ? 300 : 600,
       onPreview: options.onPreview,
       previewMethod: options.previewMethod || 'latent2rgb',
       timeoutMs: options.timeoutMs || (options.cancelPending ? LIVE_TIMEOUT_MS : undefined),
@@ -865,7 +869,7 @@
     return graph;
   }
 
-  async function renderRegion({ endpoint, checkpoint, prompt, negative, denoise, sourceImage, maskImage, guideImage, controlnet, controlStrength, liveTier, slot, signal, onStatus, onPreview, previewMethod, seed }) {
+  async function renderRegion({ endpoint, checkpoint, prompt, negative, denoise, sourceImage, maskImage, guideImage, controlnet, controlStrength, liveTier, slot, signal, onStatus, onProgress, onPreview, previewMethod, seed }) {
     signal?.throwIfAborted();
     if (!checkpoint?.trim() || !prompt?.trim()) throw new Error('请选择基础模型，并说明选区里要改什么。');
     if (!Number.isFinite(denoise) || denoise < .25 || denoise > .95) throw new Error('选区改动强度须在 25% 到 95% 之间。');
@@ -876,7 +880,7 @@
     const control = guideImage && typeof controlnet === 'string' && controlnet.trim() ? controlnet.trim() : '';
     const samplingSeed = Number.isInteger(seed) && seed >= 0 ? seed : crypto.getRandomValues(new Uint32Array(1))[0];
     return runWorkflow({
-      endpoint, inputBlob: sourceImage, maskBlob: maskImage, guideBlob: control ? guideImage : null, slot, signal, onStatus,
+      endpoint, inputBlob: sourceImage, maskBlob: maskImage, guideBlob: control ? guideImage : null, slot, signal, onStatus, onProgress,
       onPreview: liveTier ? onPreview : undefined,
       previewMethod: previewMethod || 'auto',
       cancelPending: true, pollInterval: liveTier?180:600,

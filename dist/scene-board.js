@@ -89,7 +89,10 @@
       ...input,
       backdrop: typeof input.backdrop === 'string' && input.backdrop ? input.backdrop : base.backdrop,
       strength: clamp(Number.isFinite(Number(input.strength)) ? Number(input.strength) : base.strength, .35, .92),
-      blocks: Array.isArray(input.blocks) ? input.blocks.filter(block => block && block.color) : [],
+      blocks: Array.isArray(input.blocks) ? input.blocks.filter(block => block && block.color).map((block, idx) => ({
+        ...block,
+        id: typeof block.id === 'string' && block.id ? block.id : 'block-' + idx
+      })) : [],
       props: Array.isArray(input.props) ? input.props.filter(prop => prop && prop.blobId) : [],
       strokes: Array.isArray(input.strokes) ? input.strokes.map(normalizeStroke).filter(Boolean) : [],
       product: input.product && input.product.blobId ? { ...input.product } : null
@@ -137,6 +140,49 @@
       top: baseY - height,
       right: centerX + width / 2,
       bottom: baseY
+    };
+  }
+
+  // 自由手绘笔迹包围盒与平移/缩放纯函数（支持选择模式下拖动与四角缩放涂抹色块）
+  function strokeBounds(stroke, canvasWidth, canvasHeight) {
+    if (!stroke || !Array.isArray(stroke.points) || !stroke.points.length || !(canvasWidth > 0) || !(canvasHeight > 0)) return null;
+    const pad = Math.max(4, (Number(stroke.size) || .04) * Math.min(canvasWidth, canvasHeight) * 0.5);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of stroke.points) {
+      const px = p.x * canvasWidth, py = p.y * canvasHeight;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    const left = minX - pad, top = minY - pad, right = maxX + pad, bottom = maxY + pad;
+    const width = Math.max(12, right - left), height = Math.max(12, bottom - top);
+    return { left, top, right: left + width, bottom: top + height, width, height, centerX: left + width / 2, centerY: top + height / 2 };
+  }
+
+  function moveStroke(stroke, dxNorm, dyNorm) {
+    if (!stroke || !Array.isArray(stroke.points)) return stroke;
+    return {
+      ...stroke,
+      points: stroke.points.map(p => ({
+        x: clamp(p.x + dxNorm, 0, 1),
+        y: clamp(p.y + dyNorm, 0, 1)
+      }))
+    };
+  }
+
+  function scaleStroke(stroke, scaleX, scaleY, centerXNorm, centerYNorm) {
+    if (!stroke || !Array.isArray(stroke.points) || !stroke.points.length) return stroke;
+    const sx = clamp(Number(scaleX) || 1, .15, 4);
+    const sy = clamp(Number(scaleY) || 1, .15, 4);
+    const sizeScale = Math.sqrt(sx * sy);
+    return {
+      ...stroke,
+      size: clamp((Number(stroke.size) || .04) * sizeScale, .004, .35),
+      points: stroke.points.map(p => ({
+        x: clamp(centerXNorm + (p.x - centerXNorm) * sx, 0, 1),
+        y: clamp(centerYNorm + (p.y - centerYNorm) * sy, 0, 1)
+      }))
     };
   }
 
@@ -272,49 +318,84 @@
   const materialPrompt = id => (materialTags.find(item => item.id === id) || {}).prompt || '';
 
   function scenePrompt(scene, extra = '') {
-    const light = lightingPrompt(scene.lighting);
-    const material = materialPrompt(scene.material);
+    const state = normalizeScene(scene);
+    const light = lightingPrompt(state.lighting);
+    const material = materialPrompt(state.material);
+    const isClayProxy = state.product?.source === 'block' || state.product?.source === 'mold';
+    const finishDirective = isClayProxy
+      ? (material
+        ? 'Transform the gray/white 3D block proxy into a complete, finished, photorealistic manufactured physical product with smooth solid surfaces, crisp bevels and no wireframe seams.'
+        : 'Transform the 3D block proxy into a smooth, clean matte white industrial design clay model with refined bevels, continuous solid surfaces and studio AO shading, eliminating any wireframe lines or faceted paper-craft seams.')
+      : 'Keep its silhouette, proportions and parts exactly as in the reference placement.';
+    const strokeDirective = state.strokes.length
+      ? 'Treat any rough hand-drawn brush strokes and flat color blocks strictly as loose placement and color cues—do NOT trace their crude blob outlines; creatively reimagine them into natural, full, physically realistic real-world objects (e.g. naturally draped fabric, foliage, surfaces) integrated into a rich, complete photographed environment with natural depth, sky/background bokeh, and realistic textures.'
+      : 'Replace flat background color blocks with a rich, deeply detailed, natural real-world photographed environment with realistic textures, atmosphere, and soft cinematic depth of field.';
     return [
-      'A single real physical product placed naturally in this photographed scene.',
-      'Keep its silhouette, proportions and parts exactly as in the reference placement.',
+      'A single real physical product placed naturally in a rich, complete photographed real-world scene.',
+      finishDirective,
+      strokeDirective,
       'Match the scene lighting direction, perspective, contact shadow and colour temperature.',
       light,
       material,
-      String(scene.prompt || '').trim(),
+      String(state.prompt || '').trim(),
       String(extra || '').trim(),
-      'Photorealistic product photography, sharp focus, natural depth of field.'
+      'Editorial commercial product photography, rich natural environment details, realistic depth of field, sharp focus on the product.'
     ].filter(Boolean).join(' ');
   }
 
-  // 负向词要盯住「产品变形」和「多出物体」，这两项是场景化最容易翻车的。
+  // 负向词要盯住「产品变形」「多出物体」与「照描涂鸦笔触」。
   const sceneNegative = 'extra products, duplicate object, second copy of the product, distorted silhouette, ' +
-    'warped shape, melted edges, floating object, missing shadow, wrong scale, deformed parts, display case, box around product, artificial frame, shelving around product, ' +
+    'warped shape, melted edges, floating object, missing shadow, wrong scale, deformed parts, wireframe lines, origami paper model, cracked facets, ' +
+    'literal brush stroke, painted blob shape, crude doodle outline, flat solid color background, display case, box around product, artificial frame, shelving around product, ' +
     'text, watermark, signature, lowres, worst quality, low quality, jpeg artifacts, blurry, clutter';
 
   function sceneQwenPrompt(scene, extra = '') {
     const state = normalizeScene(scene);
     const lightingMap = {
-      studio: '柔和专业影棚自然光，真实细腻的接触阴影',
-      daylight: '明亮自然的户外日光，清晰柔和的投影与真实大气透视',
-      night: '夜晚柔和环境光与温暖实用灯光，层次分明的暗部与轮廓高光',
-      window: '柔和明亮的室内自然窗光，空气感通透，柔和衰减阴影'
+      studio: '柔和专业影棚自然光，真实细腻的接触阴影与层次丰富的漫反射光影',
+      daylight: '明亮自然的户外日光，柔和云层与通透大气光感，清晰自然的投影与景深虚化',
+      night: '夜晚柔和环境光与温暖实用灯光，层次分明的暗部、环境光晕与轮廓高光',
+      window: '柔和明亮的室内自然窗光，空气感通透，细腻光斑与柔和衰减阴影'
     };
     const materialLabel = (materialTags.find(t => t.id === state.material) || {}).label || '';
     const sceneLabel = (sampleScenes.find(s => s.id === state.scene) || {}).label || '';
     const userDesc = [state.prompt, extra].map(t => String(t || '').trim()).filter(Boolean).join('，');
+    const isClayProxy = state.product?.source === 'block' || state.product?.source === 'mold';
+    const strength = clamp(Number.isFinite(Number(state.strength)) ? Number(state.strength) : .68, .35, .92);
+    const envRichness = strength >= 0.75
+      ? '请大胆丰满整个周围环境与景深层次，补充自然远景虚化、真实材质肌理、环境光反射与富有电影感的实景细节，彻底摆脱平涂背景板和粗糙草图感。'
+      : strength <= 0.52
+        ? '在保持大致构图与色调分区的前提下，消除粗糙笔刷边缘与平涂色块感，转化为自然细腻的真实材质与光影。'
+        : '请将平涂背景与粗略草图全面升维为完整、自然、富有景深层次的真实实景摄影环境，补充真实的天空/背景虚化、细腻地面肌理与自然环境细节，绝不要停留在平涂色块或粗糙涂抹的观感。';
     const parts = [
-      '严格以图1的拼贴布局、物体位置、比例、颜色块和手绘彩色笔触为构图与内容参考，生成一张高度真实的照片级实景摄影作品。',
+      '以图1作为场景构图与主色调参考，生成一张高度真实、画面完整、富有氛围感的商业级实景摄影作品（不要机械照搬平涂背景与粗糙手绘边缘）。',
       userDesc ? '场景与环境：' + userDesc + '。' : (sceneLabel ? '场景与环境：' + sceneLabel + '真实实景环境。' : '场景与环境：真实自然的摄影环境。'),
+      envRichness,
       '光照氛围：' + (lightingMap[state.lighting] || lightingMap.studio) + '。'
     ];
-    if (materialLabel) parts.push('主产品表面材质呈现真实的' + materialLabel + '质感。');
+    if (isClayProxy) {
+      if (materialLabel) {
+        parts.push('将图1中的产品体块完整渲染为成品级真实工业产品，主产品表面材质呈现真实的' + materialLabel + '质感，曲面平滑饱满、倒角利落，彻底消除体块拼缝黑线、多边形折面与折纸/线框感。');
+      } else {
+        parts.push('将图1中的产品体块转化为极高精度的工业设计实心哑光纯白油泥白模（White Clay Model）：通体细腻均匀的哑光白/暖白雕塑油泥质感，曲面平滑完整、边缘倒角精致，带自然缝隙环境光遮蔽（AO），彻底消除黑线框、碎面与纸模拼贴感。');
+      }
+    } else if (materialLabel) {
+      parts.push('主产品表面材质呈现真实的' + materialLabel + '质感。');
+    }
     if (state.strokes.length) {
-      parts.push('将图1中手绘的彩色色块、线条与简笔轮廓自然转化为对应颜色与位置的真实物体、织物、地面纹理、人物或环境元素，保留它们的颜色、形态和空间位置。');
+      const hasBack = state.strokes.some(s => !s.erase && s.layer === 'back');
+      const hasFront = state.strokes.some(s => !s.erase && s.layer !== 'back');
+      const layerHint = hasBack && !hasFront
+        ? '图1中的手绘色块位于产品下方/背景层，请让产品完整稳稳摆放在其上方，严禁让毛毯、地面或背景元素遮挡产品主体。'
+        : hasFront && !hasBack
+          ? '严格遵守图1的前后遮挡层级关系：位于产品前方的手绘元素保持在前景，未被遮挡的产品区域保持完整。'
+          : '严格遵守图1的前后遮挡层级关系：垫在产品下方的色块作为承托面/背景不遮挡产品，盖在产品前方的色块位于前景。';
+      parts.push('将图1中的手绘彩色笔触仅作为大致的区域位置与主色调灵感参考——切勿死板照描粗糙的笔刷形状或怪异团块边缘，请将其自然重构为形态舒展、褶皱或结构合乎物理规律的真实物体与环境元素（例如自然铺展垂落的织物毛毯、自然生长的草木纹理或完整真实的道具），与整幅真实环境无缝融为一体。' + layerHint);
     }
     if (state.product || state.props.length) {
-      parts.push('严格锁定图1中所有已摆放产品与素材物体的精确位置、尺寸比例、旋转朝向、轮廓造型与部件结构，不偏移、不缩放、不镜像、不改形，仅将其与地面、背景和新增手绘元素自然融合，补齐真实物理光照、环境反射与贴地接触阴影。');
+      parts.push('严格锁定图1中所有已摆放产品与素材物体的精确位置、尺寸比例、旋转朝向、拍摄视角、轮廓造型与部件结构，不偏移、不缩放、不镜像、不翻转朝向，仅将其与地面、背景和真实环境元素自然融合，补齐真实物理光照、环境反射与贴地接触阴影。');
     }
-    parts.push('真实相机实拍质感，边缘锐利清晰，自然景深，色彩和谐，无拼贴割裂感，无涂鸦笔刷痕迹，无文字水印。');
+    parts.push('真实相机实拍质感，前景背景自然景深虚化，产品边缘锐利清晰，色彩高级和谐，无拼贴割裂感，无涂鸦笔刷痕迹，无文字水印。');
     return parts.join(' ');
   }
 
@@ -715,7 +796,7 @@
 
   window.WuyingSceneBoard = {
     emptyScene, normalizeScene, newProduct, newBlock, newProp, newStroke,
-    productBox, boxRatio,
+    productBox, boxRatio, strokeBounds, moveStroke, scaleStroke,
     whiteBackdropAlpha, dilateMask, invertMask, outlineFromMask,
     lightingPresets, sampleScenes, materialTags,
     lightingPrompt, materialPrompt, scenePrompt, sceneQwenPrompt, sceneNegative,

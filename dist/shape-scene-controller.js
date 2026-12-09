@@ -16,6 +16,16 @@
     };
   }
 
+  // 与 shape-peek.js 保持完全一致的方位角方向：shape-peek 直接使用 +orbit.az，而 block-render.js 内部按 -azimuth 旋转，
+  // 因此传给 block-render.js 的方位角必须取反并归一化到 [0, 360)，确保场景板与实景渲染视角与「体块预览」完全一致。
+  function orbitToRenderAngles(orbit) {
+    const rawAz = Math.round((-(orbit?.az || 0)) * 180 / Math.PI);
+    return {
+      azimuth: ((rawAz % 360) + 360) % 360,
+      elevation: Math.round(((orbit?.el) || 0) * 180 / Math.PI)
+    };
+  }
+
   function createShapeSceneController(deps = {}) {
     const {
       $,
@@ -50,7 +60,7 @@
     let sceneStrengthTimer = 0, scenePendingStrength = null;
     let sceneWheelTimer = 0, scenePendingWheel = null;
     let sceneSamplingToken = 0, sceneLockBaseline = null, ephemeralBlock = null, ephemeralBlockUrl = '';
-    const sceneBrush = { color: '#d64538', size: 38, opacity: .95, layer: 'front' };
+    const sceneBrush = { color: '#d64538', size: 38, opacity: .95, layer: 'back' };
     const sceneItemUrls = new Map();
     const sceneItemPending = new Map();
     const cutoutFallbacks = new Set();
@@ -92,7 +102,22 @@
     function findSceneItem(scene, kind, itemId) {
       if (!scene) return null;
       if (kind === 'product') return scene.product;
+      if (kind === 'block') return (scene.blocks || []).find(b => b.id === itemId) || null;
+      if (kind === 'stroke') return (scene.strokes || []).find(s => s.id === itemId) || null;
       return (scene.props || []).find(p => p.id === itemId) || null;
+    }
+
+    function paintSceneBackdrop(scene, width, height) {
+      const bd = byId('sceneBackdrop');
+      if (!bd || !scene) return;
+      if (bd.width !== width || bd.height !== height) { bd.width = width; bd.height = height; }
+      const context = bd.getContext('2d');
+      context.fillStyle = scene.backdrop;
+      context.fillRect(0, 0, width, height);
+      for (const block of [...(scene.blocks || [])].sort((a, b) => b.y - a.y)) {
+        context.fillStyle = block.color;
+        context.fillRect(block.x * width, block.y * height, block.w * width, block.h * height);
+      }
     }
 
     async function flushScenePendingEdits() {
@@ -128,7 +153,8 @@
       const list = Array.isArray(overrideParts) && overrideParts.length ? overrideParts : parts();
       if (!list.length || !winRef?.WuyingBlockRender?.renderBlockClayBlob) return false;
       try {
-        const deg = orbitToDegrees(getOrbit());
+        const deg = orbitToRenderAngles(getOrbit());
+        const dispDeg = orbitToDegrees(getOrbit());
         const blob = await winRef.WuyingBlockRender.renderBlockClayBlob(list, 640, 640, deg.azimuth, deg.elevation);
         if (!blob) return false;
         if (dragging) {
@@ -155,7 +181,7 @@
         sceneLastRenderedSig = '';
         if (sceneOpen) {
           await paintScene();
-          setSceneStatus('已同步当前体块造型（水平 ' + deg.azimuth + '° / 俯仰 ' + deg.elevation + '°）。');
+          setSceneStatus('已同步当前白模视角（水平 ' + dispDeg.azimuth + '° / 俯仰 ' + dispDeg.elevation + '°）。');
           scheduleSceneShot(140);
         }
         return true;
@@ -164,8 +190,18 @@
       }
     }
 
-    function sceneProductSource() {
+    function sceneProductSource({ preferRendered = false } = {}) {
       const current = asset();
+      if (preferRendered) {
+        if (current?.render?.final?.blobId) return { blobId: current.render.final.blobId, source: 'final' };
+        if (current?.render?.mold?.blobId) return { blobId: current.render.mold.blobId, source: 'mold' };
+        const layers = current?.layers || [];
+        for (let i = layers.length - 1; i >= 0; i -= 1) {
+          if (layers[i]?.visible !== false && layers[i]?.blobId) return { blobId: layers[i].blobId, source: 'layer' };
+        }
+        if (current?.draft?.reference?.blobId) return { blobId: current.draft.reference.blobId, source: 'reference' };
+        return null;
+      }
       if (current?.render?.mold?.blobId) return { blobId: current.render.mold.blobId, source: 'mold' };
       if (current?.render?.final?.blobId) return { blobId: current.render.final.blobId, source: 'final' };
       if (current?.draft?.reference?.blobId) return { blobId: current.draft.reference.blobId, source: 'reference' };
@@ -295,7 +331,7 @@
           ? '画笔模式：直接涂色块/画人物 · 右侧实时生成实景'
           : sceneTool === 'erase'
             ? '橡皮模式：擦除当前层的手绘笔迹'
-            : '选择模式：拖动移动 · 拉四角缩放 · Delete 删除';
+            : '选择模式：可点选并拖动产品、色块或涂抹笔迹 · 拉四角缩放 · Delete 删除';
       }
     }
 
@@ -325,6 +361,8 @@
     async function removeSceneItem(kind, itemId) {
       await writeScene(scene => {
         if (kind === 'product') scene.product = null;
+        else if (kind === 'block') scene.blocks = (scene.blocks || []).filter(b => b.id !== itemId);
+        else if (kind === 'stroke') scene.strokes = (scene.strokes || []).filter(s => s.id !== itemId);
         else scene.props = (scene.props || []).filter(p => p.id !== itemId);
       });
       setSceneSelection(null);
@@ -345,7 +383,42 @@
         const item = findSceneItem(scene, kind, itemId);
         if (!item) return;
         const handle = event.target.closest('.scene-handle');
-        if (handle) {
+        if (kind === 'block') {
+          if (handle) {
+            drag = {
+              mode: 'resize-block', corner: handle.dataset.corner,
+              startX: event.clientX, startY: event.clientY,
+              x: item.x, y: item.y, w: item.w, h: item.h,
+              width: rect.width, height: rect.height
+            };
+          } else {
+            drag = {
+              mode: 'move-block', startX: event.clientX, startY: event.clientY,
+              x: item.x, y: item.y, w: item.w, h: item.h,
+              width: rect.width, height: rect.height
+            };
+          }
+        } else if (kind === 'stroke') {
+          const box = api.strokeBounds ? api.strokeBounds(item, rect.width, rect.height) : null;
+          if (!box) return;
+          if (handle) {
+            const cx = rect.left + box.centerX, cy = rect.top + box.centerY;
+            const startDist = Math.max(12, Math.hypot(event.clientX - cx, event.clientY - cy));
+            drag = {
+              mode: 'resize-stroke', cx, cy, startDist,
+              centerXNorm: box.centerX / Math.max(1, rect.width),
+              centerYNorm: box.centerY / Math.max(1, rect.height),
+              origStroke: structuredClone(item),
+              width: rect.width, height: rect.height
+            };
+          } else {
+            drag = {
+              mode: 'move-stroke', startX: event.clientX, startY: event.clientY,
+              origStroke: structuredClone(item),
+              width: rect.width, height: rect.height
+            };
+          }
+        } else if (handle) {
           const box = api.productBox(item, rect.width, rect.height, img.naturalWidth || 1, img.naturalHeight || 1);
           const cx = rect.left + box.centerX, cy = rect.top + box.baseY - box.height / 2;
           const startDist = Math.max(12, Math.hypot(event.clientX - cx, event.clientY - cy));
@@ -361,6 +434,58 @@
         const scene = sceneOf();
         const item = findSceneItem(scene, kind, itemId);
         if (!item) return;
+        if (drag.mode === 'move-block' || drag.mode === 'resize-block') {
+          const dx = (event.clientX - drag.startX) / Math.max(1, drag.width);
+          const dy = (event.clientY - drag.startY) / Math.max(1, drag.height);
+          let nx = drag.x, ny = drag.y, nw = drag.w, nh = drag.h;
+          if (drag.mode === 'move-block') {
+            nx = Math.min(1 - Math.min(nw, .95), Math.max(-.15, drag.x + dx));
+            ny = Math.min(1 - Math.min(nh, .95), Math.max(-.15, drag.y + dy));
+          } else {
+            const c = drag.corner || 'se';
+            if (c.includes('e')) nw = Math.min(1.2, Math.max(.04, drag.w + dx));
+            if (c.includes('s')) nh = Math.min(1.2, Math.max(.03, drag.h + dy));
+            if (c.includes('w')) {
+              const nextW = Math.min(1.2, Math.max(.04, drag.w - dx));
+              nx = drag.x + (drag.w - nextW);
+              nw = nextW;
+            }
+            if (c.includes('n')) {
+              const nextH = Math.min(1.2, Math.max(.03, drag.h - dy));
+              ny = drag.y + (drag.h - nextH);
+              nh = nextH;
+            }
+          }
+          drag.nextBlock = { x: nx, y: ny, w: nw, h: nh };
+          wrap.style.left = (nx * drag.width) + 'px';
+          wrap.style.top = (ny * drag.height) + 'px';
+          wrap.style.width = (nw * drag.width) + 'px';
+          wrap.style.height = (nh * drag.height) + 'px';
+          const previewScene = { ...scene, blocks: (scene.blocks || []).map(b => b.id === itemId ? { ...b, ...drag.nextBlock } : b) };
+          paintSceneBackdrop(previewScene, drag.width, drag.height);
+          return;
+        }
+        if (drag.mode === 'move-stroke' || drag.mode === 'resize-stroke') {
+          let nextStroke = drag.origStroke;
+          if (drag.mode === 'move-stroke') {
+            const dx = (event.clientX - drag.startX) / Math.max(1, drag.width);
+            const dy = (event.clientY - drag.startY) / Math.max(1, drag.height);
+            nextStroke = api.moveStroke(drag.origStroke, dx, dy);
+          } else {
+            const dist = Math.max(8, Math.hypot(event.clientX - drag.cx, event.clientY - drag.cy));
+            const ratio = Math.min(3.5, Math.max(.2, dist / drag.startDist));
+            nextStroke = api.scaleStroke(drag.origStroke, ratio, ratio, drag.centerXNorm, drag.centerYNorm);
+          }
+          drag.nextStroke = nextStroke;
+          const box = api.strokeBounds(nextStroke, drag.width, drag.height);
+          if (box) {
+            wrap.style.left = box.left + 'px'; wrap.style.top = box.top + 'px';
+            wrap.style.width = box.width + 'px'; wrap.style.height = box.height + 'px';
+          }
+          const previewScene = { ...scene, strokes: (scene.strokes || []).map(s => s.id === itemId ? nextStroke : s) };
+          paintSceneStrokeLayers(previewScene, drag.width, drag.height, null, nextStroke.layer || 'front');
+          return;
+        }
         if (drag.mode === 'resize') {
           const dist = Math.max(8, Math.hypot(event.clientX - drag.cx, event.clientY - drag.cy));
           const nextScale = Math.min(1.4, Math.max(.08, drag.scale * (dist / drag.startDist)));
@@ -381,6 +506,23 @@
         const currentDrag = drag;
         drag = null;
         wrap.dataset.drag = 'false';
+        if (currentDrag.mode === 'move-block' || currentDrag.mode === 'resize-block') {
+          if (!currentDrag.nextBlock) return;
+          await writeScene(scene => {
+            const target = findSceneItem(scene, 'block', itemId);
+            if (target) Object.assign(target, currentDrag.nextBlock);
+          });
+          scheduleSceneShot(220);
+          return;
+        }
+        if (currentDrag.mode === 'move-stroke' || currentDrag.mode === 'resize-stroke') {
+          if (!currentDrag.nextStroke) return;
+          await writeScene(scene => {
+            scene.strokes = (scene.strokes || []).map(s => s.id === itemId ? currentDrag.nextStroke : s);
+          });
+          scheduleSceneShot(220);
+          return;
+        }
         if (currentDrag.mode === 'resize') {
           if (!currentDrag.nextScale) return;
           await writeScene(scene => {
@@ -409,7 +551,7 @@
       wrap.addEventListener('pointercancel', cancelDrag);
       wrap.addEventListener('lostpointercapture', cancelDrag);
       wrap.addEventListener('wheel', event => {
-        if (sceneTool !== 'select') return;
+        if (sceneTool !== 'select' || kind === 'block' || kind === 'stroke') return;
         event.preventDefault();
         const scene = sceneOf();
         const item = findSceneItem(scene, kind, itemId);
@@ -437,11 +579,14 @@
       wrap.dataset.itemKind = kind;
       wrap.dataset.itemId = itemId;
       wrap.dataset.selected = 'false';
-      const img = docRef.createElement('img');
-      if (kind === 'product') img.id = 'sceneProduct';
-      img.alt = kind === 'product' ? '场景中的产品' : '场景素材';
-      img.draggable = false;
-      wrap.append(img);
+      let img = null;
+      if (kind === 'product' || kind === 'prop') {
+        img = docRef.createElement('img');
+        if (kind === 'product') img.id = 'sceneProduct';
+        img.alt = kind === 'product' ? '场景中的产品' : '场景素材';
+        img.draggable = false;
+        wrap.append(img);
+      }
       for (const corner of ['nw', 'ne', 'sw', 'se']) {
         const handle = docRef.createElement('span');
         handle.className = 'scene-handle';
@@ -451,8 +596,8 @@
       const del = docRef.createElement('button');
       del.type = 'button';
       del.className = 'scene-item-del';
-      del.title = '删除对象';
-      del.setAttribute('aria-label', '删除对象');
+      del.title = kind === 'stroke' ? '删除涂抹笔迹' : kind === 'block' ? '删除色块' : '删除对象';
+      del.setAttribute('aria-label', del.title);
       del.textContent = '×';
       del.addEventListener('pointerdown', event => event.stopPropagation());
       del.addEventListener('click', event => {
@@ -460,6 +605,23 @@
         void removeSceneItem(kind, itemId);
       });
       wrap.append(del);
+      if (kind === 'stroke') {
+        const layerBtn = docRef.createElement('button');
+        layerBtn.type = 'button';
+        layerBtn.className = 'scene-item-layer';
+        layerBtn.title = '切换涂抹笔迹与产品的前后层级';
+        layerBtn.addEventListener('pointerdown', event => event.stopPropagation());
+        layerBtn.addEventListener('click', async event => {
+          event.stopPropagation();
+          await writeScene(scene => {
+            const target = findSceneItem(scene, 'stroke', itemId);
+            if (target) target.layer = (target.layer === 'back') ? 'front' : 'back';
+          });
+          await paintScene();
+          scheduleSceneShot(180);
+        });
+        wrap.append(layerBtn);
+      }
       bindSceneItem(wrap, img, kind, itemId);
       return wrap;
     }
@@ -481,27 +643,28 @@
         previewFrame.style.width = width + 'px';
         previewFrame.style.height = height + 'px';
       }
-      const bd = byId('sceneBackdrop');
-      if (bd) {
-        if (bd.width !== width || bd.height !== height) { bd.width = width; bd.height = height; }
-        const context = bd.getContext('2d');
-        context.fillStyle = scene.backdrop;
-        context.fillRect(0, 0, width, height);
-        for (const block of [...scene.blocks].sort((a, b) => b.y - a.y)) {
-          context.fillStyle = block.color;
-          context.fillRect(block.x * width, block.y * height, block.w * width, block.h * height);
-        }
-      }
+      paintSceneBackdrop(scene, width, height);
       paintSceneStrokeLayers(scene, width, height);
       const layer = byId('sceneLayer');
       if (!layer) return;
       const wanted = [];
+      for (const block of scene.blocks || []) {
+        wanted.push({ kind: 'block', id: block.id, item: block, zIndex: 1 });
+      }
+      for (const stroke of scene.strokes || []) {
+        if (stroke.erase) continue;
+        if ((stroke.layer || 'front') === 'back') wanted.push({ kind: 'stroke', id: stroke.id, item: stroke, zIndex: 2 });
+      }
       for (const prop of scene.props || []) {
-        wanted.push({ kind: 'prop', id: prop.id, item: prop, blobId: prop.blobId, cutout: true });
+        wanted.push({ kind: 'prop', id: prop.id, item: prop, blobId: prop.blobId, cutout: true, zIndex: 3 });
       }
       if (scene.product) {
         const imageId = scene.product.cutoutBlobId || scene.product.blobId;
-        wanted.push({ kind: 'product', id: 'product', item: scene.product, blobId: imageId, fallbackBlobId: scene.product.blobId, cutout: !scene.product.cutoutBlobId });
+        wanted.push({ kind: 'product', id: 'product', item: scene.product, blobId: imageId, fallbackBlobId: scene.product.blobId, cutout: !scene.product.cutoutBlobId, zIndex: 3 });
+      }
+      for (const stroke of scene.strokes || []) {
+        if (stroke.erase) continue;
+        if ((stroke.layer || 'front') !== 'back') wanted.push({ kind: 'stroke', id: stroke.id, item: stroke, zIndex: 4 });
       }
       const wantedKeys = new Set(wanted.map(entry => entry.kind + ':' + entry.id));
       for (const child of [...layer.querySelectorAll('.scene-item')]) {
@@ -517,6 +680,34 @@
         if (!wrap) {
           wrap = createSceneItemEl(entry.kind, entry.id);
           layer.append(wrap);
+        }
+        wrap.style.zIndex = String(entry.zIndex || 2);
+        if (entry.kind === 'block') {
+          wrap.style.left = (entry.item.x * width) + 'px';
+          wrap.style.top = (entry.item.y * height) + 'px';
+          wrap.style.width = Math.max(12, entry.item.w * width) + 'px';
+          wrap.style.height = Math.max(10, entry.item.h * height) + 'px';
+          wrap.style.transform = '';
+          const isPicked = !!sceneSelected && sceneSelected.kind === 'block' && sceneSelected.id === entry.id;
+          wrap.dataset.selected = String(isPicked);
+          continue;
+        }
+        if (entry.kind === 'stroke') {
+          const box = api.strokeBounds ? api.strokeBounds(entry.item, width, height) : null;
+          if (!box) continue;
+          wrap.style.left = box.left + 'px';
+          wrap.style.top = box.top + 'px';
+          wrap.style.width = box.width + 'px';
+          wrap.style.height = box.height + 'px';
+          wrap.style.transform = '';
+          const layerBtn = wrap.querySelector('.scene-item-layer');
+          if (layerBtn) {
+            const isBack = (entry.item.layer || 'front') === 'back';
+            layerBtn.textContent = isBack ? '底层 · 置顶' : '顶层 · 置底';
+          }
+          const isPicked = !!sceneSelected && sceneSelected.kind === 'stroke' && sceneSelected.id === entry.id;
+          wrap.dataset.selected = String(isPicked);
+          continue;
         }
         const img = wrap.querySelector('img');
         const cacheKey = entry.blobId + (entry.cutout ? ':cutout' : ':raw');
@@ -622,7 +813,7 @@
         const committed = activeStroke;
         activeStroke = null; lastClient = null; cachedSceneForPaint = null;
         await writeScene(scene => { scene.strokes = [...(scene.strokes || []), committed]; });
-        paintSceneStrokeLayers(sceneOf(), front.width, front.height, null, committed.layer);
+        await paintScene();
         scheduleSceneShot(180);
       };
       front.addEventListener('pointerup', () => void finishStroke());
@@ -638,7 +829,18 @@
       const time = byId('scenePreviewTime');
       if (time) time.textContent = elapsed;
       const progress = byId('scenePreviewProgress');
-      if (progress) progress.hidden = dotState !== 'running';
+      if (progress) {
+        progress.hidden = dotState !== 'running';
+        const m = dotState === 'running' && typeof text === 'string' && text.match(/(\d+)\s*\/\s*(\d+)/);
+        if (m && Number(m[2]) > 0) {
+          const pct = Math.max(6, Math.min(100, Math.round((Number(m[1]) / Number(m[2])) * 100)));
+          if (progress.dataset) progress.dataset.determinate = 'true';
+          if (typeof progress.style?.setProperty === 'function') progress.style.setProperty('--scene-progress', pct + '%');
+        } else {
+          if (progress.dataset) delete progress.dataset.determinate;
+          if (typeof progress.style?.removeProperty === 'function') progress.style.removeProperty('--scene-progress');
+        }
+      }
       const retry = byId('scenePreviewRetry');
       if (retry) retry.hidden = dotState !== 'error';
     }
@@ -1016,10 +1218,15 @@
       else onAfterClose();
     }
 
-    async function placeSceneProduct() {
+    async function placeSceneProduct(mode = 'auto') {
       const api = sceneApi();
       if (!api) return;
-      if (parts().length && winRef?.WuyingBlockRender?.renderBlockClayBlob) {
+      const rendered = sceneProductSource({ preferRendered: true });
+      const hasFinishedRender = rendered && (rendered.source === 'final' || rendered.source === 'mold' || rendered.source === 'layer');
+      const useClayBlock = mode === 'clay'
+        || (mode === 'auto' && !hasFinishedRender && parts().length && winRef?.WuyingBlockRender?.renderBlockClayBlob)
+        || (mode === 'product' && !rendered && parts().length && winRef?.WuyingBlockRender?.renderBlockClayBlob);
+      if (useClayBlock && parts().length && winRef?.WuyingBlockRender?.renderBlockClayBlob) {
         if (!sceneOpen) setOpen(true);
         const ok = await syncSceneBlockFromParts();
         if (ok) {
@@ -1028,7 +1235,7 @@
           return;
         }
       }
-      const source = sceneProductSource();
+      const source = mode === 'product' ? rendered : sceneProductSource();
       if (!source) {
         setSceneStatus('还没有部件造型或白模。你可以先添加部件、直接画笔涂色，或导入素材。', true);
         return;
@@ -1042,7 +1249,7 @@
       setSceneTool('select');
       setSceneSelection({ kind: 'product', id: 'product' });
       await paintScene();
-      const label = source.source === 'mold' ? '白模' : source.source === 'final' ? '效果图' : source.source === 'reference' ? '底图' : '当前图层';
+      const label = source.source === 'mold' ? '白模' : source.source === 'final' ? '成品渲染图' : source.source === 'reference' ? '产品原图' : '当前成品图层';
       setSceneStatus(label + '已放入场景，拖动摆放或拉角缩放。');
       scheduleSceneShot(220);
     }
@@ -1232,9 +1439,9 @@
         if (!sceneOf()?.product && (parts().length || sceneProductSource())) void placeSceneProduct();
         else if (sceneHasContent(sceneOf())) scheduleSceneShot();
       });
-      byId('sceneUseMold')?.addEventListener('click', () => void placeSceneProduct());
-      byId('sceneUseMoldInPanel')?.addEventListener('click', () => void placeSceneProduct());
-      byId('sceneDockProduct')?.addEventListener('click', () => void placeSceneProduct());
+      byId('sceneUseMold')?.addEventListener('click', () => void placeSceneProduct('auto'));
+      byId('sceneUseMoldInPanel')?.addEventListener('click', () => void placeSceneProduct('clay'));
+      byId('sceneDockProduct')?.addEventListener('click', () => void placeSceneProduct('product'));
       byId('sceneEmptyBrush')?.addEventListener('click', () => {
         setSceneTool('brush');
         const empty = byId('sceneEmpty');
@@ -1249,9 +1456,12 @@
         if (file) await importScenePropFile(file);
       });
       const addSceneBlock = async () => {
+        const newId = 'scene-block-' + Date.now().toString(36);
         await writeScene(scene => {
-          scene.blocks.push({ id: 'scene-block-' + Date.now().toString(36), color: sceneBrush.color || '#c9bda8', x: .12, y: .74, w: .76, h: .14 });
+          scene.blocks.push({ id: newId, color: sceneBrush.color || '#c9bda8', x: .12, y: .74, w: .76, h: .14 });
         });
+        setSceneTool('select');
+        setSceneSelection({ kind: 'block', id: newId });
         await paintScene();
         scheduleSceneShot();
       };
@@ -1385,6 +1595,7 @@
 
   createShapeSceneController.create = createShapeSceneController;
   createShapeSceneController.orbitToDegrees = orbitToDegrees;
+  createShapeSceneController.orbitToRenderAngles = orbitToRenderAngles;
   createShapeSceneController.SCENE_SWATCHES = SCENE_SWATCHES;
   createShapeSceneController.SCENE_URL_CACHE_LIMIT = SCENE_URL_CACHE_LIMIT;
 

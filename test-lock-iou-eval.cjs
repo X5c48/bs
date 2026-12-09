@@ -137,6 +137,12 @@ describe('精细微调场景板独立控制器 (dist/shape-scene-controller.js)'
       sceneControllerFactory.orbitToDegrees({ az: Math.PI / 2, el: Math.PI / 6 }),
       { azimuth: 90, elevation: 30 }
     );
+    // orbitToRenderAngles 与 shape-peek 的 +orbit.az 投影方向完全一致（抵消 block-render 内部的 -azimuth 符号）
+    const blockRender = require('./dist/block-render.js');
+    const renderDeg = sceneControllerFactory.orbitToRenderAngles({ az: Math.PI / 6, el: Math.PI / 12 });
+    assert.deepEqual(renderDeg, { azimuth: 330, elevation: 15 });
+    const sig = blockRender.viewSignature(buildLampAsset().draft.parts, renderDeg.azimuth, renderDeg.elevation);
+    assert.ok(sig.frontFaceX > 256, '正 orbit.az 时 block-render 正面偏移方向必须与 shape-peek 一致');
   });
 
   it('支持无头实例化、开闭钩子、工具切换与 dispose 清理', () => {

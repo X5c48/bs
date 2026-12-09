@@ -116,8 +116,8 @@
               <span>自定义颜色</span>
               <input type="color" id="sceneBrushColor" value="#d64538" aria-label="自定义画笔颜色">
               <div class="segmented" role="group" aria-label="绘制层级">
-                <button type="button" data-paint-layer="back" aria-pressed="false" title="画在产品和素材后面（适合地面、地毯、草地）">背景层</button>
-                <button type="button" data-paint-layer="front" aria-pressed="true" title="画在产品和素材前面（适合人物、前景物体）">前景层</button>
+                <button type="button" data-paint-layer="back" aria-pressed="true" title="画在产品和素材后面（适合地面、地毯、草地）">背景层</button>
+                <button type="button" data-paint-layer="front" aria-pressed="false" title="画在产品和素材前面（适合人物、前景物体）">前景层</button>
               </div>
             </div>
             <label class="scene-pop-slider">不透明度 <input type="range" id="sceneBrushOpacity" min="15" max="100" value="95"><output id="sceneBrushOpacityVal">95%</output></label>
@@ -158,7 +158,7 @@
     </section>
     <aside class="shape-properties" aria-label="部件参数与推敲">
         <aside id="shapePeek" class="shape-peek" hidden>
-          <header><b>体块预览</b><small>与画布同步 · 拖拽旋转</small></header>
+          <header><b>体块预览</b><small id="peekAngleReadout">拖拽旋转视角</small><button type="button" class="peek-reset" id="peekResetBtn" title="复位等轴视角">复位</button></header>
           <svg id="peekSvg" role="img" aria-label="三维体块预览"></svg>
         </aside>
         <section class="shape-controls scene-group" id="sceneGroup" aria-labelledby="sceneHeading">

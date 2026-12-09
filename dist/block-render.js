@@ -40,9 +40,13 @@
         const avgD = f.points.reduce((s, pt) => s + pt.d, 0) / Math.max(1, f.points.length);
         rawFaces.push({
           ...f,
+          face: f,
+          orthoPoints: f.points,
           partId: part.id,
+          parentId: part.parentId || '',
           partName: part.name || part.id,
           partIndex,
+          layer: Number(part.depthLayer) || (/内嵌/.test(part.name || '') ? 1 : 0),
           depthLayer: Number(part.depthLayer) || (/内嵌/.test(part.name || '') ? 1 : 0),
           locked: !!part.locked,
           avgD
@@ -62,15 +66,17 @@
     const spanD = Math.max(1e-4, maxD - minD);
     const scale = Math.min(width, height) * 0.40 / radius;
     const oblique = Math.abs(Math.sin(az)) > 0.05 || (Math.abs(el) > 0.05 && Math.abs(el) < 1.45);
-    const fov = radius * 6.5;
+    const fov = radius * 5.8;
 
-    // 画家算法：由远到近（avgD 越大越远）；近深度（<=1.5）时按 depthLayer 由浅到深避免内嵌件与父表面 Z-fighting
-    const faces = rawFaces
-      .sort((a, b) => {
-        const diff = b.avgD - a.avgD;
-        if (Math.abs(diff) <= 1.5 && a.depthLayer !== b.depthLayer) return a.depthLayer - b.depthLayer;
-        return diff;
-      })
+    // 精确平面深度 + 父子层级拓扑排序（与 shape-peek.js 共用求解器，消除偏心内嵌件遮挡错乱与 Z-fighting）
+    const orderedRaw = typeof shapeModel.sortProjectedFaces === 'function'
+      ? shapeModel.sortProjectedFaces(rawFaces, { az, el })
+      : rawFaces.sort((a, b) => {
+          const diff = b.avgD - a.avgD;
+          if (Math.abs(diff) <= 1.5 && a.depthLayer !== b.depthLayer) return a.depthLayer - b.depthLayer;
+          return diff;
+        });
+    const faces = orderedRaw
       .map(f => {
         // depthNorm: 1 = 最近（白），0 = 最远（深灰），对齐 ControlNet Depth 约定
         const depthNorm = clamp(1 - (f.avgD - minD) / spanD, 0, 1);
@@ -89,6 +95,7 @@
           partIndex: f.partIndex,
           locked: f.locked,
           shade: f.shade,
+          smoothWall: !!f.smoothWall,
           avgD: round(f.avgD),
           depthNorm: round(depthNorm, 4),
           regionColor: REGION_PALETTE[f.partIndex % REGION_PALETTE.length],
@@ -202,7 +209,7 @@
     return blob;
   }
 
-  // 渲染透明底 3D 体块灰模（可直接放入 Krea 场景板作为精确视角产品对象，无需二次抠图）
+  // 渲染透明底 3D 雕塑白模（无黑线框，细腻哑光纯白油泥着色，直接放入场景板作精确视角白模对象）
   async function renderBlockClayBlob(parts, width, height, azimuth, elevation) {
     const proj = projectParts(parts, azimuth, elevation, width, height);
     if (!proj.faces.length) return null;
@@ -210,15 +217,18 @@
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     for (const f of proj.faces) {
-      const k = 0.86 + 0.16 * f.depthNorm;
-      const base = 112 + 122 * f.shade * k;
-      const cool = (1 - f.shade) * 12;
-      const r = Math.min(250, Math.max(30, Math.round(base + f.shade * 6)));
-      const g = Math.min(250, Math.max(30, Math.round(base + f.shade * 4)));
-      const b = Math.min(250, Math.max(30, Math.round(base + cool)));
-      ctx.fillStyle = `rgb(${r},${g},${b})`;
-      ctx.strokeStyle = f.id === 'front' ? 'rgba(255,255,255,0.22)' : 'rgba(28,32,42,0.30)';
-      ctx.lineWidth = Math.max(0.8, Math.min(1.6, canvas.width / 460));
+      const isCap = f.id === 'front' || f.id === 'back';
+      const k = (0.88 + 0.14 * f.depthNorm) * (isCap ? 1.03 : 0.96);
+      const base = 172 + 76 * f.shade * k;
+      const cool = (1 - f.shade) * 8;
+      const warm = f.shade * 4;
+      const r = Math.min(252, Math.max(96, Math.round(base + warm)));
+      const g = Math.min(251, Math.max(96, Math.round(base + warm * 0.85)));
+      const b = Math.min(250, Math.max(100, Math.round(base + cool * 0.6)));
+      const fillStr = `rgb(${r},${g},${b})`;
+      ctx.fillStyle = fillStr;
+      ctx.strokeStyle = isCap ? 'rgba(255,255,255,0.34)' : f.smoothWall ? fillStr : 'rgba(110,118,132,0.18)';
+      ctx.lineWidth = Math.max(0.6, Math.min(1.1, canvas.width / 560));
       ctx.lineJoin = 'round';
       drawFacePath(ctx, f.points);
       ctx.fill();

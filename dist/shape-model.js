@@ -102,6 +102,8 @@
     for(const key of fields) part[key]=round(values[key]);
     part.depth=Number.isFinite(values.depth)?round(values.depth):defaultDepth(values);
     part.z=Number.isFinite(values.z)?round(values.z):0;
+    if(Number.isFinite(values.depthLayer)) part.depthLayer=values.depthLayer;
+    if(typeof values.parentId==='string'&&values.parentId) part.parentId=values.parentId;
     if(shape==='polygon') part.points=clone(values.points);
     return validate(part,size);
   }
@@ -125,6 +127,11 @@
       const nodes=simplified.map(point=>({point,in:point,out:point}));
       const check=rules.inspect({closed:true,nodes});
       if(check.ok){ accepted=simplified; break; }
+    }
+    // 兜底：若矢量化产出的闭合多边形本身已合法且节点数 <= 90，直接采纳，防止二次简化引发自交导致有效部件被静默丢弃
+    if(!accepted&&points.length>=3&&points.length<=90){
+      const rawNodes=points.map(point=>({point,in:point,out:point}));
+      if(rules.inspect({closed:true,nodes:rawNodes}).ok) accepted=points;
     }
     if(!accepted) throw reject();
     const points2=accepted;
@@ -681,20 +688,41 @@
     const fillL=[0.64,-0.22,-0.73];
     const bounceL=[0,0.85,-0.52];
     const halfV=[-0.23,-0.38,-0.89];
-    const faceOf=(id,normal,points3)=>{
+    const faceOf=(id,normal,points3,extra={})=>{
       const projected=points3.map(([x,y,z])=>project(x,y,z));
-      return {id,normal:rotateNormal(normal[0],normal[1],normal[2]),
-        depth:projected.reduce((sum,p)=>sum+p.d,0)/projected.length,points:projected};
+      const rotN=rotateNormal(normal[0],normal[1],normal[2]);
+      const p0=projected[0];
+      const planeC=rotN.x*p0.x+rotN.y*p0.y+rotN.z*p0.d;
+      let minD=Infinity,maxD=-Infinity;
+      for(const p of projected){ if(p.d<minD)minD=p.d; if(p.d>maxD)maxD=p.d; }
+      return {id,normal:rotN,planeC,minD,maxD,
+        depth:projected.reduce((sum,p)=>sum+p.d,0)/projected.length,points:projected,...extra};
     };
     const faces=[
       faceOf('front',[0,0,-1],ring.map(p=>[p.x,p.y,part.z-half])),
       faceOf('back',[0,0,1],ring.map(p=>[p.x,p.y,part.z+half]))
     ];
+    const edgeNormals=ring.map((a,i)=>{
+      const b=ring[(i+1)%ring.length];
+      const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy)||1;
+      return [dy/len,-dx/len];
+    });
+    const wallRotNormals=edgeNormals.map(n=>rotateNormal(n[0],n[1],0));
     for(let i=0;i<ring.length;i++){
       const a=ring[i],b=ring[(i+1)%ring.length];
-      const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy)||1;
-      faces.push(faceOf('wall-'+i,[dy/len,-dx/len,0],
-        [[a.x,a.y,part.z-half],[b.x,b.y,part.z-half],[b.x,b.y,part.z+half],[a.x,a.y,part.z+half]]));
+      const nCur=edgeNormals[i];
+      const iPrev=(i-1+ring.length)%ring.length;
+      const iNext=(i+1)%ring.length;
+      const nPrev=edgeNormals[iPrev];
+      const nNext=edgeNormals[iNext];
+      const dotPrev=nCur[0]*nPrev[0]+nCur[1]*nPrev[1];
+      const dotNext=nCur[0]*nNext[0]+nCur[1]*nNext[1];
+      // 平滑曲面侧壁（相邻边法线夹角 < 35°）隐藏竖向分片线；仅当两侧壁均可见且夹角 >= 35° 时绘制内部结构竖脊折线
+      const smoothWall=dotPrev>0.82&&dotNext>0.82;
+      const creasePrev=dotPrev<=0.82&&wallRotNormals[iPrev].z<0;
+      faces.push(faceOf('wall-'+i,[nCur[0],nCur[1],0],
+        [[a.x,a.y,part.z-half],[b.x,b.y,part.z-half],[b.x,b.y,part.z+half],[a.x,a.y,part.z+half]],
+        {smoothWall,creasePrev}));
     }
     return faces
       .filter(face=>face.normal.z<0) // 法线朝向相机（观察系 z 分量为负）才可见
@@ -703,9 +731,14 @@
         const key=Math.max(0,nx*keyL[0]+ny*keyL[1]+nz*keyL[2]);
         const fill=Math.max(0,nx*fillL[0]+ny*fillL[1]+nz*fillL[2]);
         const bounce=Math.max(0,nx*bounceL[0]+ny*bounceL[1]+nz*bounceL[2]);
-        const spec=Math.pow(Math.max(0,nx*halfV[0]+ny*halfV[1]+nz*halfV[2]),14)*0.18;
-        const shade=Math.min(1,Math.max(0.28,0.28+0.54*key+0.14*fill+0.07*bounce+spec));
-        return {id:face.id,points:face.points,shade,spec,depth:face.depth,normal:face.normal};
+        const rim=Math.pow(Math.max(0,1-Math.abs(nz)),2.2)*0.07;
+        const spec=Math.pow(Math.max(0,nx*halfV[0]+ny*halfV[1]+nz*halfV[2]),14)*0.20;
+        const shade=Math.min(1,Math.max(0.30,0.30+0.52*key+0.13*fill+0.07*bounce+rim+spec));
+        return {
+          id:face.id,points:face.points,shade,spec,depth:face.depth,
+          minD:face.minD,maxD:face.maxD,planeC:face.planeC,normal:face.normal,
+          smoothWall:!!face.smoothWall,creasePrev:!!face.creasePrev
+        };
       })
       .sort((a,b)=>b.depth-a.depth);
   }
@@ -714,6 +747,155 @@
     const ca=Math.cos(az),sa=Math.sin(az),ce=Math.cos(el),se=Math.sin(el);
     const z1=part.x*sa+part.z*ca;
     return part.y*se+z1*ce;
+  }
+
+  // 精确平面深度 + 父子层级拓扑面片排序（远 → 近）：
+  // 解决质心均值深度在斜视角下把偏心内嵌部件（按键、旋钮、侧窗）错误藏到宽大父盖面背后的问题，
+  // 同时消除相邻接触/重叠部件旋转时的前后穿插与 Z-fighting。
+  function sortProjectedFaces(items,orbit={}){
+    const n=items.length;
+    if(n<=1) return items.slice();
+    const az=orbit.az||0,el=orbit.el||0;
+    const frontFacing=Math.cos(az)*Math.cos(el);
+    const meta=items.map((item,idx)=>{
+      const pts=item.orthoPoints||item.face.points;
+      let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
+      let minD=Infinity,maxD=-Infinity;
+      for(const p of pts){
+        if(p.x<minX)minX=p.x; if(p.x>maxX)maxX=p.x;
+        if(p.y<minY)minY=p.y; if(p.y>maxY)maxY=p.y;
+        if(p.d<minD)minD=p.d; if(p.d>maxD)maxD=p.d;
+      }
+      const f=item.face;
+      const normal=f.normal||{x:0,y:0,z:-1};
+      const planeC=Number.isFinite(f.planeC)
+        ? f.planeC
+        : (pts.length?normal.x*pts[0].x+normal.y*pts[0].y+normal.z*pts[0].d:0);
+      return {
+        idx,item,minX,maxX,minY,maxY,
+        area:Math.max(1,(maxX-minX)*(maxY-minY)),
+        minD:Number.isFinite(f.minD)?f.minD:minD,
+        maxD:Number.isFinite(f.maxD)?f.maxD:maxD,
+        depth:Number.isFinite(f.depth)?f.depth:(minD+maxD)*0.5,
+        normal,planeC,
+        layer:Number(item.layer)||0,
+        partId:item.partId||item.part?.id||'',
+        parentId:item.parentId||item.part?.parentId||'',
+        faceId:f.id||''
+      };
+    });
+
+    const evalPlaneD=(m,x,y)=>{
+      if(Math.abs(m.normal.z)<0.06) return m.depth;
+      const d=(m.planeC-m.normal.x*x-m.normal.y*y)/m.normal.z;
+      return Math.max(m.minD,Math.min(m.maxD,d));
+    };
+    const ptInPoly2d=(x,y,pts)=>{
+      if(!pts||pts.length<3) return false;
+      let inside=false;
+      for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+        const xi=pts[i].x,yi=pts[i].y,xj=pts[j].x,yj=pts[j].y;
+        if(((yi>y)!==(yj>y))&&(x<(xj-xi)*(y-yi)/((yj-yi)||1e-9)+xi)) inside=!inside;
+      }
+      return inside;
+    };
+    // 寻找同时落在两面片 2D 投影多边形严格内部的真实交叠采样点（消除斜方体相邻面 AABB 重叠但面片不交叠时的误判）
+    const findOverlapPoint=(a,b)=>{
+      const pA=a.pts,pB=b.pts;
+      if(ptInPoly2d(b.cx,b.cy,pA)) return {x:b.cx,y:b.cy};
+      if(ptInPoly2d(a.cx,a.cy,pB)) return {x:a.cx,y:a.cy};
+      const stepB=Math.max(1,Math.floor(pB.length/12));
+      for(let k=0;k<pB.length;k+=stepB){
+        const sx=pB[k].x*0.88+b.cx*0.12,sy=pB[k].y*0.88+b.cy*0.12;
+        if(ptInPoly2d(sx,sy,pA)) return {x:sx,y:sy};
+      }
+      const stepA=Math.max(1,Math.floor(pA.length/12));
+      for(let k=0;k<pA.length;k+=stepA){
+        const sx=pA[k].x*0.88+a.cx*0.12,sy=pA[k].y*0.88+a.cy*0.12;
+        if(ptInPoly2d(sx,sy,pB)) return {x:sx,y:sy};
+      }
+      return null;
+    };
+    for(const m of meta){
+      const pts=m.item.orthoPoints||m.item.face.points;
+      m.pts=pts;
+      let sx=0,sy=0;
+      for(const p of pts){ sx+=p.x; sy+=p.y; }
+      m.cx=pts.length?sx/pts.length:(m.minX+m.maxX)*0.5;
+      m.cy=pts.length?sy/pts.length:(m.minY+m.maxY)*0.5;
+    }
+
+    const after=Array.from({length:n},()=>[]);
+    const inDeg=new Int32Array(n);
+    const addEdge=(beforeIdx,afterIdx)=>{
+      after[beforeIdx].push(afterIdx);
+      inDeg[afterIdx]++;
+    };
+
+    for(let i=0;i<n;i++){
+      const a=meta[i];
+      for(let j=i+1;j<n;j++){
+        const b=meta[j];
+        // 2D 正交包围盒无交叠则不构成视觉遮挡约束
+        const ox0=Math.max(a.minX,b.minX),ox1=Math.min(a.maxX,b.maxX);
+        const oy0=Math.max(a.minY,b.minY),oy1=Math.min(a.maxY,b.maxY);
+        if(ox1<=ox0+0.2||oy1<=oy0+0.2) continue;
+
+        // 1) 父子内嵌层级优先：正面朝向相机时，父体前盖面永远在子件所有可见面之前绘制
+        if(a.partId!==b.partId){
+          const bChildOfA=(b.parentId&&b.parentId===a.partId)||(b.layer>a.layer&&((ox1-ox0)*(oy1-oy0))/b.area>=0.62);
+          const aChildOfB=(a.parentId&&a.parentId===b.partId)||(a.layer>b.layer&&((ox1-ox0)*(oy1-oy0))/a.area>=0.62);
+          if(bChildOfA){
+            if(frontFacing>0.05&&a.faceId==='front'){ addEdge(i,j); continue; }
+            if(frontFacing<-0.05&&a.faceId==='back'){ addEdge(j,i); continue; }
+          }else if(aChildOfB){
+            if(frontFacing>0.05&&b.faceId==='front'){ addEdge(j,i); continue; }
+            if(frontFacing<-0.05&&b.faceId==='back'){ addEdge(i,j); continue; }
+          }
+        }
+
+        // 2) 仅当两面片 2D 投影内部真实交叠时，在交叠点处求精确平面深度（d 越大离相机越远）
+        const hit=findOverlapPoint(a,b);
+        if(!hit) continue;
+        const dA=evalPlaneD(a,hit.x,hit.y);
+        const dB=evalPlaneD(b,hit.x,hit.y);
+        const diff=dA-dB;
+        if(diff>0.35){ addEdge(i,j); }
+        else if(diff<-0.35){ addEdge(j,i); }
+        else if(a.layer!==b.layer){
+          if(frontFacing>=-0.05){
+            if(a.layer<b.layer) addEdge(i,j); else addEdge(j,i);
+          }else{
+            if(a.layer>b.layer) addEdge(i,j); else addEdge(j,i);
+          }
+        }
+      }
+    }
+
+    // Kahn 拓扑排序：无前置依赖的候选里始终先画最远（depth 最大、同深度 layer 较小）的面；遇极少数交叉环按最远深度破环
+    const placed=new Uint8Array(n);
+    const out=[];
+    for(let step=0;step<n;step++){
+      let best=-1;
+      for(let i=0;i<n;i++){
+        if(placed[i]||inDeg[i]>0) continue;
+        if(best<0||meta[i].depth>meta[best].depth+1e-6||(Math.abs(meta[i].depth-meta[best].depth)<=1e-6&&meta[i].layer<meta[best].layer)){
+          best=i;
+        }
+      }
+      if(best<0){
+        for(let i=0;i<n;i++){
+          if(placed[i]) continue;
+          if(best<0||meta[i].depth>meta[best].depth+1e-6||(Math.abs(meta[i].depth-meta[best].depth)<=1e-6&&meta[i].layer<meta[best].layer)){
+            best=i;
+          }
+        }
+      }
+      placed[best]=1;
+      out.push(meta[best].item);
+      for(const nxt of after[best]) inDeg[nxt]--;
+    }
+    return out;
   }
 
   // 复杂造型 3D 体积比例与空间装配求解器：
@@ -776,6 +958,19 @@
       result[i].depthLayer=0;
     }
 
+    // 2.5 部分重叠部件（如叠压在车身下沿的车轮、突出机身上沿的镜头筒）做温和前移错层，彻底消除共面 Z-fighting
+    for(let i=0;i<result.length;i++){
+      const m=metaOf(i);
+      if((m.depthLayer||0)>0) continue;
+      const ovIdx=typeof m.overlapParentIndex==='number'?m.overlapParentIndex:-1;
+      if(ovIdx>=0&&ovIdx<result.length&&ovIdx!==i){
+        const parent=result[ovIdx];
+        const stepOut=clamp(round(Math.min(result[i].depth*0.24,parent.depth*0.18)),4,16);
+        result[i].z=round(parent.z-stepOut);
+        result[i].parentId=parent.id;
+      }
+    }
+
     // 3. 对称配对件强制同步厚度与 Z 深度
     for(let i=0;i<result.length;i++){
       const m=metaOf(i);
@@ -820,7 +1015,7 @@
   }
 
   return {labels,shapeNames,caption,polygon,createPart,tracePart,updatePart,removePart,variants,diff,editRegion,snapshot,moveNode,editNode,nearestSegment,outline,world,
-    needsNormalize,normalizeParts,outlineBounds,sideRect,topRect,depthSpan,blockFaces,blockDepth,defaultDepth,harmonizeStructure,
+    needsNormalize,normalizeParts,outlineBounds,sideRect,topRect,depthSpan,blockFaces,blockDepth,sortProjectedFaces,defaultDepth,harmonizeStructure,
     regularize,describeOutline,measureOutline,suggestShape,standardPoints};
 });
 

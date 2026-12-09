@@ -262,10 +262,29 @@
 
   // ── 三维体块预览小窗：投影与油泥着色在 shape-peek.js，这里只管取数与交互 ──
   const peekSvg=$('peekSvg');
+  let peekRefCache={blobId:'',url:''};
   function renderPeek(){
     const list=parts().map(part=>gesture?.kind==='move-multi'&&gesture.movedMap?.has(part.id)?gesture.movedMap.get(part.id):gesture?.part?.id===part.id?gesture.part:part);
     $('shapePeek').hidden=!list.length;
-    window.WuyingShapePeek.render(peekSvg,list,{model,orbit,isSelected,svg});
+    const current=asset();
+    const refBlobId=current?.render?.final?.blobId||current?.render?.mold?.blobId||current?.draft?.reference?.blobId||'';
+    if(refBlobId&&peekRefCache.blobId!==refBlobId){
+      peekRefCache={blobId:refBlobId,url:''};
+      void cachedUrl(refBlobId).then(url=>{
+        if(url&&peekRefCache.blobId===refBlobId){ peekRefCache.url=url; renderPeek(); }
+      });
+    }else if(!refBlobId){
+      peekRefCache={blobId:'',url:''};
+    }
+    const refSize=current?{width:current.width||1024,height:current.height||768}:null;
+    window.WuyingShapePeek.render(peekSvg,list,{model,orbit,isSelected,svg,refUrl:peekRefCache.url,refSize});
+    const readout=$('peekAngleReadout');
+    if(readout){
+      const azDeg=Math.round((-orbit.az*180/Math.PI)%360);
+      const sAz=azDeg>180?azDeg-360:azDeg<-180?azDeg+360:azDeg;
+      const elDeg=Math.round(orbit.el*180/Math.PI);
+      readout.textContent='水平 '+(sAz>0?'+'+sAz:sAz)+'° · 俯仰 '+(elDeg>0?'+'+elDeg:elDeg)+'°';
+    }
   }
   peekSvg.onpointerdown=event=>{
     if(event.button!==0) return;
@@ -293,10 +312,13 @@
     if(drag?.moved&&sceneCtrl?.isOpen()&&parts().length) void sceneCtrl.syncFromParts();
   };
   peekSvg.onpointercancel=()=>{peekDrag=null;};
-  peekSvg.ondblclick=()=>{
+  function resetPeekOrbit(){
     orbit.az=0.5; orbit.el=0.38;
     renderPeek();
-  };
+    if(sceneCtrl?.isOpen()&&parts().length) void sceneCtrl.syncFromParts();
+  }
+  peekSvg.ondblclick=resetPeekOrbit;
+  if($('peekResetBtn')) $('peekResetBtn').onclick=resetPeekOrbit;
 
   function updateButtons(){
     const part=active(), picked=selectedParts(), unlockedPicked=picked.filter(p=>!p.locked);
@@ -699,6 +721,7 @@
         return {
           ...lay,
           parentIndex:remap(lay.parentIndex),
+          overlapParentIndex:remap(lay.overlapParentIndex),
           attachTo:remap(lay.attachTo),
           symmetricPair:remap(lay.symmetricPair)
         };
@@ -1227,9 +1250,12 @@
         if(!target?.flow) return;
         const next={...target.flow,stage};
         next.stages={...(target.flow.stages||{})};
-        // 冻结快照：离开微调时把当前结构修订号存档，三视图/渲染以它判定过期
+        // 冻结快照：离开微调时把当前结构修订号存档，三视图/渲染以它判定过期，并同步当前三维观察视角至渲染球
         if(stage!=='sketch'&&target.draft?.revision){
           stageBook.capture(next,'refine',{revision:target.draft.revision});
+          const azNorm=((Math.round(-orbit.az*180/Math.PI)%360)+360)%360;
+          const elNorm=Math.max(-85,Math.min(85,Math.round(orbit.el*180/Math.PI)));
+          target.render={...(target.render||{}),camera:{azimuth:azNorm,elevation:elNorm}};
         }
         target.flow=next;
         target.updatedAt=Date.now();

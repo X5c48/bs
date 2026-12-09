@@ -94,4 +94,41 @@ describe('体块预览小窗渲染 (dist/shape-peek.js)', () => {
     assert.ok(js.includes('window.WuyingShapePeek.render('));
     assert.ok(!js.includes('function shadeClay') && !js.includes('peekStudioBg'));
   });
+
+  it('传入 refUrl 与 refSize 时将产品细节图按仿射矩阵投影贴附到三维正面盖面', () => {
+    const root = fakeNode('svg');
+    peek.render(root, lampParts(), deps({ refUrl: 'blob:test-ref', refSize: { width: 1000, height: 800 } }));
+    const groups = root.children.filter(n => n.tag === 'g');
+    assert.ok(groups.length >= 1, '正面可见时应生成裁切贴图组');
+    const img = groups[0].children[0];
+    assert.equal(img.tag, 'image');
+    assert.equal(img.attrs.href, 'blob:test-ref');
+    assert.match(img.attrs.transform, /^matrix\(/);
+  });
+
+  it('偏心内嵌部件在左右斜视角旋转下均稳定浮于父表面之上，平滑曲面隐藏竖向分片线并生成光泽/倒角高光', () => {
+    const body = shapeModel.createPart('body', 'rectangle', '主体', { x: 500, y: 400, width: 500, height: 240, angle: 0 }, size);
+    const rightKnob = shapeModel.createPart('rknob', 'ellipse', '右侧内嵌旋钮', { x: 670, y: 400, width: 64, height: 64, angle: 0 }, size);
+    const leftScreen = shapeModel.createPart('lscr', 'ellipse', '左侧内嵌屏', { x: 330, y: 400, width: 80, height: 80, angle: 0 }, size);
+    const assembled = shapeModel.harmonizeStructure([body, rightKnob, leftScreen], [
+      { role: 'body', proportionClass: 'body', depthLayer: 0, parentIndex: -1 },
+      { role: 'inset', proportionClass: 'inset', depthLayer: 1, parentIndex: 0 },
+      { role: 'inset', proportionClass: 'inset', depthLayer: 1, parentIndex: 0 }
+    ], size);
+    for (const [az, el] of [[0.5, 0.42], [-0.5, 0.42], [0.85, 0.35], [-0.85, 0.35]]) {
+      const geo = peek.layout(assembled, shapeModel, { az, el });
+      const iBody = geo.faces.findIndex(f => f.part.id === 'body' && f.face.id === 'front');
+      const iRight = geo.faces.findIndex(f => f.part.id === 'rknob' && f.face.id === 'front');
+      const iLeft = geo.faces.findIndex(f => f.part.id === 'lscr' && f.face.id === 'front');
+      assert.ok(iBody >= 0 && iRight > iBody && iLeft > iBody,
+        `az=${az} el=${el} 偏心内嵌件必须全部绘制在父盖面之后: body=${iBody}, r=${iRight}, l=${iLeft}`);
+    }
+    const root = fakeNode('svg');
+    peek.render(root, assembled, deps());
+    const smoothWalls = root.children.filter(n => n.tag === 'polygon' && n.dataset.partId === 'rknob' && n.attrs.stroke === n.attrs.fill);
+    assert.ok(smoothWalls.length > 0, '圆形侧壁应使用同色描边平滑衔接，不产生竖向条纹');
+    const paths = root.children.filter(n => n.tag === 'path');
+    assert.ok(paths.some(p => p.attrs.fill === 'url(#peekCapSheen)'), '盖面应叠加柔光箱渐变光泽');
+    assert.ok(paths.some(p => p.attrs.stroke && p.attrs.stroke.includes('255,255,255')), '盖面应生成受光侧倒角高光');
+  });
 });

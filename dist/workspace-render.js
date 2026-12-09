@@ -1279,6 +1279,7 @@
       const composed = await board.compose(state, { width, height }, resolve, { exactMasks: false, masks: false });
       signal?.throwIfAborted();
       const prompt = board.sceneQwenPrompt ? board.sceneQwenPrompt(state, options.prompt) : board.scenePrompt(state, options.prompt);
+      const qwenCfg = Math.round(clamp(2.6 - (state.strength - 0.5) * 1.1, 1.8, 2.8) * 10) / 10;
       onStatus?.(liveTier ? 'Qwen 实时合成实景…' : 'Qwen 正在渲染高清实景…');
       const result = await window.WuyingComfy.renderQwen({
         endpoint,
@@ -1290,7 +1291,7 @@
         width,
         height,
         steps: Number(liveCfg.steps) || 10,
-        cfg: 2.5,
+        cfg: qwenCfg,
         seed: samplingSeed,
         slot: slot || 'krea-scene',
         cancelPending: !!liveTier,
@@ -1684,7 +1685,7 @@
     const prompt = (plan
       ? [planStyleLead, String(options.prompt || '').trim(), plan.directive, ...refPrompts, intent]
       : [String(options.prompt || '').trim(), ...refPrompts, intent]).filter(Boolean).join(' ');
-    const shared = { endpoint, checkpoint, prompt, seed, slot, signal, onStatus };
+    const shared = { endpoint, checkpoint, prompt, seed, slot, signal, onStatus, ...(typeof options.onProgress === 'function' ? { onProgress: options.onProgress } : {}) };
     signal?.throwIfAborted();
 
     // 结构锁定视角：请求带了按造型数据投影的结构线稿时，几何与机位一律以它为准；如有锁定部件材质冻结则一并注入。

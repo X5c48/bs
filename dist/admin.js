@@ -29,7 +29,9 @@
     }
   }
   tabs.forEach(tab=>tab.onclick=()=>choosePanel(tab.dataset.panel));
-  const video=window.WuyingVideo, savedVideo=video.comfyConfig();
+  const video=window.WuyingVideo, savedVideo=video?.comfyConfig();
+  if($('videoWorkflowForm')) $('videoWorkflowForm').hidden=!video;
+  if(video){
   $('videoComfyEndpoint').value=savedVideo?.endpoint||flow.modelPrefs().endpoint||'http://127.0.0.1:8188';
   const workflowInput=$('videoWorkflowJson');
   let presetSource=null;
@@ -60,6 +62,7 @@
       status('videoWorkflowStatus','已更新本机视频设置。');
     }catch(error){status('videoWorkflowStatus',error.message,true);}
   };
+  }
 
   function drawProfiles(){
     const active=flow.modelPrefs();

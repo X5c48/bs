@@ -686,7 +686,7 @@
     const job=doc.jobs[asset.jobId];
     const source=doc.assets[job?.sourceId], tail=doc.assets[job?.lastId];
     const duration=asset.duration??job?.actualDuration;
-    body.append(player,el('p',[videoFlow.providers[job?.provider],
+    body.append(player,el('p',[videoFlow?.providers?.[job?.provider]||job?.provider,
       duration&&new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2}).format(duration)+' 秒',
       job?.sourceName&&'源方案 · '+job.sourceName,job?.lastName&&'尾帧 · '+job.lastName].filter(Boolean).join(' · '),'wb-panel-copy'),
       button('导出视频',()=>download(asset),'wb-primary'));
@@ -1056,6 +1056,7 @@
   let videoRun;
 
   function syncVideo() {
+    if(!videoFlow) return;
     const caps=videoFlow.capabilities(videoProvider.value), oldMode=videoMode.value;
     videoMode.replaceChildren(...caps.modes.map(mode=>new Option(videoFlow.modeLabels[mode],mode)));
     if(caps.modes.includes(oldMode))videoMode.value=oldMode;
@@ -1099,7 +1100,7 @@
   }
 
   function openVideo(asset) {
-    if(!doc)return;
+    if(!doc||!videoFlow)return;
     const current=videoProvider.value;
     videoProvider.replaceChildren(...Object.entries(videoFlow.providers).map(([key,label])=>new Option(label,key)));
     videoProvider.value=current||(videoFlow.comfyConfig()?'comfy':'runninghub');
@@ -1122,7 +1123,7 @@
   }
 
   async function generateVideo(options){
-    if(videoRun)return;
+    if(videoRun||!videoFlow)return;
     const controller=new AbortController();
     videoRun=controller;
     syncVideo();videoHistory();

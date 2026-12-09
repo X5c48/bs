@@ -7,8 +7,6 @@ const { BlockList } = require('node:net');
 const { randomUUID } = require('node:crypto');
 const { mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs');
 const { dirname, join } = require('node:path');
-const { createConceptApi } = require('./concept-api.cjs');
-const { createRunningHub } = require('./runninghub.cjs');
 const { createImageProfiles } = require('./image-profiles.cjs');
 
 const port = 8882;
@@ -222,18 +220,8 @@ function dataImage(value){
   return {bytes,type:imageType(bytes)};
 }
 
-function createImageServer({profileFile,profilesFile,env={},runningHubOrigin,runningHubPollMs}={}){
+function createImageServer({profileFile,profilesFile,env={}}={}){
   const profiles=createImageProfiles({file:profilesFile,ApiError,publicProfile,keyValue});
-  const concept=createConceptApi({ApiError,readBytes,safeBase,upstream});
-  const hub=createRunningHub({ApiError,decodeImage:dataImage,env,origin:runningHubOrigin,pollMs:runningHubPollMs,
-    downloadImage:async(url,signal)=>{
-      const bytes=runningHubOrigin&&url.startsWith(runningHubOrigin)
-        ?Buffer.from(await (await fetch(url,{signal})).arrayBuffer()):await downloadImage(url,signal);
-      const type=imageType(bytes);
-      if(!type)throw new ApiError(502,'RunningHub 返回的结果不是 PNG、JPEG 或 WebP 图片。');
-      return {bytes,type};
-    }});
-  let hubRunning=false;
   let profile={baseUrl:'',model:'',size:'',edit:true,imageField:'image[]'};
   let key='',revision=randomUUID(),running=false;
   try{ if(profileFile)profile=publicProfile(JSON.parse(readFileSync(profileFile,'utf8'))); }catch{}
@@ -294,56 +282,15 @@ function createImageServer({profileFile,profilesFile,env={},runningHubOrigin,run
         return;
       }
       if(req.method==='GET'&&route==='/api/config')return json(res,200,state());
-      if(req.method==='GET'&&route==='/api/concept/config')return json(res,200,concept.config());
-      if(req.method==='GET'&&route==='/api/runninghub/config')return json(res,200,hub.config());
       if(req.method==='GET'&&route==='/api/image-profiles'){
         const list=profiles.list();
         if(profile.baseUrl) list.unshift(describeDefault());
         return json(res,200,{profiles:list});
       }
       const profileRoutes=['/api/image-profiles','/api/image-profiles/test','/api/image-profiles/render'];
-      const videoRoute=['/api/runninghub/video/start','/api/runninghub/video/status','/api/runninghub/video/download'].includes(route);
-      const hubRoutes=['/api/runninghub/config','/api/runninghub/test','/api/runninghub/render'];
-      if(req.method!=='POST'||!videoRoute&&![...hubRoutes,...profileRoutes,'/api/config','/api/test','/api/render','/api/concept/config','/api/concept-suggestions'].includes(route))return json(res,404,{error:'接口不存在。'});
-      const limit=route==='/api/runninghub/video/start'?30*1024*1024:route==='/api/image-profiles/render'?46*1024*1024:route==='/api/runninghub/render'?40*1024*1024:route==='/api/render'?12*1024*1024:16384;
+      if(req.method!=='POST'||![...profileRoutes,'/api/config','/api/test','/api/render'].includes(route))return json(res,404,{error:'接口不存在。'});
+      const limit=route==='/api/image-profiles/render'?46*1024*1024:route==='/api/render'?12*1024*1024:16384;
       const data=await readJson(req,limit);
-      if(videoRoute){
-        const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(90000)]);
-        if(route.endsWith('/start'))return json(res,200,await hub.startVideo(data,signal));
-        const result=await hub.videoStatus(data.taskId,signal);
-        if(route.endsWith('/status'))return json(res,200,{status:result.status});
-        if(result.status!=='SUCCESS'||!result.url)throw new ApiError(409,'视频仍在生成，请稍后查询。');
-        const limit=96*1024*1024;
-        let bytes;
-        if(runningHubOrigin&&new URL(result.url).origin===new URL(runningHubOrigin).origin){
-          const response=await fetch(result.url,{signal,redirect:'error'});
-          if(!response.ok)throw new ApiError(502,'视频下载失败。');
-          bytes=await readBytes(response.body,limit);
-        }else bytes=await downloadImage(result.url,signal,limit);
-        const type=bytes.toString('ascii',4,8)==='ftyp'?'video/mp4':
-          bytes.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3]))?'video/webm':'';
-        if(!type)throw new ApiError(502,'RunningHub 返回的内容不是 MP4 或 WebM。');
-        res.writeHead(200,{'Content-Type':type,'Content-Length':bytes.length});
-        res.end(bytes);
-        return;
-      }
-      if(route==='/api/runninghub/config')return json(res,200,hub.update(data));
-      if(route==='/api/runninghub/test')return json(res,200,await hub.test(AbortSignal.any([abort.signal,AbortSignal.timeout(15000)])));
-      if(route==='/api/runninghub/render'){
-        if(hubRunning)throw new ApiError(429,'RunningHub 已有一个任务在运行，请等它完成。');
-        hubRunning=true;
-        try{
-          const result=await hub.render(data,AbortSignal.any([abort.signal,AbortSignal.timeout(190000)]));
-          res.writeHead(200,{'Content-Type':result.type,'Content-Length':result.bytes.length});
-          res.end(result.bytes);
-        }finally{hubRunning=false;}
-        return;
-      }
-      if(route==='/api/concept/config')return json(res,200,concept.update(data));
-      if(route==='/api/concept-suggestions'){
-        const signal=AbortSignal.any([abort.signal,AbortSignal.timeout(30000)]);
-        return json(res,200,await concept.suggest(data,signal));
-      }
       if(route==='/api/config')return json(res,200,saveDefault(data));
       if(route==='/api/image-profiles'){
         if(data.id==='default'){

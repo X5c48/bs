@@ -132,7 +132,7 @@ test('lists installed model choices through native routes', async (t) => {
     return Response.json(['scribble.safetensors']);
   });
   assert.deepEqual(await testConnection('https://comfy.example/proxy/'), {
-    checkpoints: ['sd15.safetensors'], controlnets: ['scribble.safetensors'], qwen: []
+    checkpoints: ['sd15.safetensors'], controlnets: ['scribble.safetensors'], qwen: [], flux2: []
   });
 });
 

@@ -37,6 +37,21 @@ test('local projects open without login and retain assets, versions and backups 
     assert.equal((await call('/api/account')).status, 404);
     const write = (path, body, method = 'POST') => call(path, { method, body });
 
+    const canvas = { aspect: 'custom', width: 640, height: 960 };
+    const created = await write('/api/projects', { name: '竖版画布', canvas });
+    assert.equal(created.status, 201);
+    const newProject = (await created.json()).project;
+    assert.deepEqual(newProject.canvas, canvas);
+    assert.deepEqual((await (await call('/api/projects/'+newProject.id)).json()).project.canvas, canvas);
+    const canvasBackup = await (await call('/api/projects/'+newProject.id+'/backup')).json();
+    assert.deepEqual(canvasBackup.project.canvas, canvas);
+    assert.equal((await write('/api/projects', { name: '画幅越界', canvas: { aspect:'custom',width:64,height:960 } })).status, 400);
+    await call('/api/projects/'+newProject.id, { method:'DELETE' });
+    const restoredCanvas = await write('/api/projects/import', canvasBackup);
+    assert.equal(restoredCanvas.status, 201);
+    assert.deepEqual((await restoredCanvas.json()).project.canvas, canvas);
+    await call('/api/projects/'+newProject.id, { method:'DELETE' });
+
     const id = randomUUID();
     const asset = randomUUID();
     const blob = randomUUID();

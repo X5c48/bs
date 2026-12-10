@@ -156,5 +156,28 @@
     await draw(asset,store,canvas,options);
     return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error('无法导出当前图层。')),'image/png'));
   }
-  return {draw,toPng,drawInk,drawSmoothPath,smoothStrokePoint,adaptiveStrokeAlpha,blendModes,normalizeBlend,isTransparent};
+  async function toFastBlob(asset,store,options = {}) {
+    const canvas=document.createElement('canvas');
+    await draw(asset,store,canvas,options);
+    let out=canvas;
+    const maxDim=Number(options.maxDim)||0;
+    if(maxDim>=256&&Math.max(canvas.width,canvas.height)>maxDim){
+      const scale=maxDim/Math.max(canvas.width,canvas.height);
+      const scaled=document.createElement('canvas');
+      scaled.width=Math.max(16,Math.round(canvas.width*scale));
+      scaled.height=Math.max(16,Math.round(canvas.height*scale));
+      const sctx=scaled.getContext('2d');
+      sctx.imageSmoothingQuality='high';
+      sctx.drawImage(canvas,0,0,scaled.width,scaled.height);
+      out=scaled;
+    }
+    const quality=clamp(Number(options.quality)||0.85,0.4,0.98);
+    const preferWebp=!isTransparent(asset)&&options.format!=='png';
+    if(preferWebp){
+      const webp=await new Promise(resolve=>out.toBlob(blob=>resolve(blob||null),'image/webp',quality));
+      if(webp&&webp.type==='image/webp'&&webp.size>0) return webp;
+    }
+    return new Promise((resolve,reject)=>out.toBlob(blob=>blob?resolve(blob):reject(new Error('无法导出当前图层。')),'image/png'));
+  }
+  return {draw,toPng,toFastBlob,drawInk,drawSmoothPath,smoothStrokePoint,adaptiveStrokeAlpha,blendModes,normalizeBlend,isTransparent};
 });

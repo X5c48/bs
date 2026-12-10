@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="shape-studio.css">
   <script src="project-store.js" defer></script>
   <script src="workspace-store.js" defer></script><script src="workspace-account.js" defer></script>
+  <script src="media-cache.js" defer></script>
   <script src="sketch-rules.js" defer></script>
   <script src="shape-model.js" defer></script>
   <script src="design-model.js" defer></script>
@@ -26,12 +27,14 @@
   <script src="shape-peek.js" defer></script>
   <script src="platform-api.js" defer></script>
   <script src="vectorize.js" defer></script>
+  <script src="compute-client.js" defer></script>
   <script src="shape-studio.js" defer></script>
 </head>
 <body>
   <header class="shape-header">
     <a class="shape-button" id="shapeBack" href="files.html">← 工作台</a>
     <div class="shape-title"><span id="shapeProject"></span><h1 id="shapeTitle">部件推敲</h1></div>
+    <button type="button" class="shape-button focus-toggle" id="shapeFocusToggle" aria-pressed="false" title="折叠两侧面板进入纯净画布（快捷键 Tab）">纯净画布</button>
     <a class="shape-button" id="file1Review" href="/workbench.html?project=552d4a26-87ad-4321-a6a0-fb992153ca0f" hidden>测试文档副本</a><a class="shape-button" id="shapeImage" href="files.html" hidden>图像编辑室</a>
   </header>
   <p id="shapeStatus" class="shape-status" role="status" aria-live="polite"></p>
@@ -78,7 +81,7 @@
           <img id="shapeReference" alt="" hidden draggable="false">
           <svg id="shapeCanvas" tabindex="0" aria-label="部件轮廓" role="img"></svg>
         </div>
-        <!-- 场景板（P8 · Krea 式 50/50 实时交互场景编辑）：左画布拼贴/手绘，右实时实景，底部悬浮命令坞 -->
+        <!-- 场景板（P8 · 50/50 实时交互场景编辑）：左画布拼贴/手绘，右实时实景，底部悬浮命令坞 -->
         <div class="scene-board" id="studioSceneBoard" hidden aria-label="场景板" data-scene-tool="select">
           <canvas id="sceneBackdrop" aria-label="场景背景"></canvas>
           <canvas id="scenePaintBack" class="scene-paint" aria-label="场景背景手绘层"></canvas>

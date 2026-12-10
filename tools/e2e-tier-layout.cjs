@@ -139,6 +139,8 @@ function check(name, ok, detail = '') {
     check('工作台无视频生成入口（备选隐藏）', hasVideoBtn === false);
 
     check('页面无脚本错误', errors.length === 0, errors.slice(0, 2).join(' | '));
+  } catch (error) {
+    check('脚本执行未抛错', false, error?.message || String(error));
   } finally {
     if (projectId) {
       await page.goto(origin + '/files.html').catch(() => {});
@@ -147,6 +149,6 @@ function check(name, ok, detail = '') {
     await browser.close();
     const failed = results.filter(item => !item.ok);
     console.log('\n' + (results.length - failed.length) + '/' + results.length + ' 通过');
-    process.exit(failed.length ? 1 : 0);
+    process.exit(failed.length || results.length === 0 ? 1 : 0);
   }
 })();

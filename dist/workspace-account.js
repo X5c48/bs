@@ -105,6 +105,7 @@
     create: async (name, options = {}) => {
       const payload = { name };
       if (options?.flowBrief) payload.flowBrief = options.flowBrief;
+      if (options?.canvas) payload.canvas = options.canvas;
       const { project } = await request('/api/projects', { method: 'POST', data: payload });
       records.set(project.id, project);
       return project;
@@ -173,6 +174,36 @@
   };
 
   window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
+
+  // 轻量心跳 + 云端 8190 自动路由：云端就绪且用户未强制锁定本机时，自动把默认 ComfyUI 切到云端 8190（实时预览与出图同步走云端）；云端离线时自动回落本机 8188。
+  function syncCloudEndpoint(cg) {
+    if (!cg || !cg.configured || !cg.endpoint) return;
+    try {
+      const key = 'wuying-workspace-model-v1';
+      const preferLocal = localStorage.getItem('wuying-prefer-local-comfy') === '1';
+      const raw = JSON.parse(localStorage.getItem(key) || '{}') || {};
+      const cur = String(raw.endpoint || '').trim();
+      let next = null;
+      if (cg.ready && !preferLocal && (!cur || cur === 'http://127.0.0.1:8188')) {
+        next = cg.endpoint;
+      } else if (!cg.ready && cur === cg.endpoint) {
+        next = 'http://127.0.0.1:8188';
+      }
+      if (next && next !== cur) {
+        localStorage.setItem(key, JSON.stringify({ ...raw, endpoint: next }));
+        window.dispatchEvent(new StorageEvent('storage', { key }));
+      }
+    } catch {}
+  }
+  const sendHeartbeat = () => {
+    fetch('/api/workspace/heartbeat', { method: 'POST', credentials: 'same-origin', cache: 'no-store' })
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => { if (data?.cloudGpu) syncCloudEndpoint(data.cloudGpu); })
+      .catch(() => {});
+  };
+  sendHeartbeat();
+  const heartbeatTimer = setInterval(sendHeartbeat, 30_000);
+  window.addEventListener('pagehide', () => clearInterval(heartbeatTimer));
 
   window.WuyingLocalWorkspace = {
     ready, requireProject, legacyList, importBackup,

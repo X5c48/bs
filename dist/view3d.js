@@ -105,7 +105,10 @@
     try {
       const thickness = Number(ui.thickness.value) / 100;
       const t0 = performance.now();
-      const result = window.WuyingInflate.build(source.pixels.data, source.width, source.height, { grid: 128, thickness });
+      const result = window.WuyingCompute
+        ? await window.WuyingCompute.inflateBuild(source.pixels.data, source.width, source.height, { grid: 128, thickness })
+        : window.WuyingInflate.build(source.pixels.data, source.width, source.height, { grid: 128, thickness });
+      if (token !== buildToken) return;
       const geometry = new T.BufferGeometry();
       geometry.setAttribute('position', new T.BufferAttribute(result.positions, 3));
       geometry.setAttribute('uv', new T.BufferAttribute(result.uvs, 2));
@@ -119,9 +122,10 @@
       }
       if (view.mesh) { view.mesh.geometry.dispose(); view.mesh.geometry = geometry; }
       else { view.mesh = new T.Mesh(geometry, view.material); view.mesh.name = source.name || '物映体块'; view.scene.add(view.mesh); }
-      view.stats = { ...result.stats, size: result.size, closed: window.WuyingInflate.isClosed(result.indices), ms: Math.round(performance.now() - t0) };
+      const closed = typeof result.closed === 'boolean' ? result.closed : window.WuyingInflate.isClosed(result.indices);
+      view.stats = { ...result.stats, size: result.size, closed, ms: Math.round(performance.now() - t0) };
       ui.meta.textContent = view.stats.triangles.toLocaleString() + ' 个三角面 · 厚度 ' + Math.round(thickness * 100) + '%';
-      status('拖动旋转，滚轮缩放，右键平移。');
+      status('拖动旋转，滚轮缩放，右键平移（基于当前画面的单图近似体块预览，非完整 3D 建模）。');
     } catch (error) {
       view.stats = { error: error.message };
       status(error.message, true);

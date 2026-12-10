@@ -165,6 +165,8 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
         let job = null;
         await store.change(doc => {
           job = { id: jobId, sourceId: request.sourceId, kind: request.kind, status: 'done', createdAt: now,
+            // 真实白模会写入 projectedMold；不补这个字段，按钮会变成「请重做白模」并禁用。
+            settings: { ...(request.settings || {}), projectedMold: true },
             outputs: [{ id, blobId, name: '白模', width: 640, height: 480 }] };
           doc.jobs[jobId] = job;
           doc.assets[id] = { id, name: '白模', x: 900, y: 80, width: 640, height: 480,
@@ -177,8 +179,12 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     await page.click('#runMold');
     await page.waitForFunction(() => document.querySelector('#stepFinal')?.dataset.state === 'ready', null, { timeout: 15000 })
     // 两步流程要求先确认白模与机位，确认之后精修才解锁。
-    await page.waitForSelector('#moldConfirm:not([disabled])', { timeout: 10000 });
-    await page.click('#moldConfirm');
+    // 白模若由 runMold 自动确认，按钮会直接变为 disabled 且文本「已确认」；此时跳过点击。
+    await page.waitForFunction(() => {
+      const b = document.querySelector('#moldConfirm');
+      return b && (!b.disabled || b.textContent === '已确认');
+    }, null, { timeout: 10000 });
+    if (await page.locator('#moldConfirm').isEnabled()) await page.click('#moldConfirm');
     await page.waitForFunction(() => document.querySelector('#runFinal')?.disabled === false, null, { timeout: 10000 })
       .catch(async () => {
         const diag = await page.evaluate(() => ({
@@ -202,7 +208,8 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       };
     }, projectId);
     check('白模完成后精修解锁', afterMold.finalDisabled === false);
-    check('白模预览与机位信息显示', afterMold.previewShown && /(水平|俯仰|正视|侧视|背视)/.test(afterMold.meta), afterMold.meta);
+    const noDupView = !/(正视|右侧|左侧|后视|顶视|底视|右前|左前|右后|左后)\s*·\s*\1/.test(afterMold.meta);
+    check('白模预览与机位信息显示', afterMold.previewShown && /(水平|俯仰|正视|侧视|背视|右侧|左侧|后视)/.test(afterMold.meta) && noDupView, afterMold.meta);
     check('白模请求带当前机位（多视角一致的基础）',
       !!afterMold.request?.viewAngles && Object.keys(afterMold.request.viewAngles).length === 1,
       JSON.stringify(afterMold.request?.viewAngles));

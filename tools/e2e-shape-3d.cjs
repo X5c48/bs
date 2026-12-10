@@ -241,15 +241,19 @@ async function main() {
     await page.locator('#peekSvg').scrollIntoViewIfNeeded();
     await sleep(150);
     const peekBefore = await page.locator('#peekSvg').innerHTML();
+    const angleBefore = await page.locator('#peekAngleReadout').textContent();
     const peekBox = await page.locator('#peekSvg').boundingBox();
     const peekY = peekBox.y + peekBox.height / 2;
-    await page.mouse.move(peekBox.x + peekBox.width / 2, peekY);
+    const startX = peekBox.x + peekBox.width * 0.25;
+    const endX = peekBox.x + peekBox.width * 0.75;
+    await page.mouse.move(startX, peekY);
     await page.mouse.down();
-    await page.mouse.move(peekBox.x + peekBox.width / 2 + 90, peekY, { steps: 10 });
+    await page.mouse.move(endX, peekY, { steps: 10 });
     await page.mouse.up();
     await sleep(250);
     const peekAfter = await page.locator('#peekSvg').innerHTML();
-    check('拖拽预览窗旋转更新体块', peekBefore !== peekAfter);
+    const angleAfter = await page.locator('#peekAngleReadout').textContent();
+    check('拖拽预览窗旋转更新体块', peekBefore !== peekAfter, angleBefore + ' → ' + angleAfter);
 
     console.log('== 回正视与刷新持久化');
     await page.locator('#triToggle').uncheck();

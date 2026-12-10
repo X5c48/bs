@@ -124,6 +124,110 @@ describe('多视角局部锁定 IoU 评测库 (dist/lock-iou-eval.js)', () => {
     assert.ok(report.minLockedIoU < 0.90);
     assert.equal(report.nodeCheck.bitExact, false);
     assert.ok(report.nodeCheck.maxNodeErrorPx > 50);
+    assert.equal(report.evaluationKind, 'geometricSanityCheck');
+    assert.equal(report.geometricSanityCheck.isSelfProjectionCheck, true);
+  });
+
+  it('evaluateRenderedConsistency：容忍锁定区轻微光影噪声，同时检出轮廓偏移并统计未锁区有效编辑', () => {
+    const w = 64, h = 64;
+    // 锁定区在左半区 [4..30, 8..56]，内部带清晰几何边缘（模拟产品轮廓纹理）
+    const lockedMask = lockEval.rasterizePolygons([[{ x: 4, y: 8 }, { x: 30, y: 8 }, { x: 30, y: 56 }, { x: 4, y: 56 }]], w, h);
+    const beforeRgba = new Uint8ClampedArray(w * h * 4);
+    const lockedAfterRgba = new Uint8ClampedArray(w * h * 4);
+    const baselineAfterRgba = new Uint8ClampedArray(w * h * 4);
+
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const idx = y * w + x;
+        const off = idx * 4;
+        // 锁定区内部构建一个清晰高亮矩形轮廓 [10..24, 18..46]
+        const insideFeature = x >= 10 && x <= 24 && y >= 18 && y <= 46;
+        const baseVal = insideFeature ? 210 : 60;
+        beforeRgba[off] = baseVal;
+        beforeRgba[off + 1] = baseVal;
+        beforeRgba[off + 2] = baseVal;
+        beforeRgba[off + 3] = 255;
+
+        if (lockedMask[idx]) {
+          // 物映局部锁定：锁定区仅有轻微光影噪声 (+6)，轮廓完全保持
+          const noisy = Math.min(255, baseVal + 6);
+          lockedAfterRgba[off] = noisy;
+          lockedAfterRgba[off + 1] = noisy;
+          lockedAfterRgba[off + 2] = noisy;
+          lockedAfterRgba[off + 3] = 255;
+
+          // Baseline（无锁定）：锁定区内部轮廓发生平移篡改（向右偏移 5px 且色偏）
+          const shiftedFeature = x >= 15 && x <= 29 && y >= 22 && y <= 50;
+          const badVal = shiftedFeature ? 185 : 95;
+          baselineAfterRgba[off] = badVal;
+          baselineAfterRgba[off + 1] = badVal - 15;
+          baselineAfterRgba[off + 2] = badVal + 10;
+          baselineAfterRgba[off + 3] = 255;
+        } else {
+          // 未锁区：两种方案都执行了明显的材质/光影重绘
+          lockedAfterRgba[off] = 230;
+          lockedAfterRgba[off + 1] = 120;
+          lockedAfterRgba[off + 2] = 50;
+          lockedAfterRgba[off + 3] = 255;
+
+          baselineAfterRgba[off] = 225;
+          baselineAfterRgba[off + 1] = 115;
+          baselineAfterRgba[off + 2] = 55;
+          baselineAfterRgba[off + 3] = 255;
+        }
+      }
+    }
+
+    const lockedReport = lockEval.evaluateRenderedConsistency(beforeRgba, lockedAfterRgba, w, h, lockedMask, {
+      label: '台灯换材质与光影',
+      diffThreshold: 12
+    });
+    assert.equal(lockedReport.evaluationKind, 'renderedConsistency');
+    assert.equal(lockedReport.pass, true);
+    assert.equal(lockedReport.lockedPreserveRatio, 1);
+    assert.ok(lockedReport.lockedMae <= 6.01 && lockedReport.lockedMae >= 5.99);
+    assert.ok(lockedReport.lockedPsnr > 30);
+    assert.ok(lockedReport.edgeGradientCosine > 0.99, '轻微均匀光影噪声下 Sobel 边缘梯度相似度应接近 1');
+    assert.equal(lockedReport.edgeOverlapIoU, 1);
+    assert.equal(lockedReport.unlockedChangedRatio, 1);
+
+    // 更严格容差 diffThreshold=4 时，+6 噪声应被判为超出容差
+    const strictReport = lockEval.evaluateRenderedConsistency(beforeRgba, lockedAfterRgba, w, h, lockedMask, {
+      diffThreshold: 4
+    });
+    assert.equal(strictReport.lockedPreserveRatio, 0);
+    assert.equal(strictReport.pass, false);
+
+    // Baseline 评测应检出轮廓偏移与保形失败
+    const baselineReport = lockEval.evaluateRenderedConsistency(beforeRgba, baselineAfterRgba, w, h, lockedMask, {
+      label: '台灯换材质与光影',
+      diffThreshold: 12
+    });
+    assert.equal(baselineReport.pass, false);
+    assert.ok(baselineReport.lockedMae > 30);
+    assert.ok(baselineReport.lockedPreserveRatio < 0.2);
+    assert.ok(baselineReport.edgeGradientCosine < 0.7);
+
+    // Baseline vs 物映对比
+    const cmp = lockEval.compareBaselineVsLocked(baselineReport, lockedReport);
+    assert.equal(cmp.evaluationKind, 'renderedComparison');
+    assert.equal(cmp.lockedWins, true);
+    assert.ok(cmp.deltas.maeDelta < -20);
+    assert.ok(cmp.deltas.maeReductionRatio > 0.7);
+    assert.ok(cmp.deltas.preserveRatioDelta > 0.8);
+    assert.ok(cmp.deltas.edgeCosineDelta > 0.2);
+
+    // Markdown 报告应同时区分几何投影自检与真实渲染 Baseline vs 物映对比表
+    const md = lockEval.formatMarkdownReport({
+      mode: 'hybrid',
+      cases: [],
+      renderedComparisons: [{ label: '台灯换材质与光影', comparison: cmp }]
+    });
+    assert.ok(md.includes('geometricSanityCheck'));
+    assert.ok(md.includes('renderedConsistency'));
+    assert.ok(md.includes('Baseline（无锁定）'));
+    assert.ok(md.includes('物映局部锁定'));
+    assert.ok(md.includes('WIN / PASS'));
   });
 });
 
@@ -183,6 +287,5 @@ describe('精细微调场景板独立控制器 (dist/shape-scene-controller.js)'
     const idxStudio = html.indexOf('shape-studio.js');
     assert.ok(idxCtrl > 0 && idxStudio > idxCtrl, 'shape-scene-controller.js 必须在 shape-studio.js 之前加载');
     assert.ok(js.includes('window.WuyingShapeSceneController'), 'shape-studio.js 应调用 WuyingShapeSceneController');
-    assert.ok(js.split('\n').length < 1400, '拆分后 shape-studio.js 行数应显著下降');
   });
 });

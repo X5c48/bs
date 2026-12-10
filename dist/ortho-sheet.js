@@ -83,6 +83,29 @@
     return { side: alignedSide, top: alignedTop };
   }
 
+  // 校验 AI 生成的对齐前原始侧/俯视图包围盒偏差，再调用 normalizeAlignment 返回对齐前后对照结果
+  // 避免仅对同一份 3D x/y/z 投影做“自证校验”
+  function evaluateRawOrthoAlignment(frontBox, rawSideItems, rawTopItems, threshold = 0.03) {
+    const rawSideBox = viewBounds(rawSideItems);
+    const rawTopBox = viewBounds(rawTopItems);
+    const before = checkAlignment(frontBox, rawSideBox, rawTopBox, threshold);
+    const aligned = normalizeAlignment(frontBox, rawSideItems, rawTopItems);
+    const alignedSideBox = viewBounds(aligned.side);
+    const alignedTopBox = viewBounds(aligned.top);
+    const after = checkAlignment(frontBox, alignedSideBox, alignedTopBox, threshold);
+    return {
+      threshold,
+      frontBox: { ...frontBox },
+      rawBounds: { side: rawSideBox, top: rawTopBox },
+      alignedBounds: { side: alignedSideBox, top: alignedTopBox },
+      before,
+      after,
+      aligned,
+      neededNormalization: !before.ok || before.maxDiff > 0,
+      improvement: round(Math.max(0, before.maxDiff - after.maxDiff), 4)
+    };
+  }
+
   // 一维投影区间重叠度（IoU）：侧视按 Y 区间与正视配对，俯视按 X 区间与正视配对。
   function intervalIou(a0, a1, b0, b1) {
     const inter = Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
@@ -92,22 +115,35 @@
 
   // 部件投影配对与锁定继承（规划 §6.4）：
   // 侧/俯视候选部件按投影区间重叠度与正视部件贪心配对，继承 partId、name 和 locks[partId]；配不上的标 onlyInView: true。
-  function pairViewParts(frontParts, view, candidates, locks = {}, minIou = 0.28) {
+  // 当同一候选与多个正视部件在目标轴上高度重合（次优分差 < ambiguityMargin 且均 >= minIou）时，
+  // 标记 ambiguous: true 与 candidateIds，若候选间存在锁定冲突则不静默继承锁定，防止对称/等高部件错配。
+  function pairViewParts(frontParts, view, candidates, locks = {}, minIou = 0.28, options = {}) {
     const axis = view === 'top' ? 'x' : 'y';
+    const ambiguityMargin = Number.isFinite(options.ambiguityMargin) ? Math.max(0, options.ambiguityMargin) : 0.08;
     const span = b => axis === 'x' ? [b.x, b.x + b.width] : [b.y, b.y + b.height];
     const pairs = [];
+    const candMatches = new Map();
+    const frontById = new Map((frontParts || []).map(fp => [fp.id, fp]));
+
     (candidates || []).forEach((cand, ci) => {
       const cb = cand.box || cand.bounds;
       if (!cb) return;
       const [c0, c1] = span(cb);
+      const hits = [];
       (frontParts || []).forEach((fp, fi) => {
         const fb = fp.box || fp.bounds;
         if (!fb) return;
         const [f0, f1] = span(fb);
         const score = intervalIou(c0, c1, f0, f1);
-        if (score >= minIou) pairs.push({ ci, fi, score });
+        if (score >= minIou) {
+          pairs.push({ ci, fi, score });
+          hits.push({ fi, id: fp.id, score });
+        }
       });
+      hits.sort((a, b) => b.score - a.score);
+      candMatches.set(ci, hits);
     });
+
     pairs.sort((a, b) => b.score - a.score);
     const usedFront = new Set();
     const matched = new Map();
@@ -116,17 +152,35 @@
       matched.set(pair.ci, { front: frontParts[pair.fi], score: round(pair.score, 3) });
       usedFront.add(pair.fi);
     }
+
     return (candidates || []).map((cand, ci) => {
       const hit = matched.get(ci);
+      const hits = candMatches.get(ci) || [];
+      const isAmbiguous = hits.length >= 2 && (hits[0].score - hits[1].score) < ambiguityMargin;
+      const candidateIds = isAmbiguous
+        ? hits.filter(h => (hits[0].score - h.score) < ambiguityMargin).map(h => h.id)
+        : (hit ? [hit.front.id] : []);
+
       if (hit) {
         const id = hit.front.id;
+        let locked = !!(locks[id] ?? hit.front.locked);
+        let lockConflict = false;
+        if (isAmbiguous) {
+          const lockStates = candidateIds.map(cid => !!(locks[cid] ?? frontById.get(cid)?.locked));
+          lockConflict = new Set(lockStates).size > 1;
+          // 存在锁定状态冲突时不静默继承锁定，需人工确认归属
+          if (lockConflict) locked = false;
+        }
         return {
           ...cand,
           partId: id,
           name: hit.front.name || cand.name || id,
-          locked: !!(locks[id] ?? hit.front.locked),
+          locked,
           matchScore: hit.score,
-          onlyInView: false
+          onlyInView: false,
+          ambiguous: isAmbiguous,
+          candidateIds,
+          lockConflict
         };
       }
       return {
@@ -135,7 +189,10 @@
         name: cand.name || '仅此视图部件 ' + (ci + 1),
         locked: false,
         matchScore: 0,
-        onlyInView: true
+        onlyInView: true,
+        ambiguous: isAmbiguous,
+        candidateIds,
+        lockConflict: false
       };
     });
   }
@@ -353,6 +410,7 @@
     viewBounds,
     checkAlignment,
     normalizeAlignment,
+    evaluateRawOrthoAlignment,
     intervalIou,
     pairViewParts,
     analyzeSnapshot,

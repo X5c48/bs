@@ -62,7 +62,11 @@ test('S-5 & S-7: project-store 自动去重项目名并持久化 flowBrief', () 
 
 test('S-9: comfy.js 在服务端 hang 时按 timeoutMs 超时进入失败态', async () => {
   const hungFetch = (_url, init) => new Promise((_resolve, reject) => {
-    init?.signal?.addEventListener('abort', () => reject(init.signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    const keepalive = setTimeout(() => reject(new Error('hungFetch guard timeout')), 5000);
+    init?.signal?.addEventListener('abort', () => {
+      clearTimeout(keepalive);
+      reject(init.signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    }, { once: true });
   });
   const window = {};
   const sandbox = {

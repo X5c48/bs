@@ -270,6 +270,272 @@
     };
   }
 
+  // 真实渲染图像端到端一致性评测（纯 JS，零外部依赖）
+  // 评估真实生成图（beforeRgba -> afterRgba）在锁定区域的保形度与未锁定区域的有效编辑响应：
+  // 1) 锁定区像素 MAE / PSNR / 低误差保形率（支持 diffThreshold 容忍轻微光影噪声）
+  // 2) 锁定区 Sobel 边缘梯度幅值余弦相似度、边缘重合 IoU 与边缘召回率（抗整体亮度/光影漂移）
+  // 3) 未锁定区有效编辑变化率（验证“该改的改了、该锁的没变”）
+  function evaluateRenderedConsistency(beforeRgba, afterRgba, width, height, lockedMask, options = {}) {
+    const w = Math.max(1, Math.round(Number(width) || 0));
+    const h = Math.max(1, Math.round(Number(height) || 0));
+    const total = w * h;
+    const diffThreshold = Number.isFinite(options.diffThreshold) ? Math.max(0, options.diffThreshold) : 12;
+    const unlockedDiffThreshold = Number.isFinite(options.unlockedDiffThreshold)
+      ? Math.max(0, options.unlockedDiffThreshold)
+      : diffThreshold;
+    const edgeThreshold = Number.isFinite(options.edgeThreshold) ? Math.max(1, options.edgeThreshold) : 24;
+    const minPreserveRatio = Number.isFinite(options.minPreserveRatio) ? options.minPreserveRatio : 0.85;
+    const minEdgeCosine = Number.isFinite(options.minEdgeCosine) ? options.minEdgeCosine : 0.85;
+    const minUnlockedChangeRatio = Number.isFinite(options.minUnlockedChangeRatio) ? options.minUnlockedChangeRatio : 0.05;
+    const requireUnlockedChange = options.requireUnlockedChange !== false;
+
+    const grayA = new Float32Array(total);
+    const grayB = new Float32Array(total);
+
+    let lockedPixels = 0;
+    let lockedPreservedPixels = 0;
+    let lockedChangedPixels = 0;
+    let sumLockedMae = 0;
+    let sumLockedMse = 0;
+    let lockedMaxAbsDiff = 0;
+
+    let unlockedPixels = 0;
+    let unlockedChangedPixels = 0;
+    let sumUnlockedMae = 0;
+
+    for (let idx = 0; idx < total; idx += 1) {
+      const off = idx * 4;
+      const rA = beforeRgba[off] || 0;
+      const gA = beforeRgba[off + 1] || 0;
+      const bA = beforeRgba[off + 2] || 0;
+      const rB = afterRgba[off] || 0;
+      const gB = afterRgba[off + 1] || 0;
+      const bB = afterRgba[off + 2] || 0;
+
+      grayA[idx] = 0.299 * rA + 0.587 * gA + 0.114 * bA;
+      grayB[idx] = 0.299 * rB + 0.587 * gB + 0.114 * bB;
+
+      const dr = Math.abs(rA - rB);
+      const dg = Math.abs(gA - gB);
+      const db = Math.abs(bA - bB);
+      const maxCh = Math.max(dr, dg, db);
+      const pixMae = (dr + dg + db) / 3;
+      const pixMse = (dr * dr + dg * dg + db * db) / 3;
+
+      if (lockedMask && lockedMask[idx] > 0) {
+        lockedPixels += 1;
+        sumLockedMae += pixMae;
+        sumLockedMse += pixMse;
+        if (maxCh > lockedMaxAbsDiff) lockedMaxAbsDiff = maxCh;
+        if (maxCh <= diffThreshold) {
+          lockedPreservedPixels += 1;
+        } else {
+          lockedChangedPixels += 1;
+        }
+      } else {
+        unlockedPixels += 1;
+        sumUnlockedMae += pixMae;
+        if (maxCh > unlockedDiffThreshold) {
+          unlockedChangedPixels += 1;
+        }
+      }
+    }
+
+    // 在锁定区域内部计算 Sobel 梯度幅值余弦相似度与边缘重合度
+    // 优先仅在 3×3 邻域全部位于锁定掩膜内的内部像素上计算，避免未锁区合法重绘在掩膜边界引入伪梯度
+    const isLockedAt = (x, y) => (
+      x >= 0 && x < w && y >= 0 && y < h && lockedMask && lockedMask[y * w + x] > 0
+    );
+    const isInteriorLocked = (x, y) => (
+      x > 0 && x < w - 1 && y > 0 && y < h - 1 &&
+      isLockedAt(x - 1, y - 1) && isLockedAt(x, y - 1) && isLockedAt(x + 1, y - 1) &&
+      isLockedAt(x - 1, y) && isLockedAt(x, y) && isLockedAt(x + 1, y) &&
+      isLockedAt(x - 1, y + 1) && isLockedAt(x, y + 1) && isLockedAt(x + 1, y + 1)
+    );
+    const sampleGray = (arr, x, y) => {
+      const cx = x < 0 ? 0 : (x >= w ? w - 1 : x);
+      const cy = y < 0 ? 0 : (y >= h ? h - 1 : y);
+      return arr[cy * w + cx];
+    };
+    const sobelMag = (arr, x, y) => {
+      const tl = sampleGray(arr, x - 1, y - 1);
+      const tc = sampleGray(arr, x, y - 1);
+      const tr = sampleGray(arr, x + 1, y - 1);
+      const ml = sampleGray(arr, x - 1, y);
+      const mr = sampleGray(arr, x + 1, y);
+      const bl = sampleGray(arr, x - 1, y + 1);
+      const bc = sampleGray(arr, x, y + 1);
+      const br = sampleGray(arr, x + 1, y + 1);
+      const gx = (-tl + tr) + 2 * (-ml + mr) + (-bl + br);
+      const gy = (-tl - 2 * tc - tr) + (bl + 2 * bc + br);
+      return Math.hypot(gx, gy) / 4;
+    };
+
+    const accumulateSobel = requireInterior => {
+      let count = 0;
+      let dot = 0;
+      let normA2 = 0;
+      let normB2 = 0;
+      let inter = 0;
+      let union = 0;
+      let cntA = 0;
+      let cntB = 0;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          if (requireInterior ? !isInteriorLocked(x, y) : !isLockedAt(x, y)) continue;
+          count += 1;
+          const magA = sobelMag(grayA, x, y);
+          const magB = sobelMag(grayB, x, y);
+          dot += magA * magB;
+          normA2 += magA * magA;
+          normB2 += magB * magB;
+          const isEdgeA = magA >= edgeThreshold;
+          const isEdgeB = magB >= edgeThreshold;
+          if (isEdgeA) cntA += 1;
+          if (isEdgeB) cntB += 1;
+          if (isEdgeA && isEdgeB) inter += 1;
+          if (isEdgeA || isEdgeB) union += 1;
+        }
+      }
+      return { count, dot, normA2, normB2, inter, union, cntA, cntB };
+    };
+
+    let sobelStats = accumulateSobel(true);
+    if (sobelStats.count === 0) sobelStats = accumulateSobel(false);
+    const {
+      dot: gradDot,
+      normA2: gradNormA2,
+      normB2: gradNormB2,
+      inter: edgeInter,
+      union: edgeUnion,
+      cntA: edgeCountA,
+      cntB: edgeCountB
+    } = sobelStats;
+
+    const lockedMae = lockedPixels > 0 ? sumLockedMae / lockedPixels : 0;
+    const lockedMse = lockedPixels > 0 ? sumLockedMse / lockedPixels : 0;
+    const lockedPsnr = lockedMse <= 1e-12 ? Infinity : 10 * Math.log10((255 * 255) / lockedMse);
+    const lockedPreserveRatio = lockedPixels > 0 ? lockedPreservedPixels / lockedPixels : 1;
+    const lockedChangedRatio = lockedPixels > 0 ? lockedChangedPixels / lockedPixels : 0;
+    const unlockedMae = unlockedPixels > 0 ? sumUnlockedMae / unlockedPixels : 0;
+    const unlockedChangedRatio = unlockedPixels > 0 ? unlockedChangedPixels / unlockedPixels : 0;
+
+    let edgeGradientCosine = 1;
+    if (gradNormA2 <= 1e-12 && gradNormB2 <= 1e-12) {
+      edgeGradientCosine = 1;
+    } else if (gradNormA2 <= 1e-12 || gradNormB2 <= 1e-12) {
+      edgeGradientCosine = 0;
+    } else {
+      edgeGradientCosine = clamp(gradDot / (Math.sqrt(gradNormA2) * Math.sqrt(gradNormB2)), 0, 1);
+    }
+    const edgeOverlapIoU = edgeUnion > 0 ? edgeInter / edgeUnion : 1;
+    const edgeRecall = edgeCountA > 0 ? edgeInter / edgeCountA : (edgeCountB === 0 ? 1 : 0);
+
+    const unlockedEditedOk = !requireUnlockedChange || unlockedChangedRatio >= minUnlockedChangeRatio;
+    const pass = (
+      lockedPreserveRatio >= minPreserveRatio &&
+      edgeGradientCosine >= minEdgeCosine &&
+      unlockedEditedOk
+    );
+
+    return {
+      evaluationKind: 'renderedConsistency',
+      label: options.label || '',
+      width: w,
+      height: h,
+      diffThreshold,
+      unlockedDiffThreshold,
+      edgeThreshold,
+      lockedPixels,
+      lockedPreservedPixels,
+      lockedChangedPixels,
+      lockedMae: round(lockedMae, 4),
+      lockedMaxAbsDiff,
+      lockedPsnr: Number.isFinite(lockedPsnr) ? round(lockedPsnr, 2) : Infinity,
+      lockedPreserveRatio: round(lockedPreserveRatio, 4),
+      lockedChangedRatio: round(lockedChangedRatio, 4),
+      edgeGradientCosine: round(edgeGradientCosine, 4),
+      edgeOverlapIoU: round(edgeOverlapIoU, 4),
+      edgeRecall: round(edgeRecall, 4),
+      unlockedPixels,
+      unlockedChangedPixels,
+      unlockedMae: round(unlockedMae, 4),
+      unlockedChangedRatio: round(unlockedChangedRatio, 4),
+      thresholds: {
+        minPreserveRatio,
+        minEdgeCosine,
+        minUnlockedChangeRatio,
+        requireUnlockedChange
+      },
+      pass
+    };
+  }
+
+  // 对比 Baseline（无局部锁定）与物映局部锁定管线的真实渲染图像评测结果
+  function compareBaselineVsLocked(baselineReport, lockedReport) {
+    const base = baselineReport || {};
+    const locked = lockedReport || {};
+    const baseMae = Number(base.lockedMae) || 0;
+    const lockedMae = Number(locked.lockedMae) || 0;
+    const maeDelta = round(lockedMae - baseMae, 4);
+    const maeReductionRatio = baseMae > 1e-6 ? round((baseMae - lockedMae) / baseMae, 4) : 0;
+
+    let psnrDelta = 0;
+    if (Number.isFinite(locked.lockedPsnr) && Number.isFinite(base.lockedPsnr)) {
+      psnrDelta = round(locked.lockedPsnr - base.lockedPsnr, 2);
+    } else if (locked.lockedPsnr === Infinity && Number.isFinite(base.lockedPsnr)) {
+      psnrDelta = Infinity;
+    } else if (Number.isFinite(locked.lockedPsnr) && base.lockedPsnr === Infinity) {
+      psnrDelta = -Infinity;
+    }
+
+    const basePreserve = Number(base.lockedPreserveRatio) || 0;
+    const lockedPreserve = Number(locked.lockedPreserveRatio) || 0;
+    const preserveRatioDelta = round(lockedPreserve - basePreserve, 4);
+
+    const baseEdge = Number(base.edgeGradientCosine) || 0;
+    const lockedEdge = Number(locked.edgeGradientCosine) || 0;
+    const edgeCosineDelta = round(lockedEdge - baseEdge, 4);
+
+    const baseEdgeIoU = Number(base.edgeOverlapIoU) || 0;
+    const lockedEdgeIoU = Number(locked.edgeOverlapIoU) || 0;
+    const edgeOverlapDelta = round(lockedEdgeIoU - baseEdgeIoU, 4);
+
+    const baseUnlock = Number(base.unlockedChangedRatio) || 0;
+    const lockedUnlock = Number(locked.unlockedChangedRatio) || 0;
+    const unlockedChangeDelta = round(lockedUnlock - baseUnlock, 4);
+
+    const betterMae = lockedMae < baseMae - 1e-6;
+    const betterPreserve = lockedPreserve > basePreserve + 1e-6;
+    const betterEdge = lockedEdge > baseEdge + 1e-6;
+    const noRegression = (
+      lockedMae <= baseMae + 1e-6 &&
+      lockedPreserve >= basePreserve - 1e-6 &&
+      lockedEdge >= baseEdge - 1e-6
+    );
+    const lockedWins = noRegression && (betterMae || betterPreserve || betterEdge);
+
+    return {
+      evaluationKind: 'renderedComparison',
+      label: locked.label || base.label || 'Baseline vs 物映局部锁定',
+      baseline: base,
+      locked,
+      deltas: {
+        maeDelta,
+        maeReductionRatio,
+        psnrDelta,
+        preserveRatioDelta,
+        edgeCosineDelta,
+        edgeOverlapDelta,
+        unlockedChangeDelta
+      },
+      lockedWins,
+      summary: lockedWins
+        ? `物映局部锁定优于 Baseline（锁定区 MAE 变化 ${maeDelta}，保形率 ${(preserveRatioDelta * 100).toFixed(1)} pp，边缘相似度 ${(edgeCosineDelta * 100).toFixed(1)} pp）`
+        : '物映局部锁定未显著优于 Baseline，需核查掩膜与渲染约束'
+    };
+  }
+
   // 节点级位精确锁定检查：比对修改前后所有锁定部件的世界坐标轮廓顶点与深度参数
   function evaluateLockedNodes(assetBefore, assetAfter) {
     const lockedBefore = resolveLockedSet(assetBefore);
@@ -448,6 +714,7 @@
     const materialFreezeCheck = evaluateMaterialFreeze(assetBefore, assetAfter);
 
     let pixelLockCheck = null;
+    let renderedConsistency = null;
     if (options.rgbaBefore && options.rgbaAfter && options.pixelWidth && options.pixelHeight) {
       const frontMask = buildFrontLockedMask(assetBefore, options.pixelWidth, options.pixelHeight);
       pixelLockCheck = evaluatePixelLock(
@@ -457,6 +724,19 @@
         options.pixelHeight,
         frontMask,
         { diffThreshold: options.pixelDiffThreshold || 0 }
+      );
+      renderedConsistency = evaluateRenderedConsistency(
+        options.rgbaBefore,
+        options.rgbaAfter,
+        options.pixelWidth,
+        options.pixelHeight,
+        frontMask,
+        {
+          label: options.name || assetAfter?.name || assetBefore?.name || '',
+          diffThreshold: Number.isFinite(options.renderedDiffThreshold) ? options.renderedDiffThreshold : 12,
+          requireUnlockedChange,
+          ...(options.renderedOptions || {})
+        }
       );
     }
 
@@ -471,7 +751,24 @@
       (!pixelLockCheck || pixelLockCheck.zeroDiffPass)
     );
 
+    const geometricSanityCheck = {
+      isSelfProjectionCheck: true,
+      note: '基于同一份 2.5D 矢量部件几何投影的离线自检，仅用于回归防篡改校验，不替代真实生成图像的端到端评测',
+      totalViews,
+      passedViews,
+      meanLockedIoU,
+      minLockedIoU: round(minLockedIoU, 4),
+      maxCentroidShiftPx: round(maxCentroidShiftPx, 3),
+      maxBboxDeviationRatio: round(maxBboxDeviation, 4),
+      meanUnlockedChangeRatio,
+      nodeBitExact: nodeCheck.bitExact,
+      orthoOk: orthoCheck.ok,
+      materialFreezeOk: materialFreezeCheck.ok,
+      pass
+    };
+
     return {
+      evaluationKind: 'geometricSanityCheck',
       name: options.name || assetAfter?.name || assetBefore?.name || 'unnamed',
       width,
       height,
@@ -490,23 +787,29 @@
       orthoCheck,
       materialFreezeCheck,
       pixelLockCheck,
+      geometricSanityCheck,
+      renderedConsistency,
       pass,
       perView
     };
   }
 
-  // 生成论文/汇报级 Markdown 评测报告
+  // 生成论文/汇报级 Markdown 评测报告（明确区分几何投影自检与真实渲染图像评测）
   function formatMarkdownReport(suite) {
     const cases = Array.isArray(suite?.cases) ? suite.cases : [];
+    const renderedComparisons = Array.isArray(suite?.renderedComparisons) ? suite.renderedComparisons : [];
+    const renderedCases = Array.isArray(suite?.renderedCases) ? suite.renderedCases : [];
+    const fmtPsnr = v => (v === Infinity ? '∞ dB' : `${Number(v || 0).toFixed(2)} dB`);
     const lines = [
-      '# 物映平台 · 精细微调多视角局部锁定 IoU 自动化评测报告',
+      '# 物映平台 · 精细微调多视角局部锁定自动化评测报告',
       '',
       `- 生成时间：${suite?.generatedAt || new Date().toISOString()}`,
       `- 评测模式：${suite?.mode || 'offline'}`,
       `- 渲染分辨率：${suite?.resolution || '256×256'} · 视角矩阵：${suite?.viewCount || DEFAULT_VIEWS.length} 视角（12 方位 30° 环绕 + 正/侧/俯视）`,
-      `- 判定阈值：锁定部件多视角剪影 IoU ≥ 0.90 · 节点位精确误差 = 0.00 px · 三视图对齐偏差 < 3.0% · 阶段 3 锁定区像素零差异`,
+      `- 评测分层说明：报告严格区分「几何投影自检（geometricSanityCheck，离线矢量投影回归校验）」与「真实渲染图像评测（renderedConsistency，真实出图像素与 Sobel 轮廓评测）」。`,
+      `- 几何自检阈值：锁定部件多视角剪影 IoU ≥ 0.90 · 节点位精确误差 = 0.00 px · 三视图对齐偏差 < 3.0% · 阶段 3 锁定区像素零差异`,
       '',
-      '## 汇总结果',
+      '## 几何投影自检汇总（geometricSanityCheck）',
       '',
       '| 用例 | 类型 | 锁定/总部件 | 通过视角 | 平均锁定 IoU | 最低锁定 IoU | 最大质心偏移 | 节点误差 | 三视图偏差 | 未锁区变化率 | 像素锁 | 结论 |',
       '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |'
@@ -529,7 +832,46 @@
       );
     }
 
-    lines.push('', '## 分视角明细（正例最低 IoU 与未锁区响应）', '');
+    if (renderedComparisons.length) {
+      lines.push(
+        '',
+        '## 真实渲染图像评测：Baseline vs 物映对比（renderedConsistency）',
+        '',
+        '| 场景 | 方案 | 容差阈值 | 锁定区 MAE | 锁定区 PSNR | 低误差保形率 | 边缘梯度相似度 | 边缘重合 IoU | 未锁区变化率 | 结论 |',
+        '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |'
+      );
+      for (const item of renderedComparisons) {
+        const cmp = item.comparison || item;
+        const label = item.label || cmp.label || '对比场景';
+        const b = cmp.baseline || {};
+        const l = cmp.locked || {};
+        lines.push(
+          `| ${label} | Baseline（无锁定） | ±${b.diffThreshold ?? 12} | ${Number(b.lockedMae || 0).toFixed(2)} | ${fmtPsnr(b.lockedPsnr)} | ${(Number(b.lockedPreserveRatio || 0) * 100).toFixed(1)}% | ${Number(b.edgeGradientCosine || 0).toFixed(4)} | ${Number(b.edgeOverlapIoU || 0).toFixed(4)} | ${(Number(b.unlockedChangedRatio || 0) * 100).toFixed(1)}% | ${b.pass ? 'PASS' : 'FAIL'} |`
+        );
+        lines.push(
+          `| ${label} | 物映局部锁定 | ±${l.diffThreshold ?? 12} | ${Number(l.lockedMae || 0).toFixed(2)} | ${fmtPsnr(l.lockedPsnr)} | ${(Number(l.lockedPreserveRatio || 0) * 100).toFixed(1)}% | ${Number(l.edgeGradientCosine || 0).toFixed(4)} | ${Number(l.edgeOverlapIoU || 0).toFixed(4)} | ${(Number(l.unlockedChangedRatio || 0) * 100).toFixed(1)}% | ${cmp.lockedWins ? 'WIN / ' : ''}${l.pass ? 'PASS' : 'FAIL'} |`
+        );
+      }
+    }
+
+    if (renderedCases.length) {
+      lines.push(
+        '',
+        '## 真实渲染图像单项评测（renderedConsistency）',
+        '',
+        '| 场景 | 容差阈值 | 锁定区 MAE | 锁定区 PSNR | 低误差保形率 | 边缘梯度相似度 | 边缘重合 IoU | 未锁区变化率 | 结论 |',
+        '| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |'
+      );
+      for (const item of renderedCases) {
+        const rc = item.report || item;
+        const label = item.label || rc.label || '渲染场景';
+        lines.push(
+          `| ${label} | ±${rc.diffThreshold ?? 12} | ${Number(rc.lockedMae || 0).toFixed(2)} | ${fmtPsnr(rc.lockedPsnr)} | ${(Number(rc.lockedPreserveRatio || 0) * 100).toFixed(1)}% | ${Number(rc.edgeGradientCosine || 0).toFixed(4)} | ${Number(rc.edgeOverlapIoU || 0).toFixed(4)} | ${(Number(rc.unlockedChangedRatio || 0) * 100).toFixed(1)}% | ${rc.pass ? 'PASS' : 'FAIL'} |`
+        );
+      }
+    }
+
+    lines.push('', '## 几何投影自检分视角明细（正例最低 IoU 与未锁区响应）', '');
     for (const c of cases) {
       const r = c.report;
       lines.push(`### ${c.label}`);
@@ -553,6 +895,8 @@
     rasterizePolygons,
     computeMaskIoU,
     evaluatePixelLock,
+    evaluateRenderedConsistency,
+    compareBaselineVsLocked,
     evaluateLockedNodes,
     evaluateTriViewAlignment,
     evaluateMaterialFreeze,

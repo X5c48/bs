@@ -19,7 +19,6 @@
   const nameInput = document.getElementById('file-name');
   const confirm = document.getElementById('confirm-file');
   const formError = document.getElementById('file-error');
-  const exportFile = document.getElementById('export-file');
   const accountStatus = document.getElementById('account-status');
   const backupFile = document.getElementById('project-backup-file');
   const importFile = document.getElementById('import-backup');
@@ -88,7 +87,6 @@
     previousFocus = trigger;
     title.textContent = project ? '重命名文件' : '新建文件';
     confirm.textContent = project ? '保存名称' : '创建文件';
-    exportFile.hidden = !project;
     nameInput.required = true;
     nameInput.value = project?.name || (store.uniqueName ? store.uniqueName('未命名项目') : '未命名项目');
     // 产品方向与画布比例只在新建时填写，随画布进入造型流程。
@@ -221,17 +219,44 @@
     time.className = 'file-time';
     updateDate(time, project.updatedAt || project.createdAt);
 
+    const actions = document.createElement('details');
+    actions.className = 'file-actions';
+    const trigger = document.createElement('summary');
+    trigger.textContent = '⋯';
+    trigger.title = '文件操作';
+    trigger.setAttribute('aria-label', '文件操作 ' + project.name);
+    const panel = document.createElement('div');
+    panel.className = 'file-action-panel';
     const rename = document.createElement('button');
     rename.type = 'button';
-    rename.className = 'file-rename';
-    rename.textContent = '⋯';
-    rename.title = '重命名';
-    rename.setAttribute('aria-label', '重命名 ' + project.name);
-    rename.addEventListener('click', () => showForm(project, rename));
+    rename.textContent = '重命名';
+    rename.addEventListener('click', () => {
+      actions.open = false;
+      showForm(project, trigger);
+    });
+    const download = document.createElement('button');
+    download.type = 'button';
+    download.textContent = '下载备份';
+    download.addEventListener('click', async () => {
+      actions.open = false;
+      trigger.focus();
+      download.disabled = true;
+      try { await local.exportProject(project); }
+      catch (error) { showFeedback(error.message || '无法下载项目备份，请重试。'); }
+      finally { download.disabled = false; }
+    });
+    actions.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && actions.open) {
+        actions.open = false;
+        trigger.focus();
+      }
+    });
+    panel.append(rename, download);
+    actions.append(trigger, panel);
 
     detail.append(heading, time);
     link.append(detail);
-    item.append(select, link, rename);
+    item.append(select, link, actions);
     loadCover(preview, project, version);
     return item;
   }
@@ -315,6 +340,11 @@
   });
   search.addEventListener('input', render);
   sort.addEventListener('change', render);
+  document.addEventListener('click', event => {
+    for (const actions of grid.querySelectorAll('.file-actions[open]')) {
+      if (!actions.contains(event.target)) actions.open = false;
+    }
+  });
   document.getElementById('cancel-file').addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
     if (previousFocus?.isConnected) previousFocus.focus();
@@ -364,11 +394,10 @@
         const category = document.getElementById('brief-category').value.trim();
         const text = document.getElementById('brief-text').value.trim();
         const flowBrief = (category || text) ? { category, text } : null;
-        const project = await store.create(name, flowBrief ? { flowBrief } : undefined);
+        const project = await store.create(name, { flowBrief, canvas: canvasSpec });
         // 产品方向同时存入项目记录与地址参数，确保工作台和后续所有阶段都能稳定读取并编辑。
         const brief = flowBrief ? '&brief=' + encodeURIComponent(JSON.stringify(flowBrief)) : '';
-        const canvasParam = canvasSpec ? '&canvas=' + encodeURIComponent(JSON.stringify(canvasSpec)) : '';
-        window.location.assign(fileLink(project.id) + brief + canvasParam);
+        window.location.assign(fileLink(project.id) + brief);
         return;
       }
       if (!await store.rename(editing.id, name)) throw new Error('这个文件已不存在。');
@@ -386,16 +415,6 @@
     ++coverVersion;
     releaseCovers();
   });
-  exportFile.addEventListener('click', async () => {
-    if (!editing) return;
-    exportFile.disabled = true;
-    try { await local.exportProject(editing); }
-    catch (error) {
-      formError.textContent = error.message;
-      formError.hidden = false;
-    } finally { exportFile.disabled = false; }
-  });
-
   function renderLegacy() {
     const missing = local.legacyList().filter(project => !store.get(project.id));
     legacySection.hidden = !missing.length;

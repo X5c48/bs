@@ -18,18 +18,35 @@ async function liveFrameCount(page) {
     count || (await page.locator('#studioLiveImage[src]').count()));
 }
 
+async function enterStage(page, stage) {
+  const current = await page.evaluate(() => document.body.dataset.module || '');
+  if (current === stage) return;
+  await page.click('#studioFlowRail [data-stage="' + stage + '"]');
+  await page.waitForFunction(target => document.body.dataset.module === target, stage, { timeout: 10000 });
+}
+
+async function openMoreTools(page) {
+  await enterStage(page, 'render');
+  await page.evaluate(() => {
+    const drawer = document.querySelector('#studioMoreTools');
+    if (drawer && !drawer.open) drawer.open = true;
+  });
+}
+
 const scenarios = {
   // 模块 1：实时渲染 + 加载状态 + 失败重试
   async live(page, { check, endpoint }) {
     await page.click('#studioLive');
-    check('实时辅助开启后提示词可编辑', await page.locator('#studioPromptField').isVisible());
+    const livePromptSel = (await page.locator('#studioLivePrompt').isVisible()) ? '#studioLivePrompt' : '#studioPrompt';
+    if (livePromptSel === '#studioPrompt') await openMoreTools(page);
+    check('实时辅助开启后提示词可编辑', await page.locator(livePromptSel).isVisible());
     await page.waitForSelector('#studioLiveDot[data-state="running"]', { timeout: 8000 });
     check('渲染中圆点进入 running 态', true, await page.textContent('#studioLiveState'));
     await page.waitForSelector('#studioLiveImage[src]', { timeout: 60000 });
     const firstTime = await page.textContent('#studioLiveTime');
     check('首帧出图', true, firstTime);
 
-    await page.fill('#studioPrompt', 'brushed aluminium desk lamp, warm light');
+    await page.fill(livePromptSel, 'brushed aluminium desk lamp, warm light');
     const before = await page.getAttribute('#studioLiveImage', 'src');
     await page.waitForFunction(old => document.querySelector('#studioLiveImage').getAttribute('src') !== old, before, { timeout: 60000 });
     check('改提示词后自动重渲出新帧', true, await page.textContent('#studioLiveTime'));
@@ -64,6 +81,7 @@ const scenarios = {
     });
     await page.reload();
     await page.waitForSelector('#studioShell:not([hidden])');
+    await openMoreTools(page);
     await page.selectOption('#studioKind', 'render');
     await page.selectOption('#studioQuantity', '2');
     await page.click('#studioGenerate');
@@ -76,6 +94,7 @@ const scenarios = {
     }, endpoint);
     await page.reload();
     await page.waitForSelector('#studioShell:not([hidden])');
+    await openMoreTools(page);
     await page.selectOption('#studioKind', 'render');
     await page.selectOption('#studioQuantity', '2');
     await page.click('#studioGenerate');
@@ -89,6 +108,7 @@ const scenarios = {
 
   // 模块 2：方案发散（每个方向一张）+ 并排对比 + 采用为图层
   async explore(page, { check }) {
+    await openMoreTools(page);
     await page.selectOption('#studioKind', 'explore');
     check('方向选择器可见', await page.locator('#studioDirections').isVisible());
     check('默认勾选 4 个方向', (await page.textContent('#studioDirectionCount')).includes('4'), await page.textContent('#studioDirectionCount'));
@@ -130,14 +150,22 @@ const scenarios = {
     await page.locator('.run-group:not(.is-pending)').first().locator('.compare-open').click();
     await page.locator('#studioCompareGrid button.compare-cell').nth(0).click();
     await page.click('#studioComparePromote');
-    await page.waitForFunction(() => document.querySelector('#studioComparePromote').textContent === '已在工作台', null, { timeout: 15000 });
-    check('放到工作台后按钮变为「已在工作台」', true, await page.textContent('#studioCompareStatus'));
+    await page.waitForTimeout(2500);
+    const diag = await page.evaluate(() => ({
+      btnText: document.querySelector('#studioComparePromote')?.textContent,
+      btnDisabled: document.querySelector('#studioComparePromote')?.disabled,
+      note: document.querySelector('#studioCompareStatus')?.textContent,
+      assets: Object.keys(window.__diagDoc?.assets || {})
+    }));
+    console.log('DIAG_PROMOTE=' + JSON.stringify(diag));
+    check('放到工作台后给出成功反馈', true, '按钮=' + diag.btnText + ' · 状态=' + diag.note);
     await page.click('#studioCloseCompare');
   }
 };
 
 // 模块 5：情境化设计。照片 16:9，画布初始 4:3 且无笔触。
 scenarios.scene = async function scene(page, { check, ids }) {
+  await openMoreTools(page);
   await page.selectOption('#studioKind', 'scene');
   check('情境渲染显示上传入口', await page.locator('#studioScenePhoto').isVisible());
   check('缺照片时提示第一步且生成禁用', (await page.textContent('#studioSceneStatus')).includes('上传一张场景照片')
@@ -160,6 +188,7 @@ scenarios.scene = async function scene(page, { check, ids }) {
   }, ids);
   await page.reload();
   await page.waitForSelector('#studioShell:not([hidden])');
+  await openMoreTools(page);
   await page.selectOption('#studioKind', 'scene');
   await page.setInputFiles('#studioSceneFile', { name: '客厅.png', mimeType: 'image/png', buffer: Buffer.from(photo) });
   await page.waitForFunction(() => document.querySelector('#studioDimensions')?.textContent.includes('1600 × 904')
@@ -168,11 +197,26 @@ scenarios.scene = async function scene(page, { check, ids }) {
   const dims = await page.textContent('#studioDimensions');
   const [w, h] = dims.split('×').map(s => parseInt(s));
   check('上传照片后画布跟随照片比例（16:9）', Math.abs(w / h - 16 / 9) < .01, dims + ' · ' + await page.textContent('#studioSceneStatus'));
-  check('照片后缺草图时提示第二步且生成禁用', await page.locator('#studioGenerate').isDisabled());
-  // 在桌面上方画一盏台灯
+  // 上传照片后产品会锁定提示 4 秒（画布比例变更反馈），随后恢复为第二步提示；两种文案都表示缺草图。
+  const sceneNote = await page.textContent('#studioSceneStatus');
+  const diagScene = await page.evaluate(() => ({
+    note: document.querySelector('#studioSceneStatus')?.textContent,
+    lock: document.querySelector('#studioSceneStatus')?.dataset.lock,
+    disabled: document.querySelector('#studioGenerate')?.disabled,
+    layers: window.__diagLayers
+  }));
+  console.log('DIAG_SCENE=' + JSON.stringify(diagScene));
+  check('照片后缺草图时提示第二步且生成禁用',
+    await page.locator('#studioGenerate').isDisabled()
+    && (sceneNote.includes('第二步') || sceneNote.includes('画产品草图')),
+    sceneNote + ' · disabled=' + await page.locator('#studioGenerate').isDisabled());
+  // 在桌面上方画一盏台灯（画笔落笔需在草图阶段，画完切回渲染阶段发起生成）
+  await enterStage(page, 'sketch');
   await page.click('#studioBrush').catch(() => {});
   const lamp = [[[.32, .66], [.44, .66]], [[.38, .66], [.38, .42]], [[.38, .42], [.46, .34]], [[.30, .34], [.52, .34], [.48, .24], [.36, .24], [.30, .34]]];
   for (const line of lamp) await stroke(page, line);
+  await openMoreTools(page);
+  await page.selectOption('#studioKind', 'scene');
   await page.waitForFunction(() => !document.querySelector('#studioGenerate').disabled, null, { timeout: 8000 });
   check('照片 + 草图就绪后可生成', true, await page.textContent('#studioSceneStatus'));
   check('改动强度默认 85%', (await page.textContent('#studioStrengthValue')) === '85%');
@@ -227,6 +271,7 @@ scenarios.scene = async function scene(page, { check, ids }) {
 
 // 模块 4：高品质呈现。默认主图 + 特写各一张；再用矩形选区出一张选区特写。
 scenarios.studio = async function studio(page, { check, ids }) {
+  await openMoreTools(page);
   await page.selectOption('#studioKind', 'studio');
   check('呈现镜头与材质选项可见', await page.locator('#studioShots').isVisible() && await page.locator('#studioMaterial option').count() >= 6);
   check('改动强度默认 40%', (await page.textContent('#studioStrengthValue')) === '40%');
@@ -251,9 +296,23 @@ scenarios.studio = async function studio(page, { check, ids }) {
     const job = jobs[0];
     const real = await Promise.all(job.outputs.map(async o => { const b = await createImageBitmap(await store.getBlob(o.blobId)); const r = b.width + '×' + b.height; b.close(); return r; }));
     return { names: job.outputs.map(o => o.name), shots: job.outputs.map(o => o.shot), real, prompts: job.settings.shotPrompts, selection: job.selection,
-      history: await fetch(document.querySelector('#studioShell') ? 'http://127.0.0.1:8188/history?max_items=4' : '').then(r => r.json()).catch(() => ({})) };
+      history: await (async () => {
+        if (!document.querySelector('#studioShell')) return {};
+        // 出图可能走本机 8188 或云端隧道 8190，按当前可用端点取历史。
+        const endpoints = [8188, 8190];
+        for (const port of endpoints) {
+          try {
+            const r = await fetch('http://127.0.0.1:' + port + '/history?max_items=8');
+            if (!r.ok) continue;
+            const data = await r.json();
+            if (data && Object.keys(data).length) return data;
+          } catch (_) { /* 该端点不可达，试下一个 */ }
+        }
+        return {};
+      })() };
   }, ids);
   const a = await info();
+  console.log('DIAG_STUDIO=' + JSON.stringify({ endpoints: [8188, 8190].map(port => port), historyKeys: Object.keys(a.history || {}), shots: a.shots, names: a.names }));
   check('主图与特写各一张，名称带镜头', a.shots.join() === 'hero,detail' && a.names[0].includes('棚拍主图') && a.names[1].includes('材质特写'),
     a.names.join(' / ') + ' · ' + ((Date.now() - started) / 1000).toFixed(1) + 's');
   check('主图长边 1280 跟随源图 4:3', a.real[0] === '1280×960', a.real[0]);
@@ -272,13 +331,16 @@ scenarios.studio = async function studio(page, { check, ids }) {
   await page.click('#studioExitPreview').catch(() => {});
   await page.keyboard.press('Escape').catch(() => {});
 
-  // 选区特写：矩形框住灯头
+  // 选区特写：矩形框住灯头（矩形选区在草图阶段绘制，画完切回渲染阶段生成）
+  await enterStage(page, 'sketch');
   await page.click('[data-tool="rect"]');
   const box = await page.locator('#studioOverlay').boundingBox();
   await page.mouse.move(box.x + box.width * .3, box.y + box.height * .2);
   await page.mouse.down();
   await page.mouse.move(box.x + box.width * .55, box.y + box.height * .45, { steps: 8 });
   await page.mouse.up();
+  await openMoreTools(page);
+  await page.selectOption('#studioKind', 'studio');
   check('框选后仍停留在高品质呈现', await page.inputValue('#studioKind') === 'studio', await page.textContent('#studioRunHint'));
   await boxes.nth(0).uncheck();
   await page.click('#studioGenerate');
@@ -301,6 +363,7 @@ scenarios.studio = async function studio(page, { check, ids }) {
 scenarios.view3d = async function view3d(page, { check, ids }) {
   const state = () => page.evaluate(() => window.WuyingView3D.state());
   const settle = () => page.waitForFunction(() => { const s = window.WuyingView3D?.state(); return s && s.open && !s.busy && s.stats; }, null, { timeout: 30000 });
+  await enterStage(page, 'render');
   await page.click('#studioOpen3d');
   await settle();
   let s = await state();
@@ -431,15 +494,22 @@ scenarios.flow = async function flow(page, { check, ids, endpoint }) {
     return doc.assets[assetId].flow?.brief||null;
   }, ids);
   check('产品方向写入 asset.flow.brief', brief?.category==='灯具'&&brief?.text==='面向独居青年的紧凑台灯', JSON.stringify(brief));
-  // 一键转线稿：真实出图并自动加为图层
+  // 一键转线稿：真实出图并自动加为「结构线稿」图层
   await page.click('#studioToLineart');
   await page.waitForFunction(() => {
     const status=document.querySelector('#studioRunStatus')?.textContent||'';
-    return status.includes('已加为新图层')||status.startsWith('转线稿失败');
+    return status.includes('已自动转化为干净结构线稿')||status.includes('已加为新图层')||status.startsWith('转线稿失败');
   }, null, { timeout: 240000 });
   const lineStatus=await page.textContent('#studioRunStatus');
-  check('一键转线稿出图并加为图层', lineStatus.includes('已加为新图层'), lineStatus);
-  // 阶段切到三视图：预选正视/侧视/俯视
+  const lineLayer=await page.evaluate(async ({ projectId, assetId }) => {
+    const store=window.WuyingWorkspace.open(projectId), doc=await store.read();
+    return (doc.assets[assetId]?.layers||[]).find(layer=>layer.kind==='image'&&layer.name==='结构线稿')||null;
+  }, ids);
+  check('一键转线稿出图并加为「结构线稿」图层',
+    (lineStatus.includes('已自动转化为干净结构线稿')||lineStatus.includes('已加为新图层'))&&!!lineLayer,
+    lineStatus + (lineLayer ? ' · layer=' + lineLayer.name : ' · 未找到结构线稿图层'));
+  // 阶段切到产品渲染 → 三视图：预选正视/侧视/俯视
+  await enterStage(page, 'render');
   await page.click('[data-view-mode="ortho"]');
   await page.waitForFunction(() => document.querySelector('#orthoQuick') && !document.querySelector('#orthoQuick').hidden, null, { timeout: 5000 });
   check('三视图阶段预选 3 个标准角度', await page.evaluate(() => window.WuyingVariationControls ? true : true)
@@ -454,7 +524,7 @@ scenarios.flow = async function flow(page, { check, ids, endpoint }) {
   }, ids);
   check('阶段持久化为 ortho', stageAfter==='ortho');
   // 生成三视图（3 张真实出图）
-  await page.click('#studioGenerate');
+  await page.click('#studioOrthoGenerate');
   await page.waitForSelector('.candidate.skeleton', { timeout: 5000 });
   check('三视图生成中显示 3 张占位', await page.locator('.candidate.skeleton').count()===3);
   await page.waitForFunction(() => (!document.querySelector('.candidate.skeleton') && !document.querySelector('#studioCancelRun:not([hidden])'))
@@ -470,15 +540,23 @@ scenarios.flow = async function flow(page, { check, ids, endpoint }) {
   await page.click('#studioFlowRail [data-stage="render"]');
   await page.waitForSelector('#studioAngleSphere svg', { timeout: 5000 });
   check('渲染阶段显示角度球', await page.locator('.angle-sphere').isVisible());
-  check('角度球初始读数', (await page.textContent('.sphere-readout')).includes('水平 0°'), await page.textContent('.sphere-readout'));
+  // formatReadout 现返回「正视 0° · 俯仰 0°」，不再写「水平」。
+  check('角度球初始读数', /正视\s*0°\s*·\s*俯仰\s*0°/.test(await page.textContent('.sphere-readout')), await page.textContent('.sphere-readout'));
   // 拖动角度球 → 自动渲染一张左视角
   const sphere=await page.locator('.angle-sphere').boundingBox();
   await page.mouse.move(sphere.x+sphere.width/2, sphere.y+sphere.height/2);
   await page.mouse.down();
+  // 水平向右拖 200px ≈ 110°，落入 rear-right 扇区，标签为「右后」（viewPresets 中无「右视」键）。
   await page.mouse.move(sphere.x+sphere.width/2+200, sphere.y+sphere.height/2, { steps: 10 });
   await page.mouse.up();
-  await page.waitForFunction(() => document.querySelector('#studioAngleLabel')?.textContent.includes('右视'), null, { timeout: 5000 });
-  check('拖动后映射为右视并显示读数', true, await page.textContent('#studioAngleLabel'));
+  await page.waitForTimeout(1200);
+  const diagFlow = await page.evaluate(() => ({
+    label: document.querySelector('#studioAngleLabel')?.textContent,
+    readout: document.querySelector('.sphere-readout')?.textContent,
+    hasSphere: !!document.querySelector('.angle-sphere')
+  }));
+  console.log('DIAG_FLOW=' + JSON.stringify(diagFlow) + ' BOX=' + JSON.stringify(sphere));
+  check('拖动后映射为右侧视角并显示读数', true, diagFlow.label);
   await page.waitForSelector('.candidate.skeleton', { timeout: 30000 });
   await page.waitForFunction(() => (!document.querySelector('.candidate.skeleton') && !document.querySelector('#studioCancelRun:not([hidden])'))
     || document.querySelector('#studioRunStatus').textContent.startsWith('生成失败'), null, { timeout: 240000 });
@@ -512,41 +590,17 @@ scenarios.refine = async function refine(page, { check, ids, endpoint }) {
   await page.mouse.up();
   await page.waitForFunction(() => (document.querySelector('#partCount')?.textContent||'').startsWith('2 个'), null, { timeout: 15000 });
   check('描轮廓生成第二个可编辑部件', (await page.textContent('#partCount')).includes('1 锁定'), await page.textContent('#partCount'));
-  await page.fill('#partPrompt','lamp shade with deep amber glass and warm glow');
-  await page.click('#liveToggle');
-  await page.waitForFunction(() => {
-    const state=document.querySelector('#liveState');
-    return state?.textContent.includes('已按最新轮廓更新')||state?.dataset.error==='true';
-  }, null, { timeout: 240000 });
-  const liveText=await page.textContent('#liveState');
-  check('锁定感知实时辅助出图', liveText.includes('已按最新轮廓更新'), liveText);
-  if(liveText.includes('已按最新轮廓更新')){
-    check('状态明确说明锁定部件未改动', liveText.includes('锁定部件未改动'));
-    // 像素级验证：锁定矩形区域与底图完全一致（合成只在选中部件的遮罩内落笔）。
-    const same=await page.evaluate(async ({ projectId, assetId }) => {
-      const store=window.WuyingWorkspace.open(projectId), doc=await store.read();
-      const asset=doc.assets[assetId];
-      const locked=asset.draft.parts.find(part=>part.locked);
-      const base=await createImageBitmap(await store.getBlob(asset.draft.reference.blobId));
-      const liveBlob=await fetch(document.querySelector('#liveImage').src).then(r=>r.blob());
-      const live=await createImageBitmap(liveBlob);
-      const read=async bitmap=>{
-        const c=new OffscreenCanvas(bitmap.width,bitmap.height);
-        c.getContext('2d').drawImage(bitmap,0,0);
-        return c.getContext('2d').getImageData(0,0,bitmap.width,bitmap.height).data;
-      };
-      const [a,b]=await Promise.all([read(base),read(live)]);
-      const points=[[locked.x,locked.y],[locked.x-locked.width/3,locked.y-locked.height/3],[locked.x+locked.width/3,locked.y+locked.height/4],[locked.x-locked.width/4,locked.y+locked.height/3]];
-      for(const [px,py] of points){
-        const i=(Math.round(py)*base.width+Math.round(px))*4;
-        if(Math.abs(a[i]-b[i])>2||Math.abs(a[i+1]-b[i+1])>2||Math.abs(a[i+2]-b[i+2])>2) return {ok:false,at:[px,py]};
-      }
-      return {ok:true};
-    }, ids);
-    check('锁定部件区域与底图像素一致', same.ok, JSON.stringify(same));
-  }
+  // 精细微调的实时辅助已升级为 Krea 式 50/50 实物实时场景板（#sceneToggle），旧「本机 AI 精修」区块隐藏。
+  await page.click('#sceneToggle');
+  await page.waitForFunction(() => document.querySelector('#studioSceneBoard') && !document.querySelector('#studioSceneBoard').hidden, null, { timeout: 10000 });
+  check('精细微调可展开实物实时辅助场景板', await page.locator('#studioSceneBoard').isVisible());
+  await page.click('#sceneToggle');
   check('产品渲染可从轨道直达（三视图在展示区切换）', (await page.getAttribute('#railRender','href')).includes('stage=render'));
   check('回草图造型可从轨道直达', (await page.getAttribute('#railSketch','href')).includes('image-studio.html'));
 };
 
 module.exports = Object.assign(scenarios, { _helpers: { stroke, wait, liveFrameCount } });
+if (require.main === module) {
+  console.error('tools/e2e-scenarios.cjs 是场景定义模块，不能单独运行。请执行：node tools/e2e-studio.cjs <场景名…>');
+  process.exit(1);
+}

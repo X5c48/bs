@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 'use strict';
-// 多视角局部锁定 IoU 自动化评测 CLI（面向「精细微调」模块与论文量化验证）
+// 多视角局部锁定自动化评测 CLI（面向「精细微调」模块与论文量化验证）
+// 严格区分：
+//   1) 几何投影自检（geometricSanityCheck，离线 2.5D 矢量回归防篡改）
+//   2) 真实渲染图像评测（renderedConsistency，支持 --rendered <manifest.json> 对真实 AI 出图做 Baseline vs 物映对比）
 // 用法：
-//   node tools/eval-multiview-lock-iou.cjs              # 离线几何+像素锁全量评测（默认）
-//   node tools/eval-multiview-lock-iou.cjs --live       # 附带探测本机 ComfyUI (8188) 健康状态
-//   node tools/eval-multiview-lock-iou.cjs --size 320   # 指定光栅化分辨率（默认 256）
+//   node tools/eval-multiview-lock-iou.cjs                                # 默认离线几何自检 + 合成对照样例
+//   node tools/eval-multiview-lock-iou.cjs --rendered manifest.json       # 接入真实 AI 生成图（PNG）做论文对比评测
+//   node tools/eval-multiview-lock-iou.cjs --live                         # 附带探测本机 ComfyUI (8188) 健康状态
+//   node tools/eval-multiview-lock-iou.cjs --size 320                     # 指定光栅化分辨率（默认 256）
 
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
 
 const ROOT = path.resolve(__dirname, '..');
 const shapeModel = require(path.join(ROOT, 'dist', 'shape-model.js'));
@@ -15,14 +20,141 @@ const designModel = require(path.join(ROOT, 'dist', 'design-model.js'));
 const lockEval = require(path.join(ROOT, 'dist', 'lock-iou-eval.js'));
 
 function parseArgs(argv) {
-  const args = { live: false, size: 256, outDir: __dirname };
+  const args = { live: false, size: 256, outDir: __dirname, rendered: '' };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--live') args.live = true;
     else if (a === '--size' && argv[i + 1]) args.size = Math.max(64, Number(argv[++i]) || 256);
     else if (a === '--out' && argv[i + 1]) args.outDir = path.resolve(argv[++i]);
+    else if (a === '--rendered' && argv[i + 1]) args.rendered = path.resolve(argv[++i]);
   }
   return args;
+}
+
+// 零依赖 PNG 解码器（支持 8-bit RGB / RGBA / Grayscale / Grayscale+Alpha，标准非隔行 PNG）
+function decodePngRgba(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(sig)) {
+    throw new Error(`不是有效的 PNG 文件: ${filePath}`);
+  }
+  let offset = 8, width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  const idat = [];
+  while (offset + 12 <= buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const data = buf.subarray(offset + 8, offset + 8 + len);
+    offset += 12 + len;
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      interlace = data[12];
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+  }
+  if (bitDepth !== 8 || interlace !== 0) {
+    throw new Error(`暂只支持 8-bit 非隔行 PNG（${filePath}: bitDepth=${bitDepth}, interlace=${interlace}）`);
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 ? 1 : 0;
+  if (!channels) throw new Error(`暂不支持的 PNG colorType=${colorType} (${filePath})`);
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const recon = new Uint8Array(height * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+    return (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+  };
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[y * (stride + 1)];
+    const rowIn = y * (stride + 1) + 1;
+    const rowOut = y * stride;
+    for (let x = 0; x < stride; x += 1) {
+      const val = raw[rowIn + x];
+      const left = x >= channels ? recon[rowOut + x - channels] : 0;
+      const up = y > 0 ? recon[rowOut - stride + x] : 0;
+      const upLeft = (y > 0 && x >= channels) ? recon[rowOut - stride + x - channels] : 0;
+      let out = val;
+      if (filter === 1) out = (val + left) & 255;
+      else if (filter === 2) out = (val + up) & 255;
+      else if (filter === 3) out = (val + ((left + up) >> 1)) & 255;
+      else if (filter === 4) out = (val + paeth(left, up, upLeft)) & 255;
+      recon[rowOut + x] = out;
+    }
+  }
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i += 1) {
+    const src = i * channels, dst = i * 4;
+    if (channels === 4) {
+      rgba[dst] = recon[src]; rgba[dst + 1] = recon[src + 1]; rgba[dst + 2] = recon[src + 2]; rgba[dst + 3] = recon[src + 3];
+    } else if (channels === 3) {
+      rgba[dst] = recon[src]; rgba[dst + 1] = recon[src + 1]; rgba[dst + 2] = recon[src + 2]; rgba[dst + 3] = 255;
+    } else if (channels === 2) {
+      rgba[dst] = rgba[dst + 1] = rgba[dst + 2] = recon[src]; rgba[dst + 3] = recon[src + 1];
+    } else {
+      rgba[dst] = rgba[dst + 1] = rgba[dst + 2] = recon[src]; rgba[dst + 3] = 255;
+    }
+  }
+  return { width, height, rgba };
+}
+
+function buildMaskFromEntry(entry, baseDir, width, height) {
+  const mask = new Uint8Array(width * height);
+  if (entry.mask) {
+    const mImg = decodePngRgba(path.resolve(baseDir, entry.mask));
+    if (mImg.width !== width || mImg.height !== height) {
+      throw new Error(`掩膜尺寸与源图不一致: ${entry.mask} (${mImg.width}x${mImg.height} vs ${width}x${height})`);
+    }
+    for (let i = 0; i < width * height; i += 1) {
+      const off = i * 4;
+      const lum = (mImg.rgba[off] + mImg.rgba[off + 1] + mImg.rgba[off + 2]) / 3;
+      if (lum >= 128 && mImg.rgba[off + 3] >= 128) mask[i] = 1;
+    }
+    return mask;
+  }
+  const boxes = Array.isArray(entry.maskBoxes) ? entry.maskBoxes : (entry.maskBox ? [entry.maskBox] : []);
+  for (const b of boxes) {
+    const [nx, ny, nw, nh] = b;
+    const x0 = Math.max(0, Math.floor((nx <= 1 ? nx * width : nx)));
+    const y0 = Math.max(0, Math.floor((ny <= 1 ? ny * height : ny)));
+    const x1 = Math.min(width, Math.ceil((nw <= 1 ? (nx + nw) * width : nx + nw)));
+    const y1 = Math.min(height, Math.ceil((nh <= 1 ? (ny + nh) * height : ny + nh)));
+    for (let y = y0; y < y1; y += 1) {
+      for (let x = x0; x < x1; x += 1) mask[y * width + x] = 1;
+    }
+  }
+  return mask;
+}
+
+function runRenderedManifest(manifestPath) {
+  const baseDir = path.dirname(manifestPath);
+  const raw = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  const items = Array.isArray(raw) ? raw : (Array.isArray(raw.cases) ? raw.cases : []);
+  const renderedComparisons = [];
+  const renderedCases = [];
+  for (const entry of items) {
+    const label = entry.label || entry.id || '真实出图场景';
+    const before = decodePngRgba(path.resolve(baseDir, entry.before));
+    const mask = buildMaskFromEntry(entry, baseDir, before.width, before.height);
+    const diffThreshold = Number.isFinite(entry.diffThreshold) ? entry.diffThreshold : 12;
+    if (entry.baselineAfter && entry.lockedAfter) {
+      const baseImg = decodePngRgba(path.resolve(baseDir, entry.baselineAfter));
+      const lockImg = decodePngRgba(path.resolve(baseDir, entry.lockedAfter));
+      const baselineReport = lockEval.evaluateRenderedConsistency(before.rgba, baseImg.rgba, before.width, before.height, mask, { label: `${label} - Baseline`, diffThreshold });
+      const lockedReport = lockEval.evaluateRenderedConsistency(before.rgba, lockImg.rgba, before.width, before.height, mask, { label: `${label} - 物映`, diffThreshold });
+      renderedComparisons.push({ label, comparison: lockEval.compareBaselineVsLocked(baselineReport, lockedReport) });
+    } else if (entry.after || entry.lockedAfter) {
+      const afterImg = decodePngRgba(path.resolve(baseDir, entry.after || entry.lockedAfter));
+      const report = lockEval.evaluateRenderedConsistency(before.rgba, afterImg.rgba, before.width, before.height, mask, { label, diffThreshold });
+      renderedCases.push({ label, report });
+    }
+  }
+  return { renderedComparisons, renderedCases };
 }
 
 function makeAsset(id, name, width, height, rawParts, materials = {}) {
@@ -211,6 +343,14 @@ async function main() {
     results.push({ id: fx.id, label: fx.label, expectPass: fx.expectPass, ok: caseOk, report });
   }
 
+  let renderedComparisons = [];
+  let renderedCases = [];
+  if (args.rendered) {
+    const manifestResult = runRenderedManifest(args.rendered);
+    renderedComparisons = manifestResult.renderedComparisons;
+    renderedCases = manifestResult.renderedCases;
+  }
+
   let liveProbe = null;
   if (args.live) {
     liveProbe = await probeLiveComfy();
@@ -218,12 +358,14 @@ async function main() {
 
   const suite = {
     generatedAt: new Date().toISOString(),
-    mode: args.live ? 'offline+live-probe' : 'offline',
+    mode: args.rendered ? 'rendered-manifest+geometric-sanity' : (args.live ? 'offline+live-probe' : 'offline-geometric-sanity'),
     resolution: `${args.size}×${args.size}`,
     viewCount: lockEval.DEFAULT_VIEWS.length,
     allOk,
     liveProbe,
-    cases: results
+    cases: results,
+    renderedComparisons,
+    renderedCases
   };
 
   const md = lockEval.formatMarkdownReport(suite);
@@ -233,7 +375,8 @@ async function main() {
   fs.writeFileSync(mdPath, md, 'utf8');
   fs.writeFileSync(jsonPath, JSON.stringify(suite, null, 2), 'utf8');
 
-  console.log('=== 物映 · 精细微调多视角局部锁定 IoU 自动化评测 ===');
+  console.log('=== 物映 · 精细微调多视角局部锁定自动化评测 ===');
+  console.log('--- [层 1] 几何投影自检（geometricSanityCheck，离线矢量防篡改回归） ---');
   for (const c of results) {
     const r = c.report;
     const tag = c.ok ? 'PASS' : 'FAIL';
@@ -244,6 +387,22 @@ async function main() {
       `unlockDelta=${(r.meanUnlockedChangeRatio * 100).toFixed(1)}%` +
       (r.pixelLockCheck ? `, pixelLock=${r.pixelLockCheck.zeroDiffPass ? '0-diff' : 'DRIFT'}` : '')
     );
+  }
+  if (renderedComparisons.length || renderedCases.length) {
+    console.log('--- [层 2] 真实渲染图像评测（renderedConsistency） ---');
+    for (const item of renderedComparisons) {
+      const cmp = item.comparison;
+      console.log(
+        `[COMPARE] ${item.label}: Baseline MAE=${cmp.baseline.lockedMae.toFixed(2)} / cos=${cmp.baseline.edgeGradientCosine.toFixed(4)} ` +
+        `vs 物映 MAE=${cmp.locked.lockedMae.toFixed(2)} / cos=${cmp.locked.edgeGradientCosine.toFixed(4)} (${cmp.lockedWins ? '物映胜出' : '未胜出'})`
+      );
+    }
+    for (const item of renderedCases) {
+      const rc = item.report;
+      console.log(
+        `[${rc.pass ? 'PASS' : 'FAIL'}] ${item.label}: MAE=${rc.lockedMae.toFixed(2)}, PSNR=${rc.lockedPsnr}, cos=${rc.edgeGradientCosine.toFixed(4)}, unlockDelta=${(rc.unlockedChangedRatio * 100).toFixed(1)}%`
+      );
+    }
   }
   if (liveProbe) {
     console.log(`[LIVE] ComfyUI ${liveProbe.endpoint}: ${liveProbe.reachable ? `在线 (${liveProbe.device})` : `未连接 (${liveProbe.error || liveProbe.status})`}`);

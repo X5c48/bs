@@ -1,10 +1,14 @@
 {
-  "generatedAt": "2026-11-27T04:03:42.600Z",
-  "mode": "offline",
+  "generatedAt": "2026-12-10T03:24:14.961Z",
+  "mode": "offline+live-probe",
   "resolution": "256×256",
   "viewCount": 15,
   "allOk": true,
-  "liveProbe": null,
+  "liveProbe": {
+    "reachable": true,
+    "endpoint": "http://127.0.0.1:8188",
+    "device": "cuda:0 NVIDIA GeForce RTX 4060 Laptop GPU : cudaMallocAsync"
+  },
   "cases": [
     {
       "id": "lamp",
@@ -12,6 +16,7 @@
       "expectPass": true,
       "ok": true,
       "report": {
+        "evaluationKind": "geometricSanityCheck",
         "name": "台灯（锁灯座+支架，改灯罩宽/厚 + 像素锁）",
         "width": 256,
         "height": 256,
@@ -94,6 +99,52 @@
           "psnr": null,
           "unlockedChangedRatio": 1,
           "zeroDiffPass": true
+        },
+        "geometricSanityCheck": {
+          "isSelfProjectionCheck": true,
+          "note": "基于同一份 2.5D 矢量部件几何投影的离线自检，仅用于回归防篡改校验，不替代真实生成图像的端到端评测",
+          "totalViews": 15,
+          "passedViews": 15,
+          "meanLockedIoU": 1,
+          "minLockedIoU": 1,
+          "maxCentroidShiftPx": 0,
+          "maxBboxDeviationRatio": 0,
+          "meanUnlockedChangeRatio": 0.1906,
+          "nodeBitExact": true,
+          "orthoOk": true,
+          "materialFreezeOk": true,
+          "pass": true
+        },
+        "renderedConsistency": {
+          "evaluationKind": "renderedConsistency",
+          "label": "台灯（锁灯座+支架，改灯罩宽/厚 + 像素锁）",
+          "width": 192,
+          "height": 144,
+          "diffThreshold": 12,
+          "unlockedDiffThreshold": 12,
+          "edgeThreshold": 24,
+          "lockedPixels": 1496,
+          "lockedPreservedPixels": 1496,
+          "lockedChangedPixels": 0,
+          "lockedMae": 0,
+          "lockedMaxAbsDiff": 0,
+          "lockedPsnr": null,
+          "lockedPreserveRatio": 1,
+          "lockedChangedRatio": 0,
+          "edgeGradientCosine": 1,
+          "edgeOverlapIoU": 1,
+          "edgeRecall": 1,
+          "unlockedPixels": 26152,
+          "unlockedChangedPixels": 26152,
+          "unlockedMae": 80.1228,
+          "unlockedChangedRatio": 1,
+          "thresholds": {
+            "minPreserveRatio": 0.85,
+            "minEdgeCosine": 0.85,
+            "minUnlockedChangeRatio": 0.05,
+            "requireUnlockedChange": true
+          },
+          "pass": true
         },
         "pass": true,
         "perView": [
@@ -316,6 +367,7 @@
       "expectPass": true,
       "ok": true,
       "report": {
+        "evaluationKind": "geometricSanityCheck",
         "name": "无线鼠标（锁底壳+滚轮，节点调上盖曲线）",
         "width": 256,
         "height": 256,
@@ -390,6 +442,22 @@
           "enAfter": "Locked component freeze (preserve exact geometry, proportions and confirmed finish, do NOT override with new global style/scene prompt): \"底壳\" (磨砂塑料 炭黑), \"滚轮\" (阳极氧化铝 银色)."
         },
         "pixelLockCheck": null,
+        "geometricSanityCheck": {
+          "isSelfProjectionCheck": true,
+          "note": "基于同一份 2.5D 矢量部件几何投影的离线自检，仅用于回归防篡改校验，不替代真实生成图像的端到端评测",
+          "totalViews": 15,
+          "passedViews": 15,
+          "meanLockedIoU": 1,
+          "minLockedIoU": 1,
+          "maxCentroidShiftPx": 0,
+          "maxBboxDeviationRatio": 0,
+          "meanUnlockedChangeRatio": 0.2276,
+          "nodeBitExact": true,
+          "orthoOk": true,
+          "materialFreezeOk": true,
+          "pass": true
+        },
+        "renderedConsistency": null,
         "pass": true,
         "perView": [
           {
@@ -611,6 +679,7 @@
       "expectPass": true,
       "ok": true,
       "report": {
+        "evaluationKind": "geometricSanityCheck",
         "name": "意式咖啡机（锁机身+底座，转蒸汽棒+扩水箱）",
         "width": 256,
         "height": 256,
@@ -685,6 +754,22 @@
           "enAfter": "Locked component freeze (preserve exact geometry, proportions and confirmed finish, do NOT override with new global style/scene prompt): \"接水底座\" (拉丝不锈钢 银灰), \"主机身\" (陶瓷釉面 奶白)."
         },
         "pixelLockCheck": null,
+        "geometricSanityCheck": {
+          "isSelfProjectionCheck": true,
+          "note": "基于同一份 2.5D 矢量部件几何投影的离线自检，仅用于回归防篡改校验，不替代真实生成图像的端到端评测",
+          "totalViews": 15,
+          "passedViews": 15,
+          "meanLockedIoU": 1,
+          "minLockedIoU": 1,
+          "maxCentroidShiftPx": 0,
+          "maxBboxDeviationRatio": 0,
+          "meanUnlockedChangeRatio": 0.299,
+          "nodeBitExact": true,
+          "orthoOk": true,
+          "materialFreezeOk": true,
+          "pass": true
+        },
+        "renderedConsistency": null,
         "pass": true,
         "perView": [
           {
@@ -906,6 +991,7 @@
       "expectPass": false,
       "ok": true,
       "report": {
+        "evaluationKind": "geometricSanityCheck",
         "name": "负对照（篡改已锁灯座位置与尺寸）",
         "width": 256,
         "height": 256,
@@ -980,6 +1066,22 @@
           "enAfter": "Locked component freeze (preserve exact geometry, proportions and confirmed finish, do NOT override with new global style/scene prompt): \"灯座\" (拉丝金属 钛灰), \"支架\" (拉丝金属 钛灰)."
         },
         "pixelLockCheck": null,
+        "geometricSanityCheck": {
+          "isSelfProjectionCheck": true,
+          "note": "基于同一份 2.5D 矢量部件几何投影的离线自检，仅用于回归防篡改校验，不替代真实生成图像的端到端评测",
+          "totalViews": 15,
+          "passedViews": 0,
+          "meanLockedIoU": 0.745,
+          "minLockedIoU": 0.5966,
+          "maxCentroidShiftPx": 15.458,
+          "maxBboxDeviationRatio": 0.2326,
+          "meanUnlockedChangeRatio": 0,
+          "nodeBitExact": false,
+          "orthoOk": true,
+          "materialFreezeOk": true,
+          "pass": false
+        },
+        "renderedConsistency": null,
         "pass": false,
         "perView": [
           {
@@ -1195,5 +1297,7 @@
         ]
       }
     }
-  ]
+  ],
+  "renderedComparisons": [],
+  "renderedCases": []
 }

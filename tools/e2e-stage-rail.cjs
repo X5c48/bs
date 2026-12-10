@@ -147,7 +147,7 @@ async function main() {
 
     console.log('== 带过期标记进入三视图：提示上游已改');
     await page.locator('#studioFlowRail [data-stage="render"]').click();
-    await sleep(500);
+    await page.locator('[data-view-mode="ortho"]').waitFor({ state: 'visible', timeout: 10000 });
     await page.locator('[data-view-mode="ortho"]').click();
     await sleep(700);
     const staleMsg = await page.locator('#studioRunStatus').textContent();

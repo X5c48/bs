@@ -198,10 +198,12 @@
         || [...checkpoints, ...controlnets].some((name) => typeof name !== 'string')) {
       throw new Error('ComfyUI 返回了无效的模型列表。');
     }
-    // 分体式 Qwen-Image-2.1（diffusion + Qwen3VL 编码器 + VAE）合并进基础模型下拉。
+    // 分体式 Qwen-Image-2.1 与 FLUX.2-Klein（diffusion + 编码器 + VAE）合并进基础模型下拉。
     const qwen = (Array.isArray(diffusion) ? diffusion : [])
       .filter(name => typeof name === 'string' && /^qwen[_ ]?image[_ ]?2\.?1/i.test(name.split(/[\\/]/).at(-1)));
-    return { checkpoints: [...checkpoints, ...qwen], controlnets, qwen };
+    const flux2 = (Array.isArray(diffusion) ? diffusion : [])
+      .filter(name => typeof name === 'string' && /^flux[-_ ]?2[-_ ]?klein/i.test(name.split(/[\\/]/).at(-1)));
+    return { checkpoints: [...checkpoints, ...qwen, ...flux2], controlnets, qwen, flux2 };
   }
 
   async function testKreaConnection(endpoint, { signal } = {}) {
@@ -406,9 +408,9 @@
       graph[8]=node('EmptyLatentImage',{width:latentWidth,height:latentHeight,batch_size:1});
     }else{
       const scaleId=lineControl?'15':'5';
-      if(lineControl)graph[14]=node('LoadImage',{image:colorGuide||inputImage});
+      const srcNode=lineControl&&colorGuide?(graph[14]=node('LoadImage',{image:colorGuide}),'14'):'4';
       graph[scaleId]=node('ImageScale',{
-        image:[lineControl?'14':'4',0],width:latentWidth,height:latentHeight,upscale_method:'lanczos',crop:'disabled'
+        image:[srcNode,0],width:latentWidth,height:latentHeight,upscale_method:'lanczos',crop:'disabled'
       });
       graph[8]=node('VAEEncode',{pixels:[scaleId,0],vae:['1',2]});
       // Higher shape strength retains more of the incoming form in img2img.
@@ -425,8 +427,8 @@
     const liveSteps = fastDistilled ? (profile.steps[tier] || profile.steps.balanced)
       : turbo ? (tier === 'quality' ? 6 : 4)
       : lcm ? (tier === 'quality' ? 8 : tier === 'speed' ? 4 : 5)
-      : cyberRealistic ? (tier === 'speed' ? (sketchPreview ? 10 : 8) : tier === 'quality' ? 20 : sketchPreview ? 14 : 12)
-      : sketchPreview ? (tier === 'speed' ? 10 : tier === 'quality' ? 18 : 14)
+      : cyberRealistic ? (tier === 'speed' ? (sketchPreview ? 8 : 8) : tier === 'quality' ? (sketchPreview ? 16 : 20) : sketchPreview ? 11 : 12)
+      : sketchPreview ? (tier === 'speed' ? 8 : tier === 'quality' ? 15 : 11)
       : (tier === 'speed' ? 6 : tier === 'quality' ? 16 : 10);
     const liveSample = quality === 'live';
     const sample = {
@@ -510,15 +512,21 @@
   }
 
   // A separate client ID isolates preview traffic from other ComfyUI jobs.
-  // P9 升级：支持持续逐帧推送 TAESD 采样预览（不再发完第一帧就截断）并透传采样步数进度。
-  // 首次直连遇 Comfy Desktop 403/CORS 拦截时自动切换同源 /api/comfy-proxy/ws，确保首帧即可看到实时采样预览。
-  function openSamplingPreview(base, onPreview, signal, onProgress) {
-    if ((!onPreview && !onProgress) || typeof WebSocket === 'undefined') return null;
+  // P9 升级：支持持续逐帧推送 TAESD 采样预览并透传采样步数进度；
+  // 实时优化：按 endpoint 复用持久 WebSocket 连接（空闲 90s 自动释放），消除每帧 150~350ms 的 SSH 隧道 WS 握手开销。
+  const sharedPreviewSockets = new Map();
+  const canPoolPreviewSockets = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+  if (canPoolPreviewSockets) {
+    window.addEventListener('pagehide', () => {
+      for (const pool of [...sharedPreviewSockets.values()]) pool.cleanup();
+    });
+  }
+  function openSamplingPreview(base, onPreview, signal, onProgress, onExecuted) {
+    if ((!onPreview && !onProgress && !onExecuted) || typeof WebSocket === 'undefined') return null;
     const targetUrl = new URL(base + '/ws');
     if (!['localhost', '127.0.0.1', '[::1]'].includes(targetUrl.hostname)) return null;
-    const clientId = crypto.randomUUID();
     const allowProxy = canUseLocalProxy();
-    const buildUrl = viaProxy => {
+    const buildUrl = (viaProxy, clientId) => {
       if (viaProxy) {
         const u = new URL('/api/comfy-proxy/ws', window.location.origin);
         u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -532,85 +540,138 @@
       return u;
     };
 
-    let socket = null, ready = false, closed = false, lastEmit = 0, settled = false;
-    let resolveOpened;
-    const opened = new Promise(resolve => { resolveOpened = resolve; });
-    const finishOpen = () => { if (!settled) { settled = true; resolveOpened(); } };
-
-    const handleMessage = event => {
-      if (signal.aborted || closed) return;
-      const bytes = event.data;
-      if (typeof bytes === 'string') {
-        if (!onProgress) return;
-        try {
-          const msg = JSON.parse(bytes);
-          if (msg?.type === 'progress' && Number.isFinite(msg.data?.value) && Number.isFinite(msg.data?.max) && msg.data.max > 0) {
-            onProgress(msg.data.value, msg.data.max);
-          }
-        } catch {}
-        return;
-      }
-      if (!onPreview || !(bytes instanceof ArrayBuffer) || bytes.byteLength <= 8) return;
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (now - lastEmit < 45) return;
-      const header = new DataView(bytes), type = header.getUint32(0);
-      let offset = 8, mime;
-      if (type === 1) mime = header.getUint32(4) === 2 ? 'image/png' : 'image/jpeg';
-      else if (type === 4) {
-        offset += header.getUint32(4);
-        if (offset >= bytes.byteLength) return;
-        try { mime = JSON.parse(new TextDecoder().decode(bytes.slice(8, offset))).image_type; } catch { return; }
-      }
-      if (!['image/jpeg', 'image/png'].includes(mime)) return;
-      lastEmit = now;
-      onPreview(new Blob([bytes.slice(offset)], { type: mime }));
-    };
-
-    const connect = (viaProxy, allowFallback) => {
-      if (closed || signal.aborted) { finishOpen(); return false; }
-      let ws;
-      try { ws = new WebSocket(buildUrl(viaProxy)); } catch {
-        if (allowFallback) return connect(true, false);
-        finishOpen();
-        return false;
-      }
-      socket = ws;
-      ws.binaryType = 'arraybuffer';
-      ws.addEventListener('message', handleMessage);
-      let failed = false;
-      const onFail = () => {
-        if (failed || ready) return;
-        failed = true;
-        if (allowFallback && !closed && !signal.aborted) {
-          connect(true, false);
-        } else {
-          finishOpen();
+    let entry = canPoolPreviewSockets ? sharedPreviewSockets.get(base) : null;
+    if (entry && entry.closed) entry = null;
+    if (!entry) {
+      const clientId = crypto.randomUUID();
+      let resolveOpened;
+      const opened = new Promise(resolve => { resolveOpened = resolve; });
+      const pool = {
+        clientId,
+        socket: null,
+        ready: false,
+        closed: false,
+        settled: false,
+        idleTimer: null,
+        listeners: new Set(),
+        opened,
+        finishOpen() { if (!pool.settled) { pool.settled = true; resolveOpened(); } },
+        cleanup() {
+          pool.closed = true;
+          if (pool.idleTimer) { clearTimeout(pool.idleTimer); pool.idleTimer = null; }
+          pool.finishOpen();
+          if (sharedPreviewSockets.get(base) === pool) sharedPreviewSockets.delete(base);
+          try { pool.socket?.close(); } catch {}
+          pool.socket = null;
+        },
+        scheduleIdleClose() {
+          if (pool.idleTimer) clearTimeout(pool.idleTimer);
+          if (pool.listeners.size > 0 || pool.closed) return;
+          if (!canPoolPreviewSockets) { pool.cleanup(); return; }
+          pool.idleTimer = setTimeout(() => {
+            if (pool.listeners.size === 0) pool.cleanup();
+          }, 90_000);
+          pool.idleTimer.unref?.();
         }
       };
-      ws.addEventListener('open', () => {
-        if (closed) { try { ws.close(); } catch {} return; }
-        ready = true;
-        if (viaProxy) rememberProxy(base);
-        finishOpen();
-      }, { once: true });
-      ws.addEventListener('error', onFail, { once: true });
-      ws.addEventListener('close', onFail, { once: true });
-      return true;
-    };
 
-    const startProxy = allowProxy && proxyPreferred.has(base);
-    if (!connect(startProxy, allowProxy && !startProxy)) return null;
+      const dispatchMessage = event => {
+        if (pool.closed || pool.listeners.size === 0) return;
+        const bytes = event.data;
+        if (typeof bytes === 'string') {
+          let msg;
+          try { msg = JSON.parse(bytes); } catch { return; }
+          for (const listener of pool.listeners) listener.onJson(msg);
+          return;
+        }
+        if (!(bytes instanceof ArrayBuffer) || bytes.byteLength <= 8) return;
+        const header = new DataView(bytes), type = header.getUint32(0);
+        let offset = 8, mime;
+        if (type === 1) mime = header.getUint32(4) === 2 ? 'image/png' : 'image/jpeg';
+        else if (type === 4) {
+          offset += header.getUint32(4);
+          if (offset >= bytes.byteLength) return;
+          try { mime = JSON.parse(new TextDecoder().decode(bytes.slice(8, offset))).image_type; } catch { return; }
+        }
+        if (!['image/jpeg', 'image/png'].includes(mime)) return;
+        const blob = new Blob([bytes.slice(offset)], { type: mime });
+        for (const listener of pool.listeners) listener.onBinary(blob);
+      };
+
+      const connect = (viaProxy, allowFallback) => {
+        if (pool.closed) { pool.finishOpen(); return false; }
+        let ws;
+        try { ws = new WebSocket(buildUrl(viaProxy, clientId)); } catch {
+          if (allowFallback) return connect(true, false);
+          pool.cleanup();
+          return false;
+        }
+        pool.socket = ws;
+        ws.binaryType = 'arraybuffer';
+        ws.addEventListener('message', dispatchMessage);
+        let failed = false;
+        const onFail = () => {
+          if (failed) return;
+          failed = true;
+          if (!pool.ready && allowFallback && !pool.closed) {
+            connect(true, false);
+          } else {
+            pool.cleanup();
+          }
+        };
+        ws.addEventListener('open', () => {
+          if (pool.closed) { try { ws.close(); } catch {} return; }
+          pool.ready = true;
+          if (viaProxy) rememberProxy(base);
+          pool.finishOpen();
+        }, { once: true });
+        ws.addEventListener('error', onFail, { once: true });
+        ws.addEventListener('close', onFail, { once: true });
+        return true;
+      };
+
+      const startProxy = allowProxy && proxyPreferred.has(base);
+      if (!connect(startProxy, allowProxy && !startProxy)) return null;
+      sharedPreviewSockets.set(base, pool);
+      entry = pool;
+    }
+
+    if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
+    let closed = false, lastEmit = 0;
+    const listener = {
+      onJson(msg) {
+        if (closed || signal.aborted) return;
+        if (onProgress && msg?.type === 'progress' && Number.isFinite(msg.data?.value) && Number.isFinite(msg.data?.max) && msg.data.max > 0) {
+          onProgress(msg.data.value, msg.data.max);
+        } else if (onExecuted && msg?.type === 'executed' && String(msg.data?.node || '') === SAVE_NODE_ID) {
+          const img = msg.data?.output?.images?.[0];
+          if (typeof msg.data?.prompt_id === 'string' && typeof img?.filename === 'string' && img.filename) {
+            onExecuted(msg.data.prompt_id, img);
+          }
+        }
+      },
+      onBinary(blob) {
+        if (closed || signal.aborted || !onPreview) return;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastEmit < 45) return;
+        lastEmit = now;
+        onPreview(blob);
+      }
+    };
+    entry.listeners.add(listener);
 
     return {
-      clientId,
+      clientId: entry.clientId,
       async ready() {
-        await Promise.race([opened, delay(signal, 350)]);
-        return ready && !!socket && socket.readyState === 1;
+        if (entry.ready && entry.socket && entry.socket.readyState === 1) return true;
+        await Promise.race([entry.opened, delay(signal, 350)]);
+        return entry.ready && !!entry.socket && entry.socket.readyState === 1;
       },
       close() {
+        if (closed) return;
         closed = true;
-        finishOpen();
-        try { socket?.close(); } catch {}
+        entry.listeners.delete(listener);
+        entry.scheduleIdleClose();
       }
     };
   }
@@ -628,8 +689,9 @@
       // 实时帧（liveSlot）用固定文件名 + overwrite：每帧一个随机名会让 temp 无限增长，
       // 攒到一定数量会触发 ComfyUI 的批量删除确认闸门并直接退出（历史上出现过整机渲染全挂）。
       const random=crypto.getRandomValues(new Uint32Array(2));
-      const name=liveSlot?'wuying-'+slot+'-'+label+'.png'
-        :'wuying-'+label+'-'+random[0]+'-'+random[1]+'.png';
+      const ext=blob?.type==='image/webp'?'.webp':blob?.type==='image/jpeg'?'.jpg':'.png';
+      const name=liveSlot?'wuying-'+slot+'-'+label+ext
+        :'wuying-'+label+'-'+random[0]+'-'+random[1]+ext;
       const upload=new FormData();
       upload.set('image',blob,name);
       upload.set('type',liveSlot?'temp':'input');
@@ -641,6 +703,23 @@
       return path+(uploaded.type==='temp'?' [temp]':'');
     }
     try{
+      // 与上传并行提前复用/预热 WS 连接，消除上传后串行等待 WS 握手的额外往返。
+      const progressCb=(onPreview||onProgress)?(step,total)=>{
+        onProgress?.(step,total);
+        onStatus?.('采样中 '+step+'/'+total+' 步…');
+      }:null;
+      const wsOutputs=new Map();
+      let resolveWsOutput=null;
+      const wsExecutedCb=(pid,img)=>{
+        wsOutputs.set(pid,img);
+        if(promptId&&pid===promptId&&resolveWsOutput){
+          const done=resolveWsOutput;
+          resolveWsOutput=null;
+          done(img);
+        }
+      };
+      sampling=openSamplingPreview(base,onPreview,generationSignal,progressCb,wsExecutedCb);
+      const previewReadyPromise=sampling?sampling.ready():Promise.resolve(false);
       let inputImage,colorGuide,maskImage;
       if(inputBlob){
         onStatus?.('正在上传画面…');
@@ -656,14 +735,8 @@
       }
       onStatus?.('正在提交生成任务…');
       generationSignal.throwIfAborted();
-      // 在上传完成后再建 WS 预览连接：既能复用上传阶段已探测出的同源代理首选项，也避免上传期占用空闲连接。
-      const progressCb=(onPreview||onProgress)?(step,total)=>{
-        onProgress?.(step,total);
-        onStatus?.('采样中 '+step+'/'+total+' 步…');
-      }:null;
-      sampling=openSamplingPreview(base,onPreview,generationSignal,progressCb);
       // Let an already submitted live request return its ID so Stop can cancel it.
-      const preview=await sampling?.ready();
+      const preview=await previewReadyPromise;
       const queued=await request(base,'/prompt',cancelPending?deadline:generationSignal,{
         method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:build(inputImage,colorGuide,maskImage),
           ...(preview?{client_id:sampling.clientId,extra_data:{preview_method:previewMethod}}:{})})
@@ -672,7 +745,24 @@
       if(typeof promptId!=='string'||!promptId)throw new Error('ComfyUI 未返回任务编号。'+serverError(queued));
       generationSignal.throwIfAborted();
       onStatus?.('正在生成…');
-      const output=await waitForImage(base,promptId,generationSignal,pollInterval);
+      let output=wsOutputs.get(promptId)||null;
+      if(!output){
+        if(preview&&typeof AbortController==='function'){
+          const pollCtrl=new AbortController();
+          const pollSignal=AbortSignal.any([generationSignal,pollCtrl.signal]);
+          const pollPromise=waitForImage(base,promptId,pollSignal,pollInterval);
+          pollPromise.catch(()=>{});
+          const wsWait=new Promise(resolve=>{resolveWsOutput=resolve;});
+          try{
+            output=await Promise.race([pollPromise,wsWait]);
+          }finally{
+            resolveWsOutput=null;
+            pollCtrl.abort();
+          }
+        }else{
+          output=await waitForImage(base,promptId,generationSignal,pollInterval);
+        }
+      }
       const params=new URLSearchParams({filename:output.filename,subfolder:output.subfolder||'',type:output.type||'output'});
       onStatus?.('正在下载生成结果…');
       const blob=await request(base,'/view?'+params,generationSignal,{image:true});
@@ -723,16 +813,17 @@
       throw new Error('Qwen-Image-2.1 不能走 SD 实时通道，请用 Qwen 高质量预览（或换回 SD1.5 模型）。');
     }
     if(typeof prompt!=='string'||!prompt.trim())throw new Error('请先输入画面描述。');
-    if(input!=='text'&&(!(sourceImage instanceof Blob)||!sourceImage.size||sourceImage.type!=='image/png')){
-      throw new Error('画面输入需要有效的 PNG 数据。');
+    const validInputBlob=blob=>blob instanceof Blob&&blob.size>0&&['image/png','image/webp','image/jpeg'].includes(blob.type);
+    if(input!=='text'&&!validInputBlob(sourceImage)){
+      throw new Error('画面输入需要有效的图像数据（PNG/WebP/JPEG）。');
     }
-    if(colorGuideImage&&(!(colorGuideImage instanceof Blob)||!colorGuideImage.size||colorGuideImage.type!=='image/png'
-      ||input!=='sketch'||!controlnet))throw new Error('配色参考需为与草图控形图对齐的 PNG。');
+    if(colorGuideImage&&(!validInputBlob(colorGuideImage)
+      ||input!=='sketch'||!controlnet))throw new Error('配色参考需为与草图控形图对齐的图像。');
     // 实时滑块上限 95%，不受 1.5 影响；出图链路的影响力可到 1.5，经 endPercent 提前截断。
     const strength=Math.min(1.5,Math.max(0,Number(options.strength)||0));
     const seed=Number.isInteger(options.seed)&&options.seed>=0?options.seed:crypto.getRandomValues(new Uint32Array(1))[0];
     return runWorkflow({endpoint,inputBlob:input==='text'?null:sourceImage,guideBlob:colorGuideImage,slot,signal,onStatus,onProgress:options.onProgress,
-      cancelPending:true,pollInterval:quality==='live'?180:600,onPreview:quality==='live'?options.onPreview:undefined,
+      cancelPending:true,pollInterval:quality==='live'?180:600,onPreview:options.onPreview,
       previewMethod:options.previewMethod||'auto',
       timeoutMs:options.timeoutMs||(quality==='live'?LIVE_TIMEOUT_MS:undefined),
       build:(inputImage,colorGuide)=>liveWorkflow({...options,inputImage,colorGuide,strength,seed})});
@@ -764,7 +855,7 @@
     out[out.length - 1] = 0;
     return out.map(value => Math.round(value * 1e6) / 1e6).join(', ');
   }
-  function qwenWorkflow({ checkpoint, clip = 'qwen3vl_8b_int8_convrot.safetensors', vae = 'qwen_image_2.1_vae_bf16.safetensors', prompt, negative = '', reference, reference2, seed = 0, resolution = 1024, steps = 8 }) {
+  function qwenWorkflow({ checkpoint, clip = 'qwen3vl_8b_int8_convrot.safetensors', vae = 'qwen_image_2.1_vae_bf16.safetensors', prompt, negative = '', reference, reference2, seed = 0, resolution = 1024, steps = 8, live = false }) {
     const node = (class_type, inputs) => ({ class_type, inputs });
     const graph = {
       '1': node('UNETLoader', { unet_name: checkpoint, weight_dtype: 'default' }),
@@ -778,7 +869,9 @@
       '9': node('ManualSigmas', { sigmas: qwenSigmas(steps) }),
       '10': node('SamplerCustomAdvanced', { noise: ['7', 0], guider: ['8', 0], sampler: ['6', 0], sigmas: ['9', 0], latent_image: ['5', 2] }),
       '12': node('VAEDecode', { samples: ['10', 0], vae: ['4', 0] }),
-      '11': node('SaveImage', { images: ['12', 0], filename_prefix: 'Wuying/qwen21' })
+      '11': live
+        ? node('PreviewImage', { images: ['12', 0] })
+        : node('SaveImage', { images: ['12', 0], filename_prefix: 'Wuying/qwen21' })
     };
     if (reference) {
       graph['14'] = node('LoadImage', { image: reference });
@@ -800,11 +893,12 @@
       throw new Error('请选择 Qwen-Image-2.1 系列模型。');
     }
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('请先输入画面描述。');
-    if (primaryBlob && (!(primaryBlob instanceof Blob) || !primaryBlob.size || primaryBlob.type !== 'image/png')) {
-      throw new Error('参考图需要有效的 PNG 数据。');
+    const validQwenBlob = blob => blob instanceof Blob && blob.size > 0 && ['image/png', 'image/webp', 'image/jpeg'].includes(blob.type);
+    if (primaryBlob && !validQwenBlob(primaryBlob)) {
+      throw new Error('参考图需要有效的图像数据（PNG/WebP/JPEG）。');
     }
-    if (secondaryBlob && (!(secondaryBlob instanceof Blob) || !secondaryBlob.size || secondaryBlob.type !== 'image/png')) {
-      throw new Error('第二张结构参考图需要有效的 PNG 数据。');
+    if (secondaryBlob && !validQwenBlob(secondaryBlob)) {
+      throw new Error('第二张结构参考图需要有效的图像数据（PNG/WebP/JPEG）。');
     }
     const resolution = Number.isInteger(options.resolution) && options.resolution >= 256 && options.resolution <= 4096
       ? options.resolution : 1024;
@@ -819,7 +913,122 @@
       timeoutMs: options.timeoutMs || (options.cancelPending ? LIVE_TIMEOUT_MS : undefined),
       // 实时通道（Qwen 慢速预览）需要取消挂起任务；默认保持旧行为。
       cancelPending: options.cancelPending === true,
-      build: (reference, reference2) => qwenWorkflow({ checkpoint: checkpoint.trim(), prompt, negative, reference, reference2, seed, resolution, steps })
+      build: (reference, reference2) => qwenWorkflow({ checkpoint: checkpoint.trim(), prompt, negative, reference, reference2, seed, resolution, steps, live: options.live === true || options.cancelPending === true })
+    });
+  }
+
+  // FLUX.2 Klein 4B / 9B（分体式 diffusion + Qwen3-4B/8B 编码器 + flux2-vae，4 步蒸馏，CFG 1，极速实时预览）
+  function defaultFlux2KleinClip(checkpoint) {
+    return /(?:^|[._ -])9b(?:[._ -]|$)/i.test(String(checkpoint || ''))
+      ? 'qwen_3_8b_fp8mixed.safetensors'
+      : 'qwen_3_4b_fp8_flux2.safetensors';
+  }
+  function flux2KleinWorkflow({
+    checkpoint,
+    clip,
+    vae = 'flux2-vae.safetensors',
+    prompt,
+    reference,
+    seed = 0,
+    width = 768,
+    height = 576,
+    steps = 4,
+    live = false
+  }) {
+    const node = (class_type, inputs) => ({ class_type, inputs });
+    const w = Math.max(256, Math.round(Number(width || 768) / 16) * 16);
+    const h = Math.max(256, Math.round(Number(height || 576) / 16) * 16);
+    const clipName = clip || defaultFlux2KleinClip(checkpoint);
+    const graph = {
+      '1': node('UNETLoader', { unet_name: checkpoint, weight_dtype: 'default' }),
+      '2': node('CLIPLoader', { clip_name: clipName, type: 'flux2', device: 'default' }),
+      '3': node('VAELoader', { vae_name: vae }),
+      '4': node('CLIPTextEncode', { text: prompt, clip: ['2', 0] }),
+      '5': node('ConditioningZeroOut', { conditioning: ['4', 0] }),
+      '6': node('EmptyFlux2LatentImage', { width: w, height: h, batch_size: 1 }),
+      '7': node('CFGGuider', { model: ['1', 0], cfg: 1, positive: ['4', 0], negative: ['5', 0] }),
+      '8': node('KSamplerSelect', { sampler_name: 'euler' }),
+      '9': node('Flux2Scheduler', { steps, width: w, height: h }),
+      '10': node('RandomNoise', { noise_seed: seed }),
+      '12': node('SamplerCustomAdvanced', { noise: ['10', 0], guider: ['7', 0], sampler: ['8', 0], sigmas: ['9', 0], latent_image: ['6', 0] }),
+      '13': node('VAEDecode', { samples: ['12', 0], vae: ['3', 0] }),
+      '11': live
+        ? node('PreviewImage', { images: ['13', 0] })
+        : node('SaveImage', { images: ['13', 0], filename_prefix: 'Wuying/flux2klein' })
+    };
+    if (reference) {
+      graph['14'] = node('LoadImage', { image: reference });
+      graph['15'] = node('ImageScale', { image: ['14', 0], width: w, height: h, upscale_method: 'lanczos', crop: 'center' });
+      graph['16'] = node('VAEEncode', { pixels: ['15', 0], vae: ['3', 0] });
+      graph['17'] = node('ReferenceLatent', { conditioning: ['4', 0], latent: ['16', 0] });
+      graph['18'] = node('ReferenceLatent', { conditioning: ['5', 0], latent: ['16', 0] });
+      graph['7'].inputs.positive = ['17', 0];
+      graph['7'].inputs.negative = ['18', 0];
+    }
+    return graph;
+  }
+
+  // 运行时按 ComfyUI 实际已安装的 text_encoders 自动匹配 Qwen3-4B / Qwen3-8B（兼容 fp8 / fp4 / bf16）。
+  const flux2ClipCache = new Map();
+  async function resolveFlux2KleinClip(endpoint, checkpoint, signal) {
+    const fallback = defaultFlux2KleinClip(checkpoint);
+    const is9b = /(?:^|[._ -])9b(?:[._ -]|$)/i.test(String(checkpoint || ''));
+    const base = endpointBase(endpoint);
+    let encoders = flux2ClipCache.get(base);
+    if (!encoders) {
+      try {
+        const list = await requestJson(base + '/models/text_encoders', { signal });
+        if (Array.isArray(list) && list.length) {
+          encoders = list.filter(x => typeof x === 'string');
+          flux2ClipCache.set(base, encoders);
+        }
+      } catch {}
+    }
+    if (!encoders?.length) return fallback;
+    if (encoders.includes(fallback)) return fallback;
+    const prefs = is9b
+      ? [/^qwen[_ -]?3[_ -]?8b.*fp8/i, /^qwen[_ -]?3[_ -]?8b/i]
+      : [/^qwen[_ -]?3[_ -]?4b.*fp8/i, /^qwen[_ -]?3[_ -]?4b.*fp4/i, /^qwen[_ -]?3[_ -]?4b/i];
+    for (const re of prefs) {
+      const hit = encoders.find(n => re.test(n.split(/[\\/]/).at(-1)));
+      if (hit) return hit;
+    }
+    return fallback;
+  }
+
+  async function renderFlux2Klein(options) {
+    const { endpoint, checkpoint, prompt, sourceImage, slot, signal, onStatus } = options;
+    if (typeof endpoint !== 'string' || !endpoint.trim()) throw new Error('请先连接 ComfyUI。');
+    if (typeof checkpoint !== 'string' || !/^flux[-_ ]?2[-_ ]?klein/i.test(checkpoint.trim())) {
+      throw new Error('请选择 FLUX.2 Klein 系列模型。');
+    }
+    if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('请先输入画面描述。');
+    const validBlob = blob => blob instanceof Blob && blob.size > 0 && ['image/png', 'image/webp', 'image/jpeg'].includes(blob.type);
+    if (sourceImage && !validBlob(sourceImage)) throw new Error('参考图需要有效的图像数据（PNG/WebP/JPEG）。');
+    const width = Number.isInteger(options.width) && options.width >= 256 ? options.width : 768;
+    const height = Number.isInteger(options.height) && options.height >= 256 ? options.height : 576;
+    const seed = Number.isInteger(options.seed) && options.seed >= 0 ? options.seed : crypto.getRandomValues(new Uint32Array(1))[0];
+    const steps = Number.isInteger(options.steps) && options.steps >= 2 && options.steps <= 16 ? options.steps : 4;
+    const resolvedClip = options.clip || await resolveFlux2KleinClip(endpoint, checkpoint, signal);
+    return runWorkflow({
+      endpoint,
+      inputBlob: sourceImage || null,
+      slot,
+      signal,
+      onStatus,
+      onProgress: options.onProgress,
+      onPreview: options.onPreview,
+      previewMethod: options.previewMethod || 'latent2rgb',
+      pollInterval: options.cancelPending ? 180 : 450,
+      timeoutMs: options.timeoutMs || (options.cancelPending ? LIVE_TIMEOUT_MS : undefined),
+      cancelPending: options.cancelPending === true,
+      build: reference => flux2KleinWorkflow({
+        checkpoint: checkpoint.trim(),
+        clip: resolvedClip,
+        ...(options.vae ? { vae: options.vae } : {}),
+        prompt, reference, seed, width, height, steps,
+        live: options.live === true || options.cancelPending === true
+      })
     });
   }
 
@@ -881,7 +1090,7 @@
     const samplingSeed = Number.isInteger(seed) && seed >= 0 ? seed : crypto.getRandomValues(new Uint32Array(1))[0];
     return runWorkflow({
       endpoint, inputBlob: sourceImage, maskBlob: maskImage, guideBlob: control ? guideImage : null, slot, signal, onStatus, onProgress,
-      onPreview: liveTier ? onPreview : undefined,
+      onPreview,
       previewMethod: previewMethod || 'auto',
       cancelPending: true, pollInterval: liveTier?180:600,
       build: (image, guide, mask) => regionWorkflow({ checkpoint, prompt, negative, denoise, seed: samplingSeed, image, mask, guide, controlnet: control, controlStrength, liveTier })
@@ -942,7 +1151,7 @@
       pollInterval:600,build:image=>imageToolWorkflow({kind,image,model,size})});
   }
 
-  const api = { endpointBase, requestJson, testConnection, testKreaConnection, generate, renderLive, renderQwen, renderKrea, renderRegion, liveWorkflow, distilledProfile, liveLatentSize, qwenWorkflow, kreaWorkflow, runImageTool, workflow };
+  const api = { endpointBase, requestJson, testConnection, testKreaConnection, generate, renderLive, renderQwen, renderFlux2Klein, renderKrea, renderRegion, liveWorkflow, distilledProfile, liveLatentSize, qwenWorkflow, flux2KleinWorkflow, kreaWorkflow, runImageTool, workflow };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof window !== 'undefined') window.WuyingComfy = api;
 }());

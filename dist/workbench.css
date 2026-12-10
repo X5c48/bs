@@ -10,7 +10,7 @@ button:disabled{opacity:.44;cursor:default}
 button.wb-primary,a.wb-primary{background:linear-gradient(180deg,#7d72ff 0%,#685bf0 100%);border-color:rgba(255,255,255,.14);color:white;font-weight:650;box-shadow:0 4px 14px rgba(109,97,246,.28)}
 button.wb-primary:hover:not(:disabled),a.wb-primary:hover{background:linear-gradient(180deg,#8c82ff 0%,#766af7 100%)}
 :focus-visible{outline:2px solid var(--blue);outline-offset:3px}
-.wb-header{height:56px;display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:8px;padding:0 18px;border-bottom:1px solid var(--line);background:#171920f2;backdrop-filter:blur(12px);z-index:2;position:relative}
+.wb-header{height:var(--header-h);display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:8px;padding:0 18px;border-bottom:1px solid var(--line);background:#171920f2;backdrop-filter:blur(12px);z-index:2;position:relative}
 .wb-identity,.wb-logo,.wb-actions{display:flex;align-items:center;gap:10px;min-width:0}
 .wb-logo{font-weight:750;gap:6px;white-space:nowrap}
 .wb-logo img{width:25px;height:25px}
@@ -19,7 +19,7 @@ button.wb-primary:hover:not(:disabled),a.wb-primary:hover{background:linear-grad
 .wb-mode{padding:5px 10px;border:1px solid var(--line);border-radius:5px;font-size:12px;color:#d9d7ff}
 .wb-actions{justify-content:flex-end;font-size:12px}
 .wb-actions>a{padding:5px 2px;color:var(--quiet);white-space:nowrap}
-.wb-shell{height:calc(100dvh - 54px);display:grid;grid-template-columns:minmax(0,1fr) auto}
+.wb-shell{height:calc(100dvh - var(--header-h));display:grid;grid-template-columns:minmax(0,1fr) auto}
 .wb-workarea,.wb-viewport{position:relative;min-width:0;min-height:0}
 .wb-viewport{position:absolute;inset:0;overflow:hidden;outline-offset:-2px;touch-action:none;background-color:var(--page);background-image:radial-gradient(var(--dot) 1px,transparent 1.1px);background-size:18px 18px}
 .wb-viewport[data-panning=true],.wb-viewport[data-tool=hand]{cursor:grab}

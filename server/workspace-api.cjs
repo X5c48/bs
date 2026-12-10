@@ -7,6 +7,8 @@ const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomUUID } = require('node:crypto');
 const { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { extname, join, resolve, sep } = require('node:path');
+const { resolveCanvasSize } = require('../dist/project-store.js');
+const { createCloudGpuManager } = require('./cloud-gpu.cjs');
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const idPattern = /^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
@@ -393,7 +395,16 @@ function servePage(req, res, path, dist) {
   return true;
 }
 
-function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '..', 'dist'), autoStartComfy = false, comfyDir = '', comfyPort = 8188 } = {}) {
+function createWorkspaceServer({
+  directory,
+  staticDirectory = join(__dirname, '..', 'dist'),
+  autoStartComfy = false,
+  autoStartCloud = false,
+  cloudGpuManager = null,
+  idleShutdownMs = 0,
+  comfyDir = '',
+  comfyPort = 8188
+} = {}) {
   const dataDirectory = resolve(directory || join(__dirname, '..', '.wuying-local', 'workspace'));
   const dist = realpathSync(staticDirectory);
   mkdirSync(dataDirectory, { recursive: true });
@@ -504,6 +515,30 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
   });
 
   const comfyLauncher = autoStartComfy ? createComfyAutoLauncher({ comfyDir, port: comfyPort, logFile: join(dataDirectory, 'comfy-auto.log') }) : null;
+  const cloudGpu = cloudGpuManager || (autoStartCloud ? createCloudGpuManager({ logFile: join(dataDirectory, 'cloud-gpu.log') }) : null);
+  let lastHeartbeatAt = 0;
+  let shuttingDown = false;
+  async function shutdownPlatform({ shutdownCloud = true, exitProcess = false } = {}) {
+    if (shuttingDown) return { ok: true, shuttingDown: true };
+    shuttingDown = true;
+    const cloudResult = cloudGpu ? await cloudGpu.stop({ shutdownHost: shutdownCloud }).catch(err => ({ error: err.message })) : null;
+    setTimeout(() => {
+      server.close(() => { if (exitProcess) process.exit(0); });
+      if (exitProcess) setTimeout(() => process.exit(0), 1500).unref();
+    }, 120).unref();
+    return { ok: true, shuttingDown: true, cloud: cloudResult };
+  }
+  let idleTimer = null;
+  if (idleShutdownMs > 0) {
+    idleTimer = setInterval(() => {
+      if (shuttingDown || !lastHeartbeatAt) return;
+      if (Date.now() - lastHeartbeatAt >= idleShutdownMs) {
+        console.log('[物映] 所有网页已关闭超过空闲阈值，正在自动关闭云端与工作区…');
+        void shutdownPlatform({ shutdownCloud: true, exitProcess: true });
+      }
+    }, Math.min(30_000, Math.max(2000, Math.floor(idleShutdownMs / 4))));
+    idleTimer.unref?.();
+  }
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -527,7 +562,32 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
           (((method !== 'GET' && method !== 'HEAD') || req.headers.origin) && req.headers.origin !== origin)) {
         throw new WorkspaceError(403, '当前页面来源无法访问项目。');
       }
-      if (method === 'GET' && path === '/api/workspace/health') return send(res, 200, { workspace: 2, comfyProxy: true });
+      if (method === 'GET' && path === '/api/workspace/health') {
+        return send(res, 200, { workspace: 2, comfyProxy: true, ...(cloudGpu ? { cloudGpu: cloudGpu.status() } : {}) });
+      }
+      if (method === 'POST' && path === '/api/workspace/heartbeat') {
+        lastHeartbeatAt = Date.now();
+        return send(res, 200, { ok: true, lastHeartbeatAt, cloudGpu: cloudGpu ? cloudGpu.status() : null });
+      }
+      if (method === 'POST' && path === '/api/workspace/cloud/start') {
+        if (!cloudGpu) return send(res, 404, { error: '未启用云端算力托管。' });
+        cloudGpu.warmStart();
+        return send(res, 200, { ok: true, cloudGpu: cloudGpu.status() });
+      }
+      if (method === 'POST' && path === '/api/workspace/cloud/stop') {
+        if (!cloudGpu) return send(res, 404, { error: '未启用云端算力托管。' });
+        const body = await readJson(req, 4096).catch(() => ({}));
+        const result = await cloudGpu.stop({ shutdownHost: body?.shutdownHost !== false });
+        return send(res, 200, { ok: true, result, cloudGpu: cloudGpu.status() });
+      }
+      if (method === 'POST' && path === '/api/workspace/shutdown') {
+        const body = await readJson(req, 4096).catch(() => ({}));
+        const result = await shutdownPlatform({
+          shutdownCloud: body?.shutdownCloud !== false,
+          exitProcess: require.main === module
+        });
+        return send(res, 200, result);
+      }
       if (path.startsWith('/api/comfy-proxy/')) {
         await proxyComfyHttp(req, res, parsedUrl, host, comfyLauncher);
         return;
@@ -537,6 +597,11 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
       }
       if (path === '/api/projects' && method === 'POST') {
         const data = await readJson(req, 4096);
+        let canvas;
+        if (Object.hasOwn(data, 'canvas')) {
+          try { canvas = resolveCanvasSize(data.canvas); }
+          catch (error) { throw new WorkspaceError(400, error.message); }
+        }
         const now = Date.now();
         const taken = new Set(sql.list.all(owner).map(row => JSON.parse(row.metadata).name));
         const baseName = nameOf(data.name);
@@ -550,7 +615,8 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
         const project = {
           id: randomUUID(), name: finalName, createdAt: now, updatedAt: now, brief: {
             product: '', scenario: '', goal: '', constraints: '', referenceNotes: ''
-          }, ...(flowBrief ? { flowBrief } : {}), directions: [], adopted: [], notes: [], preferences: { enabled: false, text: '' },
+          }, ...(flowBrief ? { flowBrief } : {}), ...(canvas ? { canvas } : {}),
+          directions: [], adopted: [], notes: [], preferences: { enabled: false, text: '' },
           desk: 'brief', editorPanel: 'derive', activeDraftId: null, presentation: null
         };
         sql.newProject.run(owner, project.id, JSON.stringify(project), JSON.stringify(emptyDocument()), now);
@@ -776,18 +842,30 @@ function createWorkspaceServer({ directory, staticDirectory = join(__dirname, '.
     });
     upstreamReq.end();
   });
-  server.once('close', () => db.close());
+  server.once('close', () => { if (idleTimer) clearInterval(idleTimer); db.close(); });
   server.comfyLauncher = comfyLauncher;
+  server.cloudGpu = cloudGpu;
+  server.shutdownPlatform = shutdownPlatform;
   return server;
 }
 
 if (require.main === module) {
   const autoStartComfy = process.env.WUYING_NO_AUTO_COMFY !== '1';
-  const server = createWorkspaceServer({ autoStartComfy });
+  const autoStartCloud = process.env.WUYING_NO_AUTO_CLOUD !== '1';
+  const idleMinutes = Number(process.env.WUYING_IDLE_SHUTDOWN_MIN || 10);
+  const idleShutdownMs = Number.isFinite(idleMinutes) && idleMinutes > 0 ? idleMinutes * 60 * 1000 : 0;
+  const server = createWorkspaceServer({ autoStartComfy, autoStartCloud, idleShutdownMs });
   server.on('error', error => { console.error('物映工作区启动失败 · ' + error.code); process.exitCode = 1; });
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.once(sig, () => { void server.shutdownPlatform({ shutdownCloud: true, exitProcess: true }); });
+  }
   server.listen(8881, '127.0.0.1', () => {
     console.log('物映工作区  http://127.0.0.1:8881/files.html');
     if (server.comfyLauncher) server.comfyLauncher.warmStart();
+    if (server.cloudGpu?.isConfigured()) {
+      console.log('正在后台连接云端 ComfyUI（wuying-gpu -> http://127.0.0.1:8190）…');
+      server.cloudGpu.warmStart();
+    }
   });
 }
 module.exports = { createWorkspaceServer };

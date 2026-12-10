@@ -71,8 +71,13 @@ button { cursor: pointer; }
 .preview-document::before, .empty-document::before { position: absolute; content: ""; left: 8px; right: 8px; top: 14px; height: 1px; background: currentColor; box-shadow: 0 6px currentColor, 0 12px currentColor; }
 .file-detail { display: grid; align-content: center; min-height: 54px; gap: 3px; padding: 10px 47px 10px 11px; }
 .file-name { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
-.file-rename { position: absolute; right: 8px; bottom: 10px; display: grid; place-items: center; min-width: 32px; min-height: 32px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 19px; line-height: 1; }
-.file-rename:hover { background: var(--raised); color: #f2f3f5; }
+.file-actions { position: absolute; right: 8px; bottom: 10px; }
+.file-actions summary { display: grid; place-items: center; min-width: 32px; min-height: 32px; border-radius: 6px; color: var(--muted); font-size: 19px; line-height: 1; cursor: pointer; list-style: none; }
+.file-actions summary::-webkit-details-marker { display: none; }
+.file-actions summary:hover, .file-actions[open] summary { background: var(--raised); color: #f2f3f5; }
+.file-action-panel { position: absolute; z-index: 1; right: 0; bottom: calc(100% + 4px); display: grid; min-width: 120px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 6px 16px #0006; }
+.file-action-panel button { min-height: 36px; padding: 6px 10px; border: 0; border-radius: 4px; background: transparent; color: inherit; text-align: left; white-space: nowrap; }
+.file-action-panel button:hover, .file-action-panel button:focus-visible { background: var(--raised); }
 .file-time { font-size: 11px; color: var(--muted); }
 .files-empty { display: grid; justify-items: center; text-align: center; padding: min(16vh, 118px) 18px; border: 1px solid var(--line); border-radius: 11px; background: #1a1b1e; }
 .files-empty h2 { margin: 19px 0 0; font-size: 18px; }

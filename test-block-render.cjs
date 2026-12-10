@@ -50,4 +50,19 @@ test('lockedMaterialDirective：按方案级 design.locks 冻结锁定部件材�
 
   const none = blockRender.lockedMaterialDirective({ draft: { parts: [{ ...lampParts[1], locked: false }] } });
   assert.equal(none, '');
+
+  // design.locks 为空对象时，即使 draft part.locked 残留为 true 也不得冻结
+  const drifted = blockRender.lockedMaterialDirective({
+    draft: { parts: [{ ...lampParts[0], locked: true }] },
+    design: { locks: {}, parts: { shade: { name: '灯罩', material: '哑光陶瓷' } } }
+  });
+  assert.equal(drifted, '');
+});
+
+test('image-studio.js 精细渲染正确调用 lockedMaterialDirective（无静默失效的 freezePrompt）', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const src = fs.readFileSync(path.join(__dirname, 'dist', 'image-studio.js'), 'utf8');
+  assert.ok(!src.includes('WuyingBlockRender?.freezePrompt') && !src.includes('WuyingBlockRender.freezePrompt'), '不应调用不存在的 freezePrompt');
+  assert.ok(src.includes('WuyingBlockRender?.lockedMaterialDirective'), 'runFinal 应调用 lockedMaterialDirective');
 });

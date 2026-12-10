@@ -118,6 +118,16 @@ describe('P3 锁定区实时出帧规划与安全判定', () => {
     });
     assert.equal(geomPlan.canReuseLockedPixels, false);
     assert.equal(geomPlan.reason, 'locked-geometry-changed');
+
+    // design.locks 为空时，即使 part.locked=true 也不得回退读取 part.locked
+    const unlockedPlan = render.planLockedLiveFrame({
+      prevParts: baseParts, nextParts: baseParts, locks: {},
+      prevAngle: { azimuth: 0, elevation: 0 }, nextAngle: { azimuth: 0, elevation: 0 },
+      hasPrevFrame: true
+    });
+    assert.equal(unlockedPlan.canReuseLockedPixels, false);
+    assert.equal(unlockedPlan.lockedCount, 0);
+    assert.equal(unlockedPlan.reason, 'no-locked-parts');
   });
 });
 

@@ -97,6 +97,25 @@ test('applyLock 写 design.locks 并双写 draft 部件；design 缺失就地补
   assert.deepEqual(raw.design.locks,{x:true});
 });
 
+test('design.locks 为单一真源：即使 draft part.locked 漂移，所有读接口均以 design.locks 为准',()=>{
+  const asset=draftAsset();
+  design.migrate(asset);
+  // 模拟旧数据漂移：draft.parts 上 base.locked=true、shade.locked=false，但 design.locks 只锁 shade
+  asset.design.locks={shade:true};
+  assert.equal(design.isLocked(asset,'shade'),true);
+  assert.equal(design.isLocked(asset,'base'),false);
+  assert.deepEqual(design.lockedIds(asset),['shade']);
+  assert.equal(design.hasLocked(asset),true);
+  assert.equal(design.lockedCount(asset),1);
+  const synced=design.partsWithLocks(asset);
+  assert.equal(synced.find(p=>p.id==='shade').locked,true);
+  assert.equal(synced.find(p=>p.id==='base').locked,false);
+  // 清空 design.locks 后，即使 part.locked 仍为 true 也视为全部未锁定
+  asset.design.locks={};
+  assert.equal(design.hasLocked(asset),false);
+  assert.equal(design.lockedCount(asset),0);
+});
+
 function outlineBounds(nodes){
   const xs=nodes.map(n=>n.point.x),ys=nodes.map(n=>n.point.y);
   return {minX:Math.min(...xs),maxX:Math.max(...xs),minY:Math.min(...ys),maxY:Math.max(...ys)};

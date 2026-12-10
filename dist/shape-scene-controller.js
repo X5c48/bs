@@ -1025,8 +1025,7 @@
           scene: effectiveScene, size, prompt: extraPrompt,
           liveTier: automatic ? sceneTier : undefined,
           resolve: blobId => (activeEphemeral && blobId === activeEphemeral.blobId ? Promise.resolve(activeEphemeral.blob) : store.getBlob(blobId)),
-          provider: !automatic ? modelPrefs.provider : 'comfy',
-          cloudModel: modelPrefs.cloudModel,
+          provider: !automatic && modelPrefs.provider === 'imageapi' ? 'imageapi' : 'comfy',
           apiProfile: deliveryProfile,
           fallbackEndpoint: modelPrefs.endpoint,
           fallbackCheckpoint: modelPrefs.checkpoint,
@@ -1052,7 +1051,7 @@
         let finalBlob = rawBlob;
         let lockedProtected = false;
         const currentParts = activeEphemeral?.parts || parts();
-        const currentLocks = asset()?.design?.locks || {};
+        const currentLocks = winRef?.WuyingDesignModel?.locksOf ? winRef.WuyingDesignModel.locksOf(asset()) : (asset()?.design?.locks || {});
         const currentAngle = effectiveScene.product?.angle || orbitToDegrees(getOrbit());
         const currentPlacement = effectiveScene.product
           ? { x: effectiveScene.product.x, y: effectiveScene.product.y, scale: effectiveScene.product.scale, rotate: effectiveScene.product.rotate || 0 }

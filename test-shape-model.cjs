@@ -427,6 +427,8 @@ test('splitPart：垂直/斜向切分部件并保留厚度与 Z 深度，锁定�
   assert.throws(()=>parts.splitPart({...body,locked:true},{x:400,y:200},{x:400,y:400},['x','y'],sz),/已锁定/);
   // 未穿过部件拒绝
   assert.throws(()=>parts.splitPart(body,{x:50,y:50},{x:50,y:500},['x','y'],sz),/未穿过部件内部/);
+  assert.throws(()=>parts.splitPart(body,{x:150,y:300},{x:250,y:300},['x','y'],sz),/未穿过部件内部/);
+  assert.throws(()=>parts.splitPart(body,{x:180,y:300},{x:400,y:300},['x','y'],sz),/未穿过部件内部/);
 });
 
 test('mergeParts：重叠/相邻部件合并为单轮廓，分离部件走凸包兜底，锁定项拒绝',()=>{
@@ -449,4 +451,47 @@ test('mergeParts：重叠/相邻部件合并为单轮廓，分离部件走凸包
   // 锁定拒绝 & 少于 2 个拒绝
   assert.throws(()=>parts.mergeParts([{...a,locked:true},b],['a','b'],'m',sz),/已锁定/);
   assert.throws(()=>parts.mergeParts([a],['a'],'m',sz),/至少选中 2 个/);
+});
+
+test('tracePart(preSimplified) 跳过二次简化保留共边精度，harmonizeStructure 限制极薄装饰条 3D 深度',()=>{
+  const sz={width:1024,height:768};
+  // 8 顶点圆角轮廓：preSimplified=true 应完整保留全部 8 个预简化节点，避免二次开放折线简化破坏共边
+  const ring=[
+    {x:220,y:100},{x:580,y:100},{x:600,y:112},{x:600,y:210},
+    {x:580,y:222},{x:220,y:222},{x:200,y:210},{x:200,y:112}
+  ];
+  const traced=parts.tracePart('p-pre','预简化壳体',ring,sz,{preSimplified:true});
+  assert.equal(traced.points.length,ring.length,'preSimplified=true 应原样采纳合法闭合轮廓节点');
+
+  // 极薄装饰条（width=240, height=16, 面积 < body 8% 且 h < w*0.12）即使位于顶部，也不应被按 canopy 拉出整机大深度
+  const body=parts.createPart('body','rectangle','主体',{x:512,y:360,width:420,height:240,angle:0},sz);
+  const thinStrip=parts.createPart('strip','rectangle','顶边薄条',{x:512,y:232,width:240,height:16,angle:0},sz);
+  const asm=parts.harmonizeStructure([body,thinStrip],[
+    {role:'body',proportionClass:'body',depthLayer:0,parentIndex:-1},
+    {role:'top',proportionClass:'canopy',depthLayer:0,parentIndex:-1}
+  ],sz);
+  assert.ok(asm[1].depth<=asm[0].depth*0.55,'极薄装饰条深度应受控，不应拉出整机大深度：'+asm[1].depth+' vs body '+asm[0].depth);
+});
+
+test('建议态部件：锁定或主动编辑自动转为 confirmed=true，拆合产出直接确认',()=>{
+  const sz={width:800,height:600};
+  const s1=parts.createPart('s1','rectangle','建议件1',{x:280,y:300,width:140,height:90,angle:0,confirmed:false},sz);
+  const s2=parts.createPart('s2','rectangle','建议件2',{x:420,y:300,width:140,height:90,angle:0,confirmed:false},sz);
+  assert.equal(s1.confirmed,false,'显式建议态保留 confirmed=false');
+  // 解锁不误确认；锁定立即确认
+  const stillSuggested=parts.updatePart([s1],s1.id,{locked:false},sz)[0];
+  assert.equal(stillSuggested.confirmed,false);
+  const lockedConfirmed=parts.updatePart([s1],s1.id,{locked:true},sz)[0];
+  assert.equal(lockedConfirmed.confirmed,true,'锁定即确认');
+  // 主动编辑位置/改名即确认
+  const movedConfirmed=parts.updatePart([s1],s1.id,{x:290},sz)[0];
+  assert.equal(movedConfirmed.confirmed,true,'拖动位置即确认');
+  const renamedConfirmed=parts.updatePart([s1],s1.id,{name:'主壳体'},sz)[0];
+  assert.equal(renamedConfirmed.confirmed,true,'改名即确认');
+  // 切分与合并产出默认已确认（无 confirmed:false）
+  const [pA,pB]=parts.splitPart(s1,{x:280,y:200},{x:280,y:400},['sa','sb'],sz);
+  assert.notEqual(pA.confirmed,false);
+  assert.notEqual(pB.confirmed,false);
+  const merged=parts.mergeParts([s1,s2],['s1','s2'],'sm',sz).merged;
+  assert.notEqual(merged.confirmed,false);
 });

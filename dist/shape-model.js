@@ -104,11 +104,12 @@
     part.z=Number.isFinite(values.z)?round(values.z):0;
     if(Number.isFinite(values.depthLayer)) part.depthLayer=values.depthLayer;
     if(typeof values.parentId==='string'&&values.parentId) part.parentId=values.parentId;
+    if(values.confirmed===false) part.confirmed=false;
     if(shape==='polygon') part.points=clone(values.points);
     return validate(part,size);
   }
 
-  function tracePart(id,name,stroke,size){
+  function tracePart(id,name,stroke,size,options={}){
     const reject=()=>new Error('请描出一个闭合、面积足够且不自交的轮廓。');
     if(!Array.isArray(stroke)||stroke.length<3) throw reject();
     // 细长笔画（表针、指示线）：全局容差会把两条近似平行的边简化成自交的退化形状。
@@ -120,13 +121,20 @@
     let points=stroke.filter((p,i)=>!i||Math.hypot(p.x-stroke[i-1].x,p.y-stroke[i-1].y)>.25);
     if(points.length>3&&Math.hypot(points[0].x-points.at(-1).x,points[0].y-points.at(-1).y)<tolerance*2) points.pop();
     let accepted=null;
-    for(const t of [tolerance*tolerance,base*base,(tolerance/2)**2]){
-      let simplified=rules.simplifyStroke(points,t);
-      if(simplified.length>3&&Math.hypot(simplified[0].x-simplified.at(-1).x,simplified[0].y-simplified.at(-1).y)<t) simplified.pop();
-      if(simplified.length<3||simplified.length>90) continue;
-      const nodes=simplified.map(point=>({point,in:point,out:point}));
-      const check=rules.inspect({closed:true,nodes});
-      if(check.ok){ accepted=simplified; break; }
+    // 若调用方已执行对称闭合简化（如矢量化拆件），合法且节点数受控时直接采纳，消除二次开放折线简化带来的共边错缝与偏移
+    if(options?.preSimplified&&points.length>=3&&points.length<=90){
+      const rawNodes=points.map(point=>({point,in:point,out:point}));
+      if(rules.inspect({closed:true,nodes:rawNodes}).ok) accepted=points;
+    }
+    if(!accepted){
+      for(const t of [tolerance*tolerance,base*base,(tolerance/2)**2]){
+        let simplified=rules.simplifyStroke(points,t);
+        if(simplified.length>3&&Math.hypot(simplified[0].x-simplified.at(-1).x,simplified[0].y-simplified.at(-1).y)<t) simplified.pop();
+        if(simplified.length<3||simplified.length>90) continue;
+        const nodes=simplified.map(point=>({point,in:point,out:point}));
+        const check=rules.inspect({closed:true,nodes});
+        if(check.ok){ accepted=simplified; break; }
+      }
     }
     // 兜底：若矢量化产出的闭合多边形本身已合法且节点数 <= 90，直接采纳，防止二次简化引发自交导致有效部件被静默丢弃
     if(!accepted&&points.length>=3&&points.length<=90){
@@ -508,8 +516,10 @@
     const lockOnly=Object.keys(patch).length===1&&typeof patch.locked==='boolean';
     if(part.locked&&!lockOnly) throw new Error('该部件已锁定，请先解除锁定。');
     const next={...part};
-    if(lockOnly) next.locked=patch.locked;
-    else{
+    if(lockOnly){
+      next.locked=patch.locked;
+      if(patch.locked===true&&next.confirmed===false) next.confirmed=true;
+    }else{
       for(const key of fields) if(Object.hasOwn(patch,key)) next[key]=round(patch[key]);
       for(const key of ['depth','z']) if(Object.hasOwn(patch,key)) next[key]=round(patch[key]);
       // 描线部件拖节点：points 是归一化局部坐标，只对多边形开放
@@ -521,6 +531,7 @@
         next.name=String(patch.name||'').trim().slice(0,60);
         if(!next.name) throw new Error('请填写部件名称。');
       }
+      if(next.confirmed===false) next.confirmed=true;
     }
     validate(next,size);
     if(!lockOnly&&part.shape==='polygon'&&parts.some(item=>item.locked)){
@@ -936,8 +947,12 @@
       const minDim=Math.min(w,h),maxDim=Math.max(w,h);
       const cls=m.proportionClass||(i===bodyIdx?'body':m.role==='support'?'plinth':m.role==='top'?'canopy':'part');
       let nextDepth=bodyDepth;
+      const isUltraThinStrip=h<w*0.12&&(w*h)<bodyArea*0.08;
       if(i===bodyIdx||cls==='body'){
         nextDepth=bodyDepth;
+      }else if(isUltraThinStrip&&(cls==='plinth'||cls==='canopy')){
+        // 极薄装饰条/窄边禁止按宽底/顶盖拉出整机大深度，防止 3D 预览出现悬空薄片
+        nextDepth=clamp(round(Math.min(h*2.2,bodyDepth*0.45)),12,Math.max(16,round(bodyDepth*0.55)));
       }else if(cls==='plinth'){
         // 宽扁底座/托盘：深度与水平宽度和主体深度协调，不按极小高度压扁
         nextDepth=clamp(round(Math.max(w*0.56,bodyDepth*0.82)),Math.max(24,round(bodyDepth*0.65)),Math.min(260,round(Math.max(w*0.80,bodyDepth*1.15))));
@@ -1070,13 +1085,18 @@
   function splitPart(part,lineA,lineB,ids,size){
     if(!part) throw new Error('请先选择一个部件。');
     if(part.locked) throw new Error('该部件已锁定，先解锁再切分。');
-    if(!lineA||!lineB||Math.hypot(lineB.x-lineA.x,lineB.y-lineA.y)<4){
+    const dx=lineB?.x-lineA?.x,dy=lineB?.y-lineA?.y,length=Math.hypot(dx,dy);
+    if(!Number.isFinite(length)||length<4){
       throw new Error('切分线过短，请拖出穿过部件的线段。');
     }
     const pts=polygon(part);
     const pos=clipPolygonHalfPlane(pts,lineA,lineB,true);
     const neg=clipPolygonHalfPlane(pts,lineA,lineB,false);
-    if(pos.length<3||neg.length<3||polyAreaAbs(pos)<16||polyAreaAbs(neg)<16){
+    // 裁剪可使用直线方程，但拖出的线段必须覆盖实际切口两端。
+    const cut=pos.filter(p=>Math.abs((p.x-lineA.x)*dy-(p.y-lineA.y)*dx)/length<1e-5)
+      .map(p=>((p.x-lineA.x)*dx+(p.y-lineA.y)*dy)/length);
+    if(pos.length<3||neg.length<3||polyAreaAbs(pos)<16||polyAreaAbs(neg)<16||
+       cut.length<2||Math.min(...cut)<-1e-5||Math.max(...cut)>length+1e-5){
       throw new Error('切分线未穿过部件内部，请从部件一侧拖到另一侧。');
     }
     const baseName=String(part.name||'部件').slice(0,56);

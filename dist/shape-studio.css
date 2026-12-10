@@ -10,7 +10,7 @@ button:active:not(:disabled),.shape-button:active{transform:translateY(.5px)}
 button:disabled{opacity:.5;cursor:default}
 a{color:inherit;text-decoration:none}
 :focus-visible{outline:2px solid var(--blue);outline-offset:2px}
-.shape-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 18px;min-height:56px;border-bottom:1px solid var(--line);background:#171920f2;backdrop-filter:blur(12px)}
+.shape-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 18px;min-height:var(--header-h);height:var(--header-h);border-bottom:1px solid var(--line);background:#171920f2;backdrop-filter:blur(12px)}
 .shape-title{min-width:0;flex:1}
 .shape-title span,.shape-title h1{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .shape-title span{font-size:11px;color:var(--quiet)}
@@ -20,7 +20,7 @@ a{color:inherit;text-decoration:none}
 .shape-status:empty{display:none}
 .shape-status[data-error=true]{border-color:rgba(255,140,130,.5);background:rgba(46,24,26,.95);color:var(--danger)}
 .shape-danger{color:var(--danger)}
-.shape-shell{display:grid;grid-template-columns:minmax(160px,205px) minmax(0,1fr) minmax(238px,278px);min-height:calc(100dvh - 54px);align-items:stretch}
+.shape-shell{display:grid;grid-template-columns:minmax(160px,205px) minmax(0,1fr) minmax(238px,278px);min-height:calc(100dvh - var(--header-h));align-items:stretch}
 .shape-parts,.shape-properties{min-width:0;padding:13px;background:var(--surface)}
 .shape-parts{border-inline-end:1px solid var(--line)}
 .shape-properties{border-inline-start:1px solid var(--line)}
@@ -128,6 +128,8 @@ fieldset{min-width:0;border:0;margin:0;padding:0}
 .view-sep { stroke: var(--line2, #b9b5c4); stroke-width: 1; stroke-dasharray: 6 5; vector-effect: non-scaling-stroke; }
 .view-label { fill: #4a4757; font-size: 13px; font-family: var(--font, inherit); font-weight: 600; }
 .shape-stroke[data-locked="true"] { stroke-dasharray: 5 3; }
+.shape-stroke[data-suggested="true"] { stroke-dasharray: 2 3; stroke-opacity: .72; }
+.shape-stroke[data-suggested="true"][data-selected="true"] { stroke-dasharray: none; stroke-opacity: 1; }
 .shape-handle { fill: #fff; stroke: var(--blue, #5645bb); stroke-width: 1.3; }
 /* 视图对齐参考线：证明正视高度=侧视高度、正视宽度=俯视宽度 */
 .view-align { stroke: #c9c4b4; stroke-width: 1; stroke-dasharray: 2 5; opacity: .85; }
@@ -523,5 +525,9 @@ fieldset{min-width:0;border:0;margin:0;padding:0}
 }
 .shape-properties :is(input,textarea,select),.shape-tools button,#shapeParts button{font-size:13px}
 @media(min-width:901px){.shape-shell{grid-template-columns:clamp(145px,13vw,185px) minmax(0,1fr) clamp(250px,22vw,330px)}}
+@media(min-width:901px) and (max-width:1360px){.shape-shell{grid-template-columns:160px minmax(0,1fr) 264px}}
 @media(max-width:900px){.shape-stage-tools{flex-wrap:wrap}.shape-peek svg{height:150px}}
-@media(max-width:560px){.shape-stage{padding:6px}.shape-stage-tools{justify-content:flex-start}.shape-workspace>small{font-size:12px}}
+@media(max-width:560px){.shape-stage{padding:6px}.shape-stage-tools{justify-content:flex-start}.shape-workspace>small{font-size:12px}.focus-toggle{display:none}}
+.focus-toggle[aria-pressed="true"]{color:var(--text);border-color:var(--blue);background:var(--active-soft)}
+body[data-focus-canvas="true"] .shape-shell{grid-template-columns:minmax(0,1fr) !important}
+body[data-focus-canvas="true"] .shape-parts,body[data-focus-canvas="true"] .shape-properties{display:none !important}

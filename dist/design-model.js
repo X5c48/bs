@@ -82,6 +82,28 @@
     return locks;
   }
 
+  function isLocked(asset,partId){
+    return !!(partId&&locksOf(asset)[partId]);
+  }
+
+  function lockedIds(asset){
+    const locks=locksOf(asset);
+    return Object.keys(locks).filter(id=>!!locks[id]);
+  }
+
+  function hasLocked(asset){
+    return lockedIds(asset).length>0;
+  }
+
+  function lockedCount(asset){
+    return lockedIds(asset).length;
+  }
+
+  function partsWithLocks(asset){
+    const locks=locksOf(asset);
+    return (asset?.draft?.parts||[]).map(part=>({...part,locked:!!locks[part.id]}));
+  }
+
   // 写锁定：design.locks 为唯一真实源，同时同步 draft 部件的 locked（双写过渡期，
   // 让像素链路 editRegion/renderRegion 继续按 part.locked 工作）。
   // 在 store.change 回调里调用；design 缺失时就地迁移补建。返回是否找到部件。
@@ -96,5 +118,5 @@
     return true;
   }
 
-  return {partPoints,toOutline,depthOf,fromDraft,needsMigration,migrate,locksOf,applyLock};
+  return {partPoints,toOutline,depthOf,fromDraft,needsMigration,migrate,locksOf,isLocked,lockedIds,hasLocked,lockedCount,partsWithLocks,applyLock};
 });

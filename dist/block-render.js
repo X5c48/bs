@@ -1,9 +1,9 @@
-// P5 体块渲染：由部件 3D 棱柱体块按角度球精确机位生成 深度图 / 透明体块灰模 / Region Map，
-// 并根据方案级 design.locks 与部件材质表编译「锁定部件材质冻结」指令，支持场景板角度球实时联动。
+// P5 2.5D 分层体块代理渲染：由部件棱柱体块按角度球机位生成深度图 / 透明体块灰模 / 分区核验图（Region Map），
+// 并根据方案级 design.locks 与部件材质表编译「语义级锁定部件材质冻结」提示词指令，支持场景板角度球联动。
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./shape-model.js'));
-  else root.WuyingBlockRender = factory(root.WuyingShapeModel);
-})(globalThis, function (shapeModel) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./shape-model.js'), require('./design-model.js'));
+  else root.WuyingBlockRender = factory(root.WuyingShapeModel, root.WuyingDesignModel);
+})(globalThis, function (shapeModel, designModel) {
   'use strict';
 
   const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
@@ -109,12 +109,13 @@
   // 从资产的方案级锁定表（design.locks）与部件材质表提取锁定部件清单
   function lockedPartSpecs(asset) {
     const parts = Array.isArray(asset?.draft?.parts) ? asset.draft.parts : [];
-    const locks = asset?.design?.locks || {};
+    const locks = designModel?.locksOf
+      ? designModel.locksOf(asset)
+      : (asset?.design?.locks || Object.fromEntries(parts.filter(p => p.locked).map(p => [p.id, true])));
     const meta = asset?.design?.parts || {};
     const locked = [];
     for (const part of parts) {
-      const isLocked = locks[part.id] !== undefined ? !!locks[part.id] : !!part.locked;
-      if (!isLocked) continue;
+      if (!locks[part.id]) continue;
       const info = meta[part.id] || {};
       locked.push({
         id: part.id,

@@ -14,7 +14,7 @@
   const toDraft=assetId=>'shape-studio.html'+query+'&asset='+encodeURIComponent(assetId);
   const toImage=assetId=>'image-studio.html'+query+'&asset='+encodeURIComponent(assetId);
   const store=project?window.WuyingWorkspace.open(project.id):null;
-  const urls=new Map();
+  const urls=window.WuyingMediaCache.createUrlCache({maxEntries:60});
   const uid=()=>crypto.randomUUID();
   let doc, selected=undefined, selectedIds=new Set(), trace=false, marqueeMode=false, splitMode=false, gesture, busy=false, controller, comparison;
   let triView=false, orbit={az:0.5,el:0.42}, peekDrag=null;
@@ -22,6 +22,8 @@
 
   const asset=()=>doc?.assets?.[id];
   const parts=()=>asset()?.draft?.parts||[];
+  const isLocked=part=>!!part&&(designModel?.isLocked?designModel.isLocked(asset(),part.id):!!part.locked);
+  const isSuggested=part=>!!part&&part.confirmed===false&&!isLocked(part);
   const active=()=>parts().find(part=>part.id===selected);
   const isSelected=partId=>selectedIds.has(partId)||partId===selected;
   const selectedParts=()=>parts().filter(part=>isSelected(part.id));
@@ -71,7 +73,8 @@
     node.setAttribute('class','shape-stroke'+(invalid?' is-invalid':''));
     node.dataset.part=part.id;
     node.dataset.selected=String(selected);
-    node.dataset.locked=String(part.locked);
+    node.dataset.locked=String(isLocked(part));
+    node.dataset.suggested=String(isSuggested(part));
     node.dataset.changed=String(changed);
     node.dataset.removed=String(removed);
     const title=svg('title');title.textContent=part.name;node.append(title);
@@ -81,7 +84,7 @@
   // 描线部件的节点手柄（P2）：选中、未锁定、非三视图时显示，拖锚点改轮廓
   let pickedNode=null;
   function nodeHandlesOf(part,invalid){
-    if(!part||part.locked||part.shape!=='polygon'||!Array.isArray(part.points)) return [];
+    if(!part||isLocked(part)||part.shape!=='polygon'||!Array.isArray(part.points)) return [];
     const angle=part.angle*Math.PI/180,c=Math.cos(angle),s=Math.sin(angle);
     return part.points.flatMap((point,index)=>{
       const x=part.x+point.x*part.width*c-point.y*part.height*s;
@@ -108,8 +111,7 @@
     });
   }
   function cachedUrl(blobId){
-    if(!urls.has(blobId)) urls.set(blobId,store.getBlob(blobId).then(blob=>blob?URL.createObjectURL(blob):null).catch(()=>null));
-    return urls.get(blobId);
+    return urls.get(blobId,id=>store.getBlob(id).then(blob=>blob?URL.createObjectURL(blob):null));
   }
 
   // ── 三视图布局（融合自结构空间原型）：正视=现有轮廓，侧视/俯视由部件深度推导 ──
@@ -149,12 +151,13 @@
     node.setAttribute('class','shape-stroke');
     node.dataset.part=part.id;
     node.dataset.selected=String(part.id===selected);
-    node.dataset.locked=String(part.locked);
+    node.dataset.locked=String(isLocked(part));
+    node.dataset.suggested=String(isSuggested(part));
     const title=svg('title');title.textContent=part.name;node.append(title);
     return node;
   }
   function depthHandle(part,mode,layout){
-    if(part.locked||part.id!==selected) return null;
+    if(isLocked(part)||part.id!==selected) return null;
     const size=7,node=svg('rect');
     let hx,hy;
     if(mode==='side'){
@@ -220,7 +223,7 @@
         nodes.push(drawPolygon(shown,{selected:sel,invalid:invalid&&part.id===selected}));
       }
       const active=parts().find(part=>part.id===selected);
-      if(active&&!active.locked&&!trace&&!marqueeMode&&!splitMode&&selectedIds.size<=1){
+      if(active&&!isLocked(active)&&!trace&&!marqueeMode&&!splitMode&&selectedIds.size<=1){
         const shown=shownOf(active);
         for(const sx of [-1,1]) for(const sy of [-1,1]){
           const corner=model.world(shown,{x:sx*(.5+8/shown.width),y:sy*(.5+8/shown.height)});
@@ -296,7 +299,7 @@
   peekSvg.onpointerdown=event=>{
     if(event.button!==0) return;
     peekDrag={x:event.clientX,y:event.clientY,az:orbit.az,el:orbit.el,moved:false,hitPartId:event.target?.dataset?.partId||null};
-    peekSvg.setPointerCapture(event.pointerId);
+    try{ peekSvg.setPointerCapture(event.pointerId); }catch{}
     event.preventDefault();
   };
   peekSvg.onpointermove=event=>{
@@ -328,19 +331,19 @@
   if($('peekResetBtn')) $('peekResetBtn').onclick=resetPeekOrbit;
 
   function updateButtons(){
-    const part=active(), picked=selectedParts(), unlockedPicked=picked.filter(p=>!p.locked);
-    const restricted=busy||!part||part.locked;
+    const part=active(), picked=selectedParts(), unlockedPicked=picked.filter(p=>!isLocked(p));
+    const restricted=busy||!part||isLocked(part);
     const multi=picked.length>1;
     $('partFields').disabled=restricted||multi;
     $('removePart').textContent=multi?'删除选中部件 ('+unlockedPicked.length+')':'删除选中部件';
     $('removePart').title=multi?(unlockedPicked.length?'删除 '+unlockedPicked.length+' 个未锁定部件':'选中部件均已锁定，先解锁再删除。')
-      :part?.locked?'先解锁此部件，再删除。':part?'删除「'+part.name+'」':'请先选择一个部件。';
+      :isLocked(part)?'先解锁此部件，再删除。':part?'删除「'+part.name+'」':'请先选择一个部件。';
     $('removePart').disabled=busy||!unlockedPicked.length;
     for(const key of ['generateVariants','variantField','variantAmount','partAiRun','partPrompt']) $(key).disabled=restricted||multi;
     for(const key of ['tracePart','addRectangle','addEllipse','loadExample','toggleLock','vectorize','splitGranularity','lockOthers','marqueeTool','selectAllParts']) $(key).disabled=busy;
     $('tracePart').disabled=busy||triView;
     $('marqueeTool').disabled=busy||triView;
-    $('splitPart').disabled=busy||triView||!part||part.locked||multi;
+    $('splitPart').disabled=busy||triView||!part||isLocked(part)||multi;
     if($('splitPart').disabled&&splitMode) splitMode=false;
     $('mergeParts').textContent=unlockedPicked.length>=2?'合并部件 ('+unlockedPicked.length+')':'合并部件';
     $('mergeParts').disabled=busy||unlockedPicked.length<2;
@@ -359,7 +362,7 @@
     if(selected===undefined&&items.length) selectSingle(items.at(-1).id);
     if(selected&&!selectedIds.has(selected)) selectedIds.add(selected);
     const pickedCount=selectedIds.size;
-    $('partCount').textContent=items.length+' 个 · '+(pickedCount>1?'已选 '+pickedCount+' · ':'')+items.filter(part=>part.locked).length+' 锁定';
+    $('partCount').textContent=items.length+' 个 · '+(pickedCount>1?'已选 '+pickedCount+' · ':'')+items.filter(isLocked).length+' 锁定';
     $('triToggleWrap').hidden=!items.length;
     $('shapeParts').replaceChildren(...items.map(part=>{
       const row=element('li');
@@ -376,7 +379,7 @@
         renderControls();renderCanvas();
       });
       button.setAttribute('aria-pressed',String(isSelected(part.id)));
-      button.append(element('span',part.name),element('small',part.locked?'已锁定':model.shapeNames[part.shape]));
+      button.append(element('span',part.name),element('small',isLocked(part)?'已锁定':isSuggested(part)?'建议':model.shapeNames[part.shape]));
       row.append(button);return row;
     }));
     const part=active(), picked=selectedParts();
@@ -389,8 +392,8 @@
     $('splitGranularity').hidden=hideSplit;
     $('loadExample').hidden=!!parts().length||!!asset().draft.reference;
     if(picked.length){
-      const allLocked=picked.every(p=>p.locked);
-      $('toggleLock').textContent=picked.length>1?(allLocked?'全部解锁':'全部锁定'):(part.locked?'解除锁定':'锁定部件');
+      const allLocked=picked.every(isLocked);
+      $('toggleLock').textContent=picked.length>1?(allLocked?'全部解锁':'全部锁定'):(isLocked(part)?'解除锁定':'锁定部件');
       $('toggleLock').setAttribute('aria-pressed',String(allLocked));
       if(part) for(const [key,control] of Object.entries(fields)) control.value=part[key];
     }
@@ -399,7 +402,7 @@
       marqueeMode?'在画布上拖出选框即可批量框选部件（按住 Shift 叠加选择），选好后可一起拖动、锁定、规整或按 Delete 删除。':
       picked.length>1?'已选中 '+picked.length+' 个部件：可直接一起拖动位置、批量锁定、规整或按 Delete 删除（Ctrl+Z 撤回）。':
       triView?'正视格拖动部件；侧视格左右拖、俯视格前后拖调整深度位置；方块手柄调整厚度。':
-      items.length?'空白处拖动可框选，Ctrl+A 全选，Ctrl+Z 撤回；选中部件可拖动位置或改节点。':'添加基本形状，用「描轮廓」沿底图勾画，或用「矢量化并规整底图」自动拆分线稿。';
+      items.length?'空白处拖动可框选，Ctrl+A 全选，Ctrl+Z 撤回；选中部件可拖动位置或改节点。':'添加基本形状，用「描轮廓」沿底图勾画，或用「识别轮廓拆分部件」自动拆分线稿。';
     updateButtons();
   }
 
@@ -603,7 +606,7 @@
   $('tracePart').onclick=()=>{ trace=!trace; if(trace){ marqueeMode=false; splitMode=false; } renderControls(); renderCanvas(); };
   $('splitPart').onclick=()=>{ splitMode=!splitMode; if(splitMode){ trace=false; marqueeMode=false; show('在选中部件上拖出一条切分线，将其一分为二。'); } renderControls(); renderCanvas(); };
   $('mergeParts').onclick=()=>{
-    const targets=selectedParts().filter(p=>!p.locked);
+    const targets=selectedParts().filter(p=>!isLocked(p));
     if(targets.length<2) return;
     const newId=uid();
     void task(async()=>{
@@ -636,7 +639,7 @@
   $('toggleLock').onclick=()=>void task(async()=>{
     const picked=selectedParts();
     if(!picked.length) return;
-    const nextLocked=!picked.every(p=>p.locked);
+    const nextLocked=!picked.every(isLocked);
     await saveDraft((items,source)=>{
       let cur=items;
       for(const p of picked){
@@ -654,7 +657,7 @@
     const keep=new Set(picked.map(p=>p.id));
     await saveDraft((items,source)=>{
       for(const item of items) designModel.applyLock(source,item.id,!keep.has(item.id));
-      return items.map(item=>({...item,locked:!keep.has(item.id)}));
+      return items.map(item=>({...item,locked:!keep.has(item.id),...(!keep.has(item.id)&&item.confirmed===false?{confirmed:true}:{})}));
     },picked.length>1?'已锁定其余部件，保留选中的 '+picked.length+' 个部件可改。':'已锁定其余部件，只保留「'+picked[0].name+'」可改。');
   });
   // 矢量化底图：兼容线稿与三维渲染图 → 自动识别轮廓 → 规则几何/复合矩形/平滑曲线优化 → 逐个描线部件
@@ -682,12 +685,12 @@
     context.drawImage(image,dx,dy,dw,dh);
     const pixels=context.getImageData(0,0,sheet.width,sheet.height);
     const granularity=$('splitGranularity')?.value||'standard';
-    const maxParts=granularity==='coarse'?10:granularity==='fine'?30:22;
-    const minAreaFactor=granularity==='coarse'?0.0018:granularity==='fine'?0.00035:0.00065;
-    const detected=vectorize.detectFromImage(pixels.data,sheet.width,sheet.height,
-      {minPixels:Math.round(sheet.width*sheet.height/9000),minArea:sheet.width*sheet.height*minAreaFactor,maxParts,granularity});
+    const maxParts=granularity==='coarse'?8:granularity==='fine'?22:16;
+    const minAreaFactor=granularity==='coarse'?0.0018:granularity==='fine'?0.00055:0.00065;
+    const vecOpts={minPixels:Math.round(sheet.width*sheet.height/9000),minArea:sheet.width*sheet.height*minAreaFactor,maxParts,granularity};
+    const detected=window.WuyingCompute?await window.WuyingCompute.detectFromImage(pixels.data,sheet.width,sheet.height,vecOpts):vectorize.detectFromImage(pixels.data,sheet.width,sheet.height,vecOpts);
     const found=detected.parts;
-    if(!found.length) throw new Error('底图里没找到可拆分的轮廓线：可切换到「精细拆分」，或先回到草图跑一次「整理线稿」再试。');
+    if(!found.length) throw new Error('底图里没找到可拆分的轮廓线。可切换到「精细拆分」，或用「描轮廓」手动添加部件。');
     let created=0, curvedCount=0, insetCount=0;
     const modeLabel=detected.mode==='render'?'三维轮廓分件':'线稿轮廓分件';
     const granLabel=granularity==='coarse'?'粗分':granularity==='fine'?'精细':'标准';
@@ -701,7 +704,7 @@
     });
     await saveDraft((items,source0)=>{
       // 保留已锁定的部件，替换旧的未锁定部件，并跳过与已锁部件高度重叠的候选，避免反复拆分重叠
-      const next=items.filter(item=>item.locked);
+      const next=items.filter(isLocked);
       const lockedBoxes=next.map(item=>model.outlineBounds(item));
       const newParts=[],newLayouts=[],origToNew=new Map();
       for(let idx=0;idx<found.length;idx++){
@@ -712,16 +715,20 @@
           const seq=String(next.length+newParts.length+1).padStart(2,'0');
           const tag=roleTag(role);
           const label=tag?'部件 '+seq+'（'+tag+'）':'部件 '+seq;
-          const traced=model.tracePart(uid(),label,candidate.points,source0);
-          const fit=model.regularize(traced,source0);
+          const traced=model.tracePart(uid(),label,candidate.points,source0,{preSimplified:true});
           let chosen=traced;
-          const origBox=model.outlineBounds(traced);
-          const accept=fit.ok && (fit.target==='compound' ? fit.score>=.78 : fit.score>=.85);
-          if(accept){
-            // 位置偏差守卫：仅当规整为标准几何体且包围盒 IoU ≥ 0.86 时采纳；其余保持精准贴合轮廓线的锐利多边形，避免自动贝塞尔圆化导致直线结构塌陷变形
-            const fitBox=model.outlineBounds(fit.part);
-            if(boxIouFn(origBox,fitBox)>=0.86){
-              chosen=fit.part;
+          // 仅对内嵌部件或孤立无接触拼接的部件自动尝试规整，避免标准几何体替换破坏相邻部件严丝合缝的共享边界
+          const canAutoRegularize=(candidate.layout?.depthLayer||0)>0||!(candidate.layout?.connections?.length);
+          if(canAutoRegularize){
+            const fit=model.regularize(traced,source0);
+            const origBox=model.outlineBounds(traced);
+            const accept=fit.ok && (fit.target==='compound' ? fit.score>=.78 : fit.score>=.85);
+            if(accept){
+              // 位置偏差守卫：仅当规整为标准几何体且包围盒 IoU ≥ 0.86 时采纳；其余保持精准贴合轮廓线的锐利多边形
+              const fitBox=model.outlineBounds(fit.part);
+              if(boxIouFn(origBox,fitBox)>=0.86){
+                chosen=fit.part;
+              }
             }
           }
           if((candidate.layout?.depthLayer||0)>0) insetCount++;
@@ -747,17 +754,17 @@
       const assembled=model.harmonizeStructure
         ? model.harmonizeStructure(newParts,mappedLayouts,source0)
         : newParts;
-      for(const p of assembled) next.push(p);
+      for(const p of assembled) next.push({...p,confirmed:false});
       return next;
-    },()=>'已按'+modeLabel+'（'+granLabel+'）解析并拆分为 '+created+' 个独立部件'
+    },()=>'已按'+modeLabel+'（'+granLabel+'）解析并拆分为 '+created+' 个建议部件'
       +(insetCount?'（含 '+insetCount+' 个内嵌层级部件）':'')
-      +(curvedCount?'（含 '+curvedCount+' 条平滑曲线，可拖节点、框选或 Ctrl+Z 撤回）':'')+'。');
+      +'，锁定或微调即自动确认。');
     if(created){ selected=null; selectedIds=new Set(); }
   }
   $('vectorize').onclick=()=>void task(vectorizeReference);
   $('splitGranularity').onchange=()=>{ if(asset()?.draft?.reference&&!busy) void task(vectorizeReference); };
   function removeSelectedParts(){
-    const picked=selectedParts().filter(p=>!p.locked);
+    const picked=selectedParts().filter(p=>!isLocked(p));
     if(!picked.length) return;
     const removeSet=new Set(picked.map(p=>p.id));
     const firstIndex=parts().findIndex(item=>removeSet.has(item.id));
@@ -786,7 +793,7 @@
   $('partForm').onsubmit=event=>{
     event.preventDefault();
     const part=active();
-    if(!part||part.locked) return;
+    if(!part||isLocked(part)) return;
     const patch=Object.fromEntries(Object.entries(fields).map(([key,control])=>[key,key==='name'?control.value:control.valueAsNumber]));
     void task(()=>saveDraft((items,source)=>model.updatePart(items,part.id,patch,source),'已更新 '+part.name+' 的参数。'));
   };
@@ -800,7 +807,7 @@
     const part=active(), picked=selectedParts();
     const hint=$('tidyHint'),suggest=$('tidySuggest');
     const buttons=[...document.querySelectorAll('[data-tidy]')];
-    const unlockedPolys=picked.filter(p=>!p.locked&&p.shape==='polygon');
+    const unlockedPolys=picked.filter(p=>!isLocked(p)&&p.shape==='polygon');
     const editable=unlockedPolys.length>0;
     for(const button of buttons) button.disabled=!editable;
     suggest.disabled=!editable;
@@ -811,7 +818,7 @@
       return;
     }
     if(!part){hint.textContent='先选中一个部件。';suggest.hidden=false;suggest.textContent='按建议规整';return;}
-    if(part.locked){hint.textContent='部件已锁定，先解除锁定再规整。';suggest.hidden=false;suggest.textContent='按建议规整';return;}
+    if(isLocked(part)){hint.textContent='部件已锁定，先解除锁定再规整。';suggest.hidden=false;suggest.textContent='按建议规整';return;}
     if(part.shape!=='polygon'){
       hint.textContent='已经是标准'+model.shapeNames[part.shape]+'，拖节点或用参数微调即可。';
       suggest.hidden=false;suggest.textContent='按建议规整';return;
@@ -828,7 +835,7 @@
       :'自由造型不会被强行掰圆；需要的话在下面手动选一个标准形。';
   }
   function applyTidy(target){
-    const picked=selectedParts().filter(p=>!p.locked&&p.shape==='polygon');
+    const picked=selectedParts().filter(p=>!isLocked(p)&&p.shape==='polygon');
     if(!picked.length||busy) return;
     if(picked.length>1){
       let count=0;
@@ -874,7 +881,7 @@
   $('variantForm').onsubmit=event=>{
     event.preventDefault();
     const part=active(), revision=asset().draft.revision, key=$('variantField').value, amount=$('variantAmount').valueAsNumber;
-    if(!part||part.locked) return;
+    if(!part||isLocked(part)) return;
     void task(async()=>{
       let count=0,lineage;
       try{
@@ -933,7 +940,7 @@
   }
   function insertAt(event){
     const part=active();
-    if(busy||trace||triView||part?.shape!=='polygon'||part.locked) return;
+    if(busy||trace||triView||part?.shape!=='polygon'||isLocked(part)) return;
     const hit=model.nearestSegment(part,canvasPoint(event));
     if(hit.distance*canvas.getScreenCTM().a>10||hit.t<.002||hit.t>.998) return;
     const result=model.editNode(part,hit.index,'insert',hit.t);
@@ -941,10 +948,19 @@
     commitNodes(part,result,'已在线段上添加节点。');
     return true;
   }
+  function setFocusCanvas(next){
+    const on=typeof next==='boolean'?next:document.body.dataset.focusCanvas!=='true', btn=$('shapeFocusToggle');
+    document.body.dataset.focusCanvas=String(on);
+    if(btn){btn.setAttribute('aria-pressed',String(on));btn.textContent=on?'展开面板':'纯净画布';}
+    requestAnimationFrame(()=>renderCanvas());
+  }
+  $('shapeFocusToggle')?.addEventListener('click',()=>setFocusCanvas());
+
   document.addEventListener('keydown',event=>{
     if(busy||gesture) return;
     const tag=document.activeElement?.tagName;
     if(tag==='INPUT'||tag==='TEXTAREA'||tag==='SELECT'||document.activeElement?.isContentEditable) return;
+    if(event.key==='Tab'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){event.preventDefault();setFocusCanvas();return;}
     const mod=event.ctrlKey||event.metaKey;
     if(mod&&event.key.toLowerCase()==='z'){
       event.preventDefault();
@@ -967,12 +983,12 @@
     }
     if((event.key==='Delete'||event.key==='Backspace')&&!triView&&!trace){
       const part=active();
-      if(part&&!part.locked&&pickedNode?.id===part.id&&selectedIds.size<=1){
+      if(part&&!isLocked(part)&&pickedNode?.id===part.id&&selectedIds.size<=1){
         event.preventDefault();
         const result=model.editNode(part,pickedNode.index,'delete');
         if(result.ok) pickedNode=null;
         commitNodes(part,result,'已删除选中节点。');
-      }else if(selectedParts().some(p=>!p.locked)){
+      }else if(selectedParts().some(p=>!isLocked(p))){
         event.preventDefault();
         void removeSelectedParts();
       }
@@ -996,11 +1012,11 @@
     }
     if(event.target.dataset.scale&&!layout&&!marqueeMode){
       const part=active();
-      if(!part||part.locked) return;
+      if(!part||isLocked(part)) return;
       gesture={id:event.pointerId,kind:'scale',sx:Number(event.target.dataset.sx),sy:Number(event.target.dataset.sy),start,source:part,part};
     }else if(splitMode&&!layout){
       const part=active();
-      if(part&&!part.locked) gesture={id:event.pointerId,kind:'split',start,current:start,source:part};
+      if(part&&!isLocked(part)) gesture={id:event.pointerId,kind:'split',start,current:start,source:part};
     }else if(trace&&!layout){
       gesture={id:event.pointerId,points:[start]};
     }else if(marqueeMode&&!layout){
@@ -1010,7 +1026,7 @@
       if(nodeEl){
         // P2 节点拖动：描线部件的锚点，未锁定时才可拖
         const part=parts().find(item=>item.id===nodeEl.dataset.part);
-        if(part&&!part.locked&&part.shape==='polygon'){
+        if(part&&!isLocked(part)&&part.shape==='polygon'){
           pickedNode={id:part.id,index:Number(nodeEl.dataset.node)};
           canvas.focus({preventScroll:true});
           selectSingle(part.id);renderControls();
@@ -1020,7 +1036,7 @@
       const handle=event.target.closest('[data-handle]');
       if(handle){
         const part=parts().find(item=>item.id===handle.dataset.part);
-        if(part&&!part.locked){
+        if(part&&!isLocked(part)){
           selectSingle(part.id);renderControls();
           gesture={id:event.pointerId,kind:'depth',mode:handle.dataset.handle==='depth-side'?'side':'top',
             start,source:part,part,layout};
@@ -1040,10 +1056,10 @@
           if(!isSelected(part.id)) selectSingle(part.id);
           else selected=part.id;
           renderControls();
-          const movers=selectedParts().filter(p=>!p.locked);
+          const movers=selectedParts().filter(p=>!isLocked(p));
           if(!layout&&movers.length>1){
             gesture={id:event.pointerId,kind:'move-multi',start,sources:movers,movedMap:new Map(movers.map(p=>[p.id,p])),dx:0,dy:0};
-          }else if(!part.locked){
+          }else if(!isLocked(part)){
             if(!layout) gesture={id:event.pointerId,kind:'move',start,source:part,part,layout};
             else if(start.x>layout.side.x) gesture={id:event.pointerId,kind:'z',axis:'x',start,source:part,part,layout};
             else if(start.y>layout.top.y) gesture={id:event.pointerId,kind:'z',axis:'y',start,source:part,part,layout};
@@ -1228,7 +1244,7 @@
   $('partAiForm').onsubmit=event=>{
     event.preventDefault();
     const part=active(), draft=asset().draft;
-    if(!part||part.locked) return;
+    if(!part||isLocked(part)) return;
     const prompt=$('partPrompt').value.trim();
     if(!prompt){show('请输入当前部件需要改动的内容。',true);$('partPrompt').focus();return;}
     const prefs=flow.modelPrefs();
@@ -1309,7 +1325,7 @@
     controller?.abort();
     sceneCtrl?.dispose(event.persisted);
     if(!event.persisted){
-      for(const pending of urls.values()) void pending.then(url=>{if(url)URL.revokeObjectURL(url);});
+      urls.clear();
     }
   });
 

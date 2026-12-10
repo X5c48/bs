@@ -5,10 +5,12 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#1a1b1d">
   <title>物映 · 图像工作室</title>
+  <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="image-studio.css">
   <link rel="stylesheet" href="workspace-variation.css">
   <script defer src="project-store.js"></script>
   <script defer src="workspace-store.js"></script><script src="workspace-account.js" defer></script>
+  <script defer src="media-cache.js"></script>
   <script defer src="comfy.js"></script>
   <script defer src="image-selection.js"></script>
   <script defer src="sketch-rules.js"></script>
@@ -22,6 +24,7 @@
   <script defer src="workspace-workflow.js"></script>
   <script defer src="workspace-variation.js"></script>
   <script defer src="inflate-mesh.js"></script>
+  <script defer src="compute-client.js"></script>
   <script defer src="angle-sphere.js"></script>
   <script defer src="view3d.js"></script>
   <script defer src="flow-stages.js"></script>
@@ -29,6 +32,7 @@
   <script defer src="ortho-sheet.js"></script>
   <script defer src="block-render.js"></script>
   <script defer src="sketch-explore.js"></script><script defer src="sketch-module.js"></script>
+  <script defer src="studio-compare.js"></script>
   <script defer src="image-studio.js"></script>
 </head>
 <body>
@@ -58,6 +62,7 @@
     </div>
     <div class="header-actions">
       <span id="studioSaved" class="saved-status" role="status">载入中</span>
+      <button id="studioFocusToggle" type="button" class="button subtle focus-toggle" aria-pressed="false" title="折叠两侧面板进入纯净画布（快捷键 Tab）">纯净画布</button>
       <button id="studioExport" type="button" class="button"><svg><use href="#i-download"/></svg>导出 PNG</button>
     </div>
   </header>
@@ -240,6 +245,21 @@
             <button type="button" class="button subtle" id="studioThemeClear">清除内容</button>
             <button type="button" class="button primary" id="studioThemeDone">完成</button>
           </div>
+        </div>
+        <div class="quick-dock" id="studioQuickDock" aria-label="高频快捷生成条">
+          <div class="quick-dock-tools" id="quickSelectTools" hidden>
+            <button type="button" class="icon quick-tool" id="quickRectSelect" data-quick-tool="rect" title="矩形选区 (M)" aria-label="矩形选区" aria-pressed="false"><svg><use href="#i-rect"/></svg></button>
+            <button type="button" class="icon quick-tool" id="quickLassoSelect" data-quick-tool="lasso" title="套索选区 (L)" aria-label="套索选区" aria-pressed="false"><svg><use href="#i-lasso"/></svg></button>
+            <button type="button" class="button subtle" id="quickClearSelection" hidden>清除选区</button>
+          </div>
+          <input type="text" id="quickPrompt" class="quick-prompt" maxlength="2000" placeholder="描述材质、配色或光影，回车即刻生成…" aria-label="快捷提示词">
+          <label class="quick-strength" id="quickStrengthField" title="草图影响力 / 改动强度">
+            <span>影响</span>
+            <input type="range" id="quickStrength" min="0" max="150" value="80" aria-label="快捷影响力">
+            <output id="quickStrengthValue">80%</output>
+          </label>
+          <select id="quickStyle" class="quick-style" aria-label="快捷风格预设"></select>
+          <button type="button" class="button primary quick-run" id="quickGenerate">生成</button>
         </div>
       </div>
       <footer class="editor-footer"><span id="studioDimensions"></span><span id="studioHint">在画布上绘画</span></footer>
@@ -472,8 +492,28 @@
   </main>
 
   <dialog id="studioCompare" class="compare-dialog" aria-labelledby="compareHeading">
-    <header class="pane-header"><h2 id="compareHeading">并排对比</h2><span id="studioCompareMeta" class="compare-meta"></span><button type="button" class="icon" id="studioCloseCompare" aria-label="关闭"><svg><use href="#i-close"/></svg></button></header>
+    <header class="pane-header">
+      <h2 id="compareHeading">并排对比</h2>
+      <span id="studioCompareMeta" class="compare-meta"></span>
+      <div class="compare-tools" aria-label="对比视图工具">
+        <button type="button" class="button subtle" id="studioCompareZoomOut" title="缩小">−</button>
+        <span id="studioCompareZoomValue" class="compare-zoom-val">100%</span>
+        <button type="button" class="button subtle" id="studioCompareZoomIn" title="同步放大细节">＋</button>
+        <button type="button" class="button subtle" id="studioCompareReset" disabled>重置</button>
+        <button type="button" class="button" id="studioCompareSplitToggle" aria-pressed="false" title="用拉帘叠图对比源图与当前选中候选">A/B 拉帘</button>
+      </div>
+      <button type="button" class="icon" id="studioCloseCompare" aria-label="关闭"><svg><use href="#i-close"/></svg></button>
+    </header>
     <div id="studioCompareGrid" class="compare-grid"></div>
+    <div id="studioCompareSplit" class="compare-split" hidden>
+      <div id="studioCompareBefore" class="compare-split-layer is-before"></div>
+      <div id="studioCompareAfter" class="compare-split-layer is-after"></div>
+      <div id="studioCompareSplitLine" class="curtain-line compare-split-line" role="slider" aria-label="对比弹窗拉帘滑杆" aria-valuemin="5" aria-valuemax="95" aria-valuenow="50" tabindex="0">
+        <span class="curtain-knob" aria-hidden="true">⇄</span>
+      </div>
+      <span id="studioCompareBeforeTag" class="curtain-tag is-before">源图</span>
+      <span id="studioCompareAfterTag" class="curtain-tag is-after">候选</span>
+    </div>
     <footer class="compare-actions">
       <span id="studioCompareStatus" class="run-status" role="status"></span>
       <button type="button" class="button" id="studioComparePromote" disabled>放到工作台</button>
@@ -500,11 +540,7 @@
     <header class="pane-header"><h2 id="connectionHeading">出图模型</h2><button type="button" class="icon" id="studioCloseConnection" aria-label="关闭"><svg><use href="#i-close"/></svg></button></header>
     <form id="studioConnectForm">
       <label for="studioProvider">出图来源</label>
-      <select id="studioProvider"><option value="runninghub">RunningHub 云端 API</option><option value="comfy">本机 ComfyUI</option><option value="imageapi">自定义图片 API</option></select>
-      <div id="studioCloudFields" class="connection-group">
-        <label for="studioCloudModel">RunningHub 模型</label><select id="studioCloudModel"><option value="qwen-image-2.0-edit">千问 2.0 图像编辑（推荐起步）</option><option value="seedream-v4.5">Seedream 4.5 图生图</option><option value="seedream-v5-pro">Seedream V5 Pro · 稳定版</option><option value="omni-v2">全能图片 V2 · 官方稳定版</option><option value="omni-g2">全能图片 G-2 · 官方稳定版</option></select>
-        <p class="run-status">在「后台管理」填写 RunningHub 密钥。</p>
-      </div>
+      <select id="studioProvider"><option value="comfy">本机 ComfyUI</option><option value="imageapi">自定义图片 API</option></select>
       <div id="studioImageApiFields" class="connection-group" hidden>
         <label for="studioImageApi">图片接口</label><select id="studioImageApi"></select>
       </div>

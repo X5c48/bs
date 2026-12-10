@@ -37,7 +37,7 @@
         <div class="result"><span id="emptyImage">测试图会显示在这里</span><img id="outputImage" alt="出图接口生成的测试图" hidden></div>
       </section>
     </div>
-    <footer>保存后，在工作台打开「连接 AI」，选「通过出图后台」，再点「连接出图后台」。用 RunningHub 时见下方 04，然后在工作台「出图模型」里选 RunningHub。</footer>
+    <footer>保存后，在工作台打开「连接 AI」，选「通过出图后台」，再点「连接出图后台」。</footer>
     <section class="concept-settings" id="conceptSettings" aria-labelledby="conceptTitle">
       <div class="section-head"><span>03</span><h2 id="conceptTitle">设计智能体 · 文字模型</h2></div>
       <p class="muted">配置支持 Chat Completions 的文字模型，用于根据设计简报提出造型方向。</p>
@@ -51,16 +51,6 @@
         <div class="actions"><button class="primary" type="submit">保存文字模型配置</button><button type="button" id="clearConceptKey" disabled>清除文字密钥</button></div>
       </form>
       <p class="feedback" id="conceptConfigStatus" role="status"></p>
-    </section>
-    <section class="concept-settings" id="hubSettings" aria-labelledby="hubTitle">
-      <div class="section-head"><span>04</span><h2 id="hubTitle">RunningHub · 云端出图</h2></div>
-      <p class="muted">标准模型 API 只接受「企业级-共享」API Key（RunningHub 控制台 → API 调用）。密钥只留在本机后台，重启后需重新填写，也可用环境变量 WUYING_RUNNINGHUB_KEY 预置。</p>
-      <form id="hubForm">
-        <label>RunningHub API Key<input id="hubKey" type="password" maxlength="512" autocomplete="new-password" placeholder="粘贴企业级-共享 API Key" spellcheck="false"><small id="hubKeyHint">尚未填写密钥。</small></label>
-        <div class="actions"><button class="primary" type="submit">保存密钥</button><button type="button" id="hubTest" disabled>测试并查看余额</button><button type="button" id="hubClear" disabled>清除密钥</button></div>
-      </form>
-      <p class="feedback" id="hubStatus" role="status"></p>
-      <p class="muted" id="hubModels"></p>
     </section>
   </main>
 </body>

@@ -3,7 +3,7 @@
   if (!await window.WuyingLocalWorkspace.requireProject()) return;
   const $=id=>document.getElementById(id), uid=()=>crypto.randomUUID();
   const projects=window.WuyingProjects, project=projects.get(projects.idFromLocation());
-  const workspaceAssets=window.WuyingWorkspaceAssets, videoFlow=window.WuyingVideo;
+  const workspaceAssets=window.WuyingWorkspaceAssets;
   if(!project){location.replace('files.html');return;}
   const store=window.WuyingWorkspace.open(project.id);
   if(project.fileType==='review-document'||(new URLSearchParams(location.search).has('process')&&(await store.read()).reviewDocument)){
@@ -283,17 +283,22 @@
     syncSelection();
   }
 
-  let pendingCanvas = canvasFromLocation();
+  let savedCanvas = null;
+  if (project?.canvas) {
+    try { savedCanvas = projects.resolveCanvasSize(project.canvas); } catch { /* 旧备份使用默认画幅。 */ }
+  }
+  let pendingCanvas = savedCanvas ? null : canvasFromLocation();
+  const initialCanvas = savedCanvas || pendingCanvas;
   const wbCanvasSelect = $('wbCanvasAspect');
   if (wbCanvasSelect) {
-    if (pendingCanvas) {
+    if (initialCanvas) {
       const emptyCanvasField = $('wbEmptyCanvasField');
       if (emptyCanvasField) emptyCanvasField.hidden = true;
-      if (pendingCanvas.aspect !== 'custom' && [...wbCanvasSelect.options].some(o => o.value === pendingCanvas.aspect)) {
-        wbCanvasSelect.value = pendingCanvas.aspect;
+      if (initialCanvas.aspect !== 'custom' && [...wbCanvasSelect.options].some(o => o.value === initialCanvas.aspect)) {
+        wbCanvasSelect.value = initialCanvas.aspect;
       } else {
-        const opt = new Option('自定义（' + pendingCanvas.width + '×' + pendingCanvas.height + '）', 'custom');
-        opt.dataset.temp = 'true';
+        const opt = new Option('自定义（' + initialCanvas.width + '×' + initialCanvas.height + '）', 'custom');
+        if (!savedCanvas) opt.dataset.temp = 'true';
         wbCanvasSelect.add(opt);
         wbCanvasSelect.value = 'custom';
       }
@@ -306,6 +311,7 @@
   function creationSize() {
     if (pendingCanvas) return { width: pendingCanvas.width, height: pendingCanvas.height };
     const aspect = wbCanvasSelect?.value;
+    if (savedCanvas && (!aspect || aspect === 'custom')) return savedCanvas;
     if (aspect && aspect !== 'custom' && projects.resolveCanvasSize) {
       return projects.resolveCanvasSize({ aspect });
     }
@@ -320,7 +326,7 @@
       const next = sp.toString();
       history.replaceState(null, '', location.pathname + (next ? '?' + next : ''));
     }
-    if (canvas) {
+    if (canvas && !savedCanvas) {
       pendingCanvas = null;
       wbCanvasSelect?.querySelector('option[data-temp="true"]')?.remove();
       if (wbCanvasSelect) wbCanvasSelect.value = '4:3';
@@ -686,7 +692,7 @@
     const job=doc.jobs[asset.jobId];
     const source=doc.assets[job?.sourceId], tail=doc.assets[job?.lastId];
     const duration=asset.duration??job?.actualDuration;
-    body.append(player,el('p',[videoFlow?.providers?.[job?.provider]||job?.provider,
+    body.append(player,el('p',[job?.provider,
       duration&&new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2}).format(duration)+' 秒',
       job?.sourceName&&'源方案 · '+job.sourceName,job?.lastName&&'尾帧 · '+job.lastName].filter(Boolean).join(' · '),'wb-panel-copy'),
       button('导出视频',()=>download(asset),'wb-primary'));
@@ -805,7 +811,12 @@
       el('p',job?names[job.kind]+' · 来自 '+job.sourceName:asset.width+' × '+asset.height+' · '+asset.layers.length+' 个图层','wb-panel-copy'),
       asset.draft?link('编辑部件与对照版本',shapeLink(asset.id),'wb-button wb-primary'):button('拆成部件',()=>addDraft(asset),'wb-primary'),
       link('进入图像编辑器',studioLink(asset.id),'wb-button'));
-    if(asset.draft)body.append(el('p',asset.draft.parts.length+' 个部件 · '+asset.draft.parts.filter(part=>part.locked).length+' 个已锁定','wb-panel-copy'));
+    if(asset.draft){
+      const lockedTotal=window.WuyingDesignModel?.lockedCount
+        ? window.WuyingDesignModel.lockedCount(asset)
+        : asset.draft.parts.filter(part=>part.locked).length;
+      body.append(el('p',asset.draft.parts.length+' 个部件 · '+lockedTotal+' 个已锁定','wb-panel-copy'));
+    }
     if(job?.inputBlobId)body.append(button('与生成时的源图对照',()=>compare(asset)));
     if(asset.variant){
       const origin=doc.assets[asset.variant.of];
@@ -1051,126 +1062,24 @@
     if(block)drawBlockInspector(block);else if(asset)drawAssetInspector(asset);
   }
 
-  const videoDialog=$('videoDialog'), videoProvider=$('videoProvider'), videoMode=$('videoMode');
-  const videoFirst=$('videoFirst'), videoLast=$('videoLast');
-  let videoRun;
-
-  function syncVideo() {
-    if(!videoFlow) return;
-    const caps=videoFlow.capabilities(videoProvider.value), oldMode=videoMode.value;
-    videoMode.replaceChildren(...caps.modes.map(mode=>new Option(videoFlow.modeLabels[mode],mode)));
-    if(caps.modes.includes(oldMode))videoMode.value=oldMode;
-    const image=videoFlow.needsFirstFrame(videoMode.value), last=videoFlow.needsLastFrame(videoMode.value,caps);
-    $('videoFrames').hidden=!image;
-    $('videoLastLabel').hidden=videoLast.hidden=!last;
-    $('videoAspectGroup').hidden=image||videoProvider.value!=='runninghub';
-    $('videoDurationGroup').hidden=!caps.duration;
-    $('videoRun').disabled=!!videoRun||!caps.modes.length||image&&!videoFirst.value||last&&!videoLast.value;
-    $('videoStop').hidden=!videoRun;
-    $('videoModelNote').textContent=videoProvider.value==='runninghub'
-      ?'使用后台管理中的 RunningHub 密钥，提交前请确认账户额度。'
-      :caps.modes.length?'使用已配置的本机 ComfyUI 视频工作流。':'请先在后台管理的「本机 ComfyUI」配置视频工作流。';
-  }
-
-  function videoHistory() {
-    const history=$('videoHistory');
-    const labels={submitting:'正在提交',running:'生成中',waiting:'待继续查询','submit-failed':'提交结果需核对',done:'已完成'};
-    const jobs=Object.values(doc.jobs).filter(job=>job.kind==='video').sort((a,b)=>b.createdAt-a.createdAt);
-    history.replaceChildren(...jobs.map(job=>{
-      const row=el('div',undefined,'wb-modal-group');
-      row.append(el('p',(job.sourceName||'文生视频')+' · '+(labels[job.status]||job.status),'wb-panel-copy'));
-      if(job.error)row.append(el('p',job.error,'wb-panel-copy'));
-      if(job.outputId&&doc.assets[job.outputId])row.append(button('查看项目视频',()=>{
-        videoDialog.close();pickAsset(job.outputId,false,true);
-      }));
-      else if(job.providerTaskId){
-        const resume=button('继续查询同一任务',()=>void generateVideo({resumeId:job.id}));
-        resume.disabled=!!videoRun;row.append(resume);
-      }else if(job.status==='submitting'||job.status==='submit-failed'){
-        row.append(el('p','请先到服务商确认是否已收到提交。','wb-panel-copy'));
-        if(job.status==='submitting'&&!videoRun)row.append(button('已核对，解除本机占用',async()=>{
-          try{
-            await save(current=>{if(current.jobs[job.id]?.status==='submitting')current.jobs[job.id].status='submit-failed';});
-            videoHistory();
-          }catch{}
-        }));
-      }
-      return row;
-    }));
-  }
-
-  function openVideo(asset) {
-    if(!doc||!videoFlow)return;
-    const current=videoProvider.value;
-    videoProvider.replaceChildren(...Object.entries(videoFlow.providers).map(([key,label])=>new Option(label,key)));
-    videoProvider.value=current||(videoFlow.comfyConfig()?'comfy':'runninghub');
-    const pictures=Object.values(doc.assets).filter(item=>item.mediaType!=='video'&&
-      (item.draft?.parts?.length||item.layers?.some(layer=>layer.visible!==false&&(layer.blobId||layer.strokes?.length))));
-    videoFirst.replaceChildren(new Option('选择已采用方案',''),...pictures.filter(item=>item.adopted).map(item=>new Option(item.name,item.id)));
-    videoLast.replaceChildren(new Option('选择尾帧',''),...pictures.map(item=>new Option(item.name,item.id)));
-    if(asset?.adopted)videoFirst.value=asset.id;
-    const modes=videoFlow.capabilities(videoProvider.value).modes;
-    if(asset?.adopted&&modes.includes('image')){
-      syncVideo();
-      videoMode.value='image';
-    }else if(!asset&&modes.includes('text')){
-      syncVideo();
-      videoMode.value='text';
-    }
-    syncVideo();
-    videoHistory();
-    if(!videoDialog.open)videoDialog.showModal();
-  }
-
-  async function generateVideo(options){
-    if(videoRun||!videoFlow)return;
-    const controller=new AbortController();
-    videoRun=controller;
-    syncVideo();videoHistory();
-    try{
-      const job=await videoFlow.run(store,options,{
-        signal:controller.signal,onStatus:message=>{$('videoStatus').textContent=message;},
-        place:source=>vacant(source?{x:source.x+320,y:source.y+50}:startAt())
-      });
-      await refresh();
-      $('videoStatus').textContent='视频已保存到当前项目。';
-      if(job.outputId&&doc.assets[job.outputId]){videoDialog.close();pickAsset(job.outputId,false,true);}
-    }catch(error){
-      await refresh().catch(()=>{});
-      $('videoStatus').textContent=controller.signal.aborted?'已停止查询，可以稍后继续。':error.message;
-    }finally{videoRun=null;syncVideo();videoHistory();}
-  }
-  $('openVideo')?.addEventListener('click',()=>openVideo(activeAsset()));
-  $('closeVideo').onclick=()=>videoDialog.close();
-  $('videoStop').onclick=()=>videoRun?.abort();
-  for(const select of [videoProvider,videoMode,videoFirst,videoLast])select.onchange=syncVideo;
-  $('videoForm').onsubmit=event=>{
-    event.preventDefault();
-    void generateVideo({provider:videoProvider.value,mode:videoMode.value,sourceId:videoFlow.needsFirstFrame(videoMode.value)?videoFirst.value:null,
-      lastId:videoLast.value,prompt:$('videoPrompt').value.trim(),duration:Number($('videoDuration').value),aspect:$('videoAspect').value});
-  };
-
   const endpoint=$('modelEndpoint'),checkpoint=$('modelCheckpoint'),controlnet=$('modelControlnet');
   const test=$('testModel'),modelStatus=$('modelStatus'),saveModel=$('saveModel');
-  const providerSelect=$('modelProvider'),cloudModel=$('cloudModel'),imageApi=$('modelImageApi');
+  const providerSelect=$('modelProvider'),imageApi=$('modelImageApi');
   const platformApi=window.WuyingPlatformApi;
-  let cloudChecked=false, profiles=[];
-  const isCloud=()=>providerSelect.value==='runninghub';
+  let profiles=[];
   const isImageApi=()=>providerSelect.value==='imageapi';
   function syncProvider(){
-    $('cloudFields').hidden=!isCloud();
     $('imageApiFields').hidden=!isImageApi();
-    $('comfyFields').hidden=isCloud()||isImageApi();
-    test.textContent=isCloud()?'检查 RunningHub 连接':isImageApi()?'读取已添加的接口':'连接并读取模型';
-    endpoint.required=!isCloud()&&!isImageApi();
-    saveModel.disabled=!!modelRequest||(isImageApi()?!imageApi.value:isCloud()?!cloudChecked:!modelReadAddress||!checkpoint.value);
+    $('comfyFields').hidden=isImageApi();
+    test.textContent=isImageApi()?'读取已添加的接口':'连接并读取模型';
+    endpoint.required=!isImageApi();
+    saveModel.disabled=!!modelRequest||(isImageApi()?!imageApi.value:!modelReadAddress||!checkpoint.value);
   }
   function openModel(){
     const p=flow.modelPrefs();
-    providerSelect.value=p.provider||'comfy';
+    providerSelect.value=p.provider==='imageapi'?'imageapi':'comfy';
     imageApi.replaceChildren(new Option('正在读取接口',''));
-    if(flow.cloudModels.includes(p.cloudModel))cloudModel.value=p.cloudModel;
-    endpoint.value=p.endpoint;modelReadAddress='';cloudChecked=false;modelStatus.textContent='';
+    endpoint.value=p.endpoint;modelReadAddress='';modelStatus.textContent='';
     checkpoint.replaceChildren(new Option(p.checkpoint||'请选择基础模型',p.checkpoint||''));
     controlnet.replaceChildren(new Option(p.controlnet||'无',p.controlnet||''));
     syncProvider();modelDialog.showModal();test.click();
@@ -1195,17 +1104,6 @@
       }
       return;
     }
-    if(isCloud()){
-      const controller=new AbortController();modelRequest=controller;
-      modelStatus.textContent='正在检查 RunningHub…';modelStatus.dataset.error='false';test.disabled=saveModel.disabled=true;
-      try{
-        const info=await flow.checkCloud({signal:controller.signal});
-        cloudChecked=true;
-        modelStatus.textContent='RunningHub 已连接'+(info.remainCoins!=null?' · 剩余 RH 币 '+info.remainCoins:'')+(info.remainMoney!=null?' · 余额 ¥'+info.remainMoney:'')+'。';
-      }catch(error){if(!controller.signal.aborted){modelStatus.textContent=error.message;modelStatus.dataset.error='true';}}
-      finally{if(modelRequest===controller){modelRequest=null;test.disabled=false;syncProvider();}}
-      return;
-    }
     const controller=new AbortController(), address=endpoint.value.trim(),p=flow.modelPrefs();modelRequest=controller;
     modelStatus.textContent='正在读取模型…';modelStatus.dataset.error='false';test.disabled=saveModel.disabled=true;
     try{
@@ -1226,12 +1124,6 @@
       if(!selected)return;
       flow.saveModel({provider:'imageapi',apiProfileId:selected.id,apiProfileName:selected.name});
       modelDialog.close();drawInspector();say('已切换到 '+selected.name+'。');
-      return;
-    }
-    if(isCloud()){
-      if(!cloudChecked)return;
-      flow.saveModel({provider:'runninghub',cloudModel:cloudModel.value});
-      modelDialog.close();drawInspector();say('已切换到 RunningHub · '+cloudModel.selectedOptions[0].textContent+'。');
       return;
     }
     if(endpoint.value.trim()!==modelReadAddress||!checkpoint.value)return;

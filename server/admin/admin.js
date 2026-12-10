@@ -105,48 +105,4 @@
     showConceptConfig(await (await request('concept/config')).json());
     say(conceptStatus,conceptConfig.ready?'文字模型配置已保存。':'');
   });
-
-  const hubForm=$('hubForm'), hubKey=$('hubKey'), hubStatus=$('hubStatus');
-  const hubTest=$('hubTest'), hubClear=$('hubClear');
-  let hubConfig=null, hubBusy=false;
-  function showHub(next){
-    hubConfig=next;hubKey.value='';
-    $('hubKeyHint').textContent=next.hasKey?'后台已有密钥。重新填写会替换它。':'尚未填写密钥。';
-    $('hubModels').textContent=next.models?.length?'可用模型：'+next.models.map(m=>m.label).join('、'):'';
-  }
-  function hubButtons(){
-    hubForm.querySelector('button[type=submit]').disabled=hubBusy;
-    hubTest.disabled=hubBusy||!hubConfig?.ready;
-    hubClear.disabled=hubBusy||!hubConfig?.hasKey;
-  }
-  async function runHub(working,task){
-    if(hubBusy)return;
-    hubBusy=true;hubButtons();say(hubStatus,working);
-    try{await task();}catch(error){say(hubStatus,error.message||'RunningHub 请求失败。',true);}
-    finally{hubBusy=false;hubButtons();}
-  }
-  hubForm.onsubmit=event=>{
-    event.preventDefault();
-    runHub('正在保存密钥…',async()=>{
-      if(!hubKey.value.trim())throw new Error('请先粘贴 API Key。');
-      showHub(await (await request('runninghub/config',{key:hubKey.value})).json());
-      say(hubStatus,'密钥已保存，可以测试连接。');
-    });
-  };
-  hubClear.onclick=()=>runHub('正在清除…',async()=>{
-    showHub(await (await request('runninghub/config',{clearKey:true})).json());
-    say(hubStatus,'已清除 RunningHub 密钥。');
-  });
-  hubTest.onclick=()=>runHub('正在连接 RunningHub…',async()=>{
-    const info=await (await request('runninghub/test',{})).json();
-    const parts=[];
-    if(info.remainMoney!=null)parts.push('余额 '+info.remainMoney);
-    if(info.remainCoins!=null)parts.push('RH 币 '+info.remainCoins);
-    if(info.currentTaskCounts!=null)parts.push('运行中任务 '+info.currentTaskCounts);
-    say(hubStatus,'连接成功。'+(parts.length?parts.join('，')+'。':''));
-  });
-  runHub('正在读取 RunningHub 配置…',async()=>{
-    showHub(await (await request('runninghub/config')).json());
-    say(hubStatus,hubConfig.ready?'后台已有 RunningHub 密钥。':'');
-  });
 })();

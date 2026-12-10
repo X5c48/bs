@@ -9,7 +9,11 @@ function load(source){
     WuyingImageSelection:{enough:points=>points.length>=3},
     WuyingWorkspaceComposite:{toPng:async()=>{if(source)return source;throw new Error('重跑不应读取当前图层');}},
     WuyingComfy:{runImageTool:async options=>{calls.push({...options,tool:true});return {blob:new Blob(['png'],{type:'image/png'})};}},
-    WuyingWorkspaceRender:{generate:async options=>{calls.push(options);return new Blob(['png']);}}
+    WuyingWorkspaceRender:{generate:async options=>{calls.push(options);return new Blob(['png']);}},
+    WuyingPlatformApi:{
+      getProfile:async id=>({id:id||'cloud-1',name:'云端测试接口',model:'gpt-image-1',revision:1,ready:true,edit:true}),
+      getApilioProfile:async id=>({id:id||'apilio-1',name:'apilio.ai',model:'gpt-image-1',revision:1,ready:true,edit:true})
+    }
   };
   const context=vm.createContext({window,crypto,localStorage:{getItem:()=>null,setItem(){}},
     Blob,Uint32Array,createImageBitmap:async()=>({width:64,height:48,close(){}})});
@@ -28,12 +32,43 @@ function memoryStore(doc,blobs){
 
 const id=()=>crypto.randomUUID();
 
+test('structured clay uses a frozen part projection and tells final rendering to preserve it',async()=>{
+  const {flow,calls,window}=load(new Blob(['sketch'],{type:'image/png'}));
+  const clay=new Blob(['clay projection'],{type:'image/png'});
+  const projections=[];
+  window.WuyingBlockRender={renderBlockClayBlob:async(...args)=>{projections.push(args);return clay;}};
+  window.WuyingWorkspaceRender.resolveViewAngle=(_view,angles)=>angles;
+  const asset=id(),doc={assets:{[asset]:{id:asset,name:'台灯',width:64,height:48,layers:[],
+    draft:{revision:'draft-1',parts:[{id:'base'}]}}},blocks:{},jobs:{}};
+  const store=memoryStore(doc,new Map());
+  const mold=await flow.run(store,{kind:'view',sourceId:asset,views:['front'],isMold:true,
+    viewAngles:{front:{azimuth:15,elevation:5}}});
+  assert.equal(calls.length,0);
+  assert.equal(projections.length,1);
+  assert.deepEqual(projections[0].slice(-2),[15,5]);
+  assert.equal(mold.outputs[0].transparent,true);
+  assert.equal(mold.settings.projectedMold,true);
+  assert.equal(await store.getBlob(mold.outputs[0].blobId),clay);
+  const moldReplay=await flow.run(store,{rerunOf:mold.id});
+  assert.equal(projections.length,1);
+  assert.equal(moldReplay.settings.viewAngles.front.azimuth,15);
+  flow.promoteOutput(doc,mold.id,mold.outputs[0].id);
+  window.WuyingWorkspaceComposite.toPng=async()=>new Blob(['later edited clay card'],{type:'image/png'});
+  const final=await flow.run(store,{sourceId:mold.outputs[0].id,kind:'render',prompt:'哑光',
+    endpoint:'http://localhost:8188',checkpoint:'local-model',finalRender:true,preserveMold:true});
+  assert.equal(calls.at(-1).preserveMold,true);
+  assert.equal(calls.at(-1).source,clay);
+  assert.equal(final.settings.preserveMold,true);
+  await flow.run(store,{rerunOf:final.id,endpoint:'http://localhost:8188',checkpoint:'local-model'});
+  assert.equal(calls.at(-1).preserveMold,true);
+});
+
 test('native image tools reuse the source snapshot and create transparent cutout cards',async()=>{
   const input=new Blob(['source'],{type:'image/png'});
   const {flow,calls}=load(input);
   const source=id(),block=id(),doc={assets:{[source]:{id:source,name:'Lamp',x:10,y:10,width:640,height:480,layers:[{blobId:id()}]}},blocks:{[block]:{x:330,y:10}},jobs:{}};
   const store=memoryStore(doc,new Map());
-  const p={provider:'runninghub',cloudModel:'omni-v2'};
+  const p={provider:'imageapi',apiProfileId:'cloud-1',apiProfileName:'云端测试接口'};
   const request={kind:'cutout',inputs:[source],blockId:block,quantity:8,toolEndpoint:'http://localhost:8188',...p};
   assert.equal(flow.runSummary(request,doc.assets[source],p).cloud,false);
   const job=await flow.run(store,request);
@@ -55,7 +90,7 @@ test('new instant render jobs generate each requested stage and save the instruc
   const doc={assets:{[main]:{id:main,name:'草稿',width:64,height:48,layers:[{id:layer,blobId:id(),visible:true}]}},blocks:{},jobs:{}};
   const store=memoryStore(doc,new Map());
   for(const fidelity of ['line','color','shaded','realistic']){
-    const job=await flow.run(store,{kind:'instant',inputs:[main],provider:'runninghub',fidelity,prompt:'旧提示',style:'photo',mode:'pro',aspect:'1:1',resolution:'4k'});
+    const job=await flow.run(store,{kind:'instant',inputs:[main],provider:'imageapi',apiProfileId:'cloud-1',fidelity,prompt:'旧提示',style:'photo',mode:'pro',aspect:'1:1',resolution:'4k'});
     assert.equal(job.prompt,'');
     assert.equal(job.settings.fidelity,fidelity);
     assert.equal(job.settings.targetFidelity,fidelity);
@@ -100,8 +135,8 @@ test('instant render resolves automatic progress from the visible result and rej
   assert.equal(request.fidelity,'shaded');
   const summary=flow.runSummary({kind:'instant',inputs:[output],fidelity:'line',aspect:'1:1',resolution:'4k'},doc.assets[output],{checkpoint:'model'});
   assert.deepEqual({...summary.size},{width:64,height:48});
-  await assert.rejects(flow.run(memoryStore(doc,new Map()),{kind:'instant',inputs:[ref,other,source],provider:'runninghub'}),/一张参考/);
-  await assert.rejects(flow.run(memoryStore(doc,new Map()),{kind:'instant',inputs:[ref,source],roles:{[ref]:'material'},provider:'runninghub'}),/风格或配色/);
+  await assert.rejects(flow.run(memoryStore(doc,new Map()),{kind:'instant',inputs:[ref,other,source],provider:'imageapi',apiProfileId:'cloud-1'}),/一张参考/);
+  await assert.rejects(flow.run(memoryStore(doc,new Map()),{kind:'instant',inputs:[ref,source],roles:{[ref]:'material'},provider:'imageapi',apiProfileId:'cloud-1'}),/风格或配色/);
 });
 
 test('instant render cloud instructions preserve the requested finish instead of forcing a realistic render', ()=>{
@@ -182,26 +217,27 @@ test('block inputs run with the last image as the main image and others as refer
     blocks:{[block]:{id:block,kind:'modify',x:300,y:0,inputs:[ref,main]}},jobs:{}};
   const window={WuyingImageSelection:{enough:()=>true},
     WuyingWorkspaceComposite:{toPng:async asset=>new Blob([asset.id])},
-    WuyingWorkspaceRender:{generate:async options=>{calls.push(options);return new Blob(['png']);}}};
+    WuyingWorkspaceRender:{generate:async options=>{calls.push(options);return new Blob(['png']);}},
+    WuyingPlatformApi:{getProfile:async id=>({id:id||'cloud-1',name:'云端测试接口',model:'gpt-image-1',revision:1,ready:true,edit:true})}};
   const context=vm.createContext({window,crypto,localStorage:{getItem:()=>null,setItem(){}},
     Blob,Uint32Array,createImageBitmap:async()=>({width:64,height:48,close(){}})});
   vm.runInContext(fs.readFileSync(__dirname+'/dist/workspace-workflow.js','utf8'),context);
   const live=window.WuyingWorkflow;
   const request=live.blockRequest({...doc.blocks[block],prompt:'把 @2 换成 @1 的颜色',mode:'pro',aspect:'1:1',resolution:'2k',roles:{[ref]:'color'}});
-  const job=await live.run(memoryStore(doc,new Map()),{provider:'runninghub',cloudModel:'qwen-image-2.0-edit',...request});
+  const job=await live.run(memoryStore(doc,new Map()),{provider:'imageapi',apiProfileId:'cloud-1',...request});
   const call=calls.at(-1);
   assert.equal(await call.source.text(),main);
   assert.equal(call.references.length,1);
   assert.equal(call.references[0].id,ref);
   assert.equal(call.references[0].role,'color');
-  assert.equal(call.cloudModel,'omni-g2');
+  assert.equal(call.apiProfile.id,'cloud-1');
   assert.equal(call.resolution,'2k');
   assert.equal(JSON.stringify(call.size),JSON.stringify({width:2048,height:2048}));
   assert.equal(job.sourceId,main);
   assert.equal(job.settings.mode,'pro');
   assert.equal(Object.values(doc.assets).filter(a=>a.jobId===job.id).length,1);
-  await assert.rejects(live.run(memoryStore(doc,new Map()),{provider:'runninghub',kind:'modify',inputs:[ref,ref],prompt:'x'}),/重复/);
-  await assert.rejects(live.run(memoryStore(doc,new Map()),{provider:'runninghub',kind:'modify',inputs:[1,2,3,4,5].map(String),prompt:'x'}),/四张/);
+  await assert.rejects(live.run(memoryStore(doc,new Map()),{provider:'imageapi',apiProfileId:'cloud-1',kind:'modify',inputs:[ref,ref],prompt:'x'}),/重复/);
+  await assert.rejects(live.run(memoryStore(doc,new Map()),{provider:'imageapi',apiProfileId:'cloud-1',kind:'modify',inputs:[1,2,3,4,5].map(String),prompt:'x'}),/四张/);
 });
 
 test('@ mentions map block slots to cloud image order (main image first)', ()=>{
@@ -220,10 +256,11 @@ test('style presets append to the prompt and reach the renderer', async()=>{
   const ink=[{id:'l',kind:'ink',strokes:[[1]],visible:true}], main=id();
   const doc={assets:{[main]:{id:main,name:'主图',x:0,y:0,width:64,height:48,layers:ink}},blocks:{},jobs:{}};
   const window={WuyingImageSelection:{enough:()=>true},WuyingWorkspaceComposite:{toPng:async()=>new Blob(['a'])},
-    WuyingWorkspaceRender:{generate:async options=>{calls.push(options);return new Blob(['png']);}}};
+    WuyingWorkspaceRender:{generate:async options=>{calls.push(options);return new Blob(['png']);}},
+    WuyingPlatformApi:{getProfile:async id=>({id:id||'cloud-1',name:'云端测试接口',model:'gpt-image-1',revision:1,ready:true,edit:true})}};
   vm.runInContext(fs.readFileSync(__dirname+'/dist/workspace-workflow.js','utf8'),vm.createContext({window,crypto,
     localStorage:{getItem:()=>null,setItem(){}},Blob,Uint32Array,createImageBitmap:async()=>({width:64,height:48,close(){}})}));
-  const job=await window.WuyingWorkflow.run(memoryStore(doc,new Map()),{provider:'runninghub',kind:'modify',inputs:[main],prompt:'加圆角',style:'marker'});
+  const job=await window.WuyingWorkflow.run(memoryStore(doc,new Map()),{provider:'imageapi',apiProfileId:'cloud-1',kind:'modify',inputs:[main],prompt:'加圆角',style:'marker'});
   assert.match(calls.at(-1).prompt,/加圆角\n风格：工业设计马克笔/);
   assert.equal(job.prompt,'加圆角');
   assert.equal(job.settings.style,'marker');
@@ -231,12 +268,9 @@ test('style presets append to the prompt and reach the renderer', async()=>{
 
 test('run summary states model, count and size before a paid cloud run', ()=>{
   const {flow}=load();
-  assert.equal(flow.resolveCloudModel('pro','qwen-image-2.0-edit',1),'omni-g2');
-  assert.equal(flow.resolveCloudModel('standard','qwen-image-2.0-edit',4),'omni-v2');
-  assert.equal(flow.resolveCloudModel('standard','seedream-v4.5',4),'seedream-v4.5');
-  const s=flow.runSummary({id:'b',kind:'modify',inputs:['a'],quantity:2,aspect:'16:9',resolution:'1k'},{width:800,height:600},{provider:'runninghub',cloudModel:'qwen-image-2.0-edit'});
+  const s=flow.runSummary({id:'b',kind:'modify',inputs:['a'],quantity:2,aspect:'16:9',resolution:'1k'},{width:800,height:600},{provider:'imageapi',apiProfileId:'p1',apiProfileName:'apilio.ai'});
   assert.equal(s.cloud,true);assert.equal(s.count,2);
-  assert.equal(s.text,'RunningHub · 千问 2.0 图像编辑 · 2 张 · 1024 × 576 · 按次计费');
+  assert.equal(s.text,'图片 API · apilio.ai · 2 张 · 1024 × 576 · 按接口计费');
   const local=flow.runSummary({id:'b',kind:'render',inputs:['a']},{width:800,height:600},{provider:'comfy',checkpoint:'sd15.safetensors'});
   assert.equal(local.cloud,false);assert.match(local.text,/ComfyUI · sd15.*800 × 600 · 本机出图/);
 });
@@ -254,13 +288,13 @@ test('form controls drive prompt and strength and freeze both for a replay', asy
   const doc={assets:{[source]:{id:source,name:'sketch',width:320,height:240,layers:[{blobId:id()}]}},blocks:{[block]:{}},jobs:{}};
   const store=memoryStore(doc,new Map());
   const request=flow.blockRequest({id:block,kind:'form',inputs:[source],form:{preset:'expression',x:-25,y:90}});
-  const job=await flow.run(store,{...request,provider:'runninghub'});
+  const job=await flow.run(store,{...request,provider:'imageapi',apiProfileId:'cloud-1'});
   assert.deepEqual({...job.settings.form},{preset:'expression',x:-25,y:90});
   assert.match(calls[0].prompt,/ornamented/);
   assert.match(calls[0].prompt,/organic/);
   assert.ok(calls[0].strength>.65);
   doc.assets[source].width=960;
-  const replay=await flow.run(store,{kind:'form',rerunOf:job.id,form:{preset:'edges',x:100,y:-100},prompt:'ignore',provider:'runninghub'});
+  const replay=await flow.run(store,{kind:'form',rerunOf:job.id,form:{preset:'edges',x:100,y:-100},prompt:'ignore',provider:'imageapi',apiProfileId:'cloud-1'});
   assert.equal(calls[1].prompt,calls[0].prompt);
   assert.equal(calls[1].strength,calls[0].strength);
   assert.deepEqual({...calls[1].size},{width:320,height:240});
@@ -273,12 +307,12 @@ test('palette-only workbench jobs use the same batch count in summary, execution
   const doc={assets:{[source]:{id:source,name:'input',width:64,height:48,layers:[{blobId:id()}]}},blocks:{[block]:{}},jobs:{}};
   const store=memoryStore(doc,new Map());
   const node={id:block,kind:'color',inputs:[source],palette:['#AABBCC','#080808','#aabbcc'],quantity:8};
-  assert.equal(flow.runSummary(node,doc.assets[source],{provider:'runninghub'}).count,8);
-  const job=await flow.run(store,{...flow.blockRequest(node),provider:'runninghub'});
+  assert.equal(flow.runSummary(node,doc.assets[source],{provider:'imageapi',apiProfileId:'cloud-1'}).count,8);
+  const job=await flow.run(store,{...flow.blockRequest(node),provider:'imageapi',apiProfileId:'cloud-1'});
   assert.deepEqual(Array.from(job.settings.palette),['#aabbcc','#080808']);
   assert.match(calls[0].prompt,/#aabbcc.*#080808/);
   assert.equal(job.outputs.length,8);
-  const replay=await flow.run(store,{rerunOf:job.id,palette:['#ff0000'],provider:'runninghub'});
+  const replay=await flow.run(store,{rerunOf:job.id,palette:['#ff0000'],provider:'imageapi',apiProfileId:'cloud-1'});
   assert.equal(replay.outputs.length,8);
   assert.equal(calls[8].prompt,calls[0].prompt);
   assert.equal(flow.runSummary({...node,kind:'form',quantity:8},doc.assets[source],{checkpoint:'model'}).count,1);
@@ -289,8 +323,8 @@ test('old form jobs keep freeform settings, and a neutral direction still needs 
   const source=id();
   const doc={assets:{[source]:{id:source,name:'input',width:64,height:48,layers:[{blobId:id()}]}},blocks:{},jobs:{}};
   const store=memoryStore(doc,new Map());
-  await assert.rejects(flow.run(store,{kind:'form',sourceId:source,form:{preset:'expression',x:0,y:0},provider:'runninghub'}),/方向/);
-  const job=await flow.run(store,{kind:'form',sourceId:source,prompt:'Lengthen the handle.',strength:.51,provider:'runninghub'});
+  await assert.rejects(flow.run(store,{kind:'form',sourceId:source,form:{preset:'expression',x:0,y:0},provider:'imageapi',apiProfileId:'cloud-1'}),/方向/);
+  const job=await flow.run(store,{kind:'form',sourceId:source,prompt:'Lengthen the handle.',strength:.51,provider:'imageapi',apiProfileId:'cloud-1'});
   assert.equal(job.settings.form,undefined);
   assert.equal(calls[0].strength,.51);
   assert.equal(calls[0].prompt,'Lengthen the handle.');
@@ -304,8 +338,8 @@ test('defined views render once per unique angle and label outputs in selection 
   const store=memoryStore(doc,new Map());
   const node={id:block,kind:'view',inputs:[source],views:['rear','front-right','rear','missing','top'],quantity:4,prompt:'Keep the orange trim.'};
   const req=flow.blockRequest(node);
-  assert.equal(flow.runSummary(node,doc.assets[source],{provider:'runninghub'}).count,3);
-  const job=await flow.run(store,{...req,provider:'runninghub'});
+  assert.equal(flow.runSummary(node,doc.assets[source],{provider:'imageapi',apiProfileId:'cloud-1'}).count,3);
+  const job=await flow.run(store,{...req,provider:'imageapi',apiProfileId:'cloud-1'});
   assert.deepEqual(Array.from(job.settings.views),['rear','front-right','top']);
   assert.deepEqual(Array.from(job.outputs,out=>out.view),['rear','front-right','top']);
   assert.match(calls[0].prompt,/rear view/i);
@@ -321,9 +355,9 @@ test('defined view replay uses frozen inputs, prompts, dimensions and batch orde
   const source=id();
   const doc={assets:{[source]:{id:source,name:'input',width:320,height:240,layers:[{blobId:id()}]}},blocks:{},jobs:{}};
   const store=memoryStore(doc,new Map());
-  const first=await flow.run(store,{kind:'view',sourceId:source,views:['bottom','rear'],strength:.62,provider:'runninghub',seed:10});
+  const first=await flow.run(store,{kind:'view',sourceId:source,views:['bottom','rear'],strength:.62,provider:'imageapi',apiProfileId:'cloud-1',seed:10});
   doc.assets[source].width=900;
-  const replay=await flow.run(store,{rerunOf:first.id,views:['front'],quantity:1,provider:'runninghub',prompt:'Ignore',strength:.9,seed:20});
+  const replay=await flow.run(store,{rerunOf:first.id,views:['front'],quantity:1,provider:'imageapi',apiProfileId:'cloud-1',prompt:'Ignore',strength:.9,seed:20});
   assert.equal(replay.inputBlobId,first.inputBlobId);
   assert.deepEqual(Array.from(replay.outputs,output=>output.view),['bottom','rear']);
   assert.deepEqual(calls.slice(2).map(call=>call.prompt),calls.slice(0,2).map(call=>call.prompt));
@@ -337,8 +371,8 @@ test('text-only viewpoint keeps legacy quantity and requires an angle descriptio
   const source=id();
   const doc={assets:{[source]:{id:source,name:'product',width:64,height:48,layers:[{blobId:id()}]}},blocks:{},jobs:{}};
   const store=memoryStore(doc,new Map());
-  await assert.rejects(flow.run(store,{kind:'view',sourceId:source,views:['unknown'],provider:'runninghub'}),/角度/);
-  const job=await flow.run(store,{kind:'view',sourceId:source,prompt:'Front at 20 degrees',quantity:4,provider:'runninghub'});
+  await assert.rejects(flow.run(store,{kind:'view',sourceId:source,views:['unknown'],provider:'imageapi',apiProfileId:'cloud-1'}),/角度/);
+  const job=await flow.run(store,{kind:'view',sourceId:source,prompt:'Front at 20 degrees',quantity:4,provider:'imageapi',apiProfileId:'cloud-1'});
   assert.equal(job.outputs.length,4);
   assert.equal(job.settings.views,undefined);
   assert.equal(calls[0].prompt,'Front at 20 degrees');
@@ -353,7 +387,7 @@ test('part refinement runs locally using the frozen revision and protected neigh
   const asset={id:source,name:'Draft',width:640,height:480,layers:[],draft:{revision:'old',parts:[{id:'shade',name:'灯罩'},{id:'base',locked:true}]}};
   const doc={assets:{[source]:asset},blocks:{},jobs:{}}, store=memoryStore(doc,new Map());
   await assert.rejects(flow.run(store,{kind:'form',sourceId:source,prompt:'wider',endpoint:'local',checkpoint:'model'}),/锁定/);
-  const options={kind:'modify',sourceId:source,partId:'shade',draftRevision:'old',prompt:'texture',provider:'runninghub',endpoint:'local',checkpoint:'model'};
+  const options={kind:'modify',sourceId:source,partId:'shade',draftRevision:'old',prompt:'texture',provider:'imageapi',apiProfileId:'cloud-1',endpoint:'local',checkpoint:'model'};
   const job=await flow.run(store,options);
   assert.equal(calls[0].provider,'comfy');
   assert.equal(job.draftRevision,'old');
@@ -368,17 +402,30 @@ test('part refinement runs locally using the frozen revision and protected neigh
 });
 
 
-test('explicitly selecting Seedream V5 Pro sends that model in a Pro workspace operation',async()=>{
+test('custom imageapi profile runs cloud delivery and legacy runninghub prefs/snapshots fall back cleanly',async()=>{
   const {flow,calls}=load(new Blob(['source'],{type:'image/png'}));
-  const source=id();
+  const source=id(), priorId=id(), blobId=id();
   const asset={id:source,name:'input',width:64,height:48,layers:[{blobId:id()}]};
-  const store=memoryStore({assets:{[source]:asset},blocks:{},jobs:{}},new Map());
-  const prefs={provider:'runninghub',cloudModel:'seedream-v5-pro'};
+  const doc={assets:{[source]:asset},blocks:{},jobs:{
+    [priorId]:{id:priorId,kind:'modify',sourceId:source,inputBlobId:blobId,prompt:'旧任务',selection:[],references:[],
+      outputs:[],settings:{provider:'runninghub',cloudModel:'omni-g2',width:64,height:48,quantity:1}}
+  }};
+  const store=memoryStore(doc,new Map([[blobId,new Blob(['frozen'],{type:'image/png'})]]));
+  const prefs={provider:'imageapi',apiProfileId:'cloud-1',apiProfileName:'云端测试接口'};
   assert.equal(flow.ready(prefs),true);
-  assert.match(flow.runSummary({kind:'modify',mode:'pro'},asset,prefs).text,/Seedream V5 Pro/);
+  assert.match(flow.runSummary({kind:'modify',mode:'pro'},asset,prefs).text,/图片 API · 云端测试接口/);
   const job=await flow.run(store,{...prefs,sourceId:source,kind:'modify',mode:'pro',prompt:'Refine the lamp.'});
-  assert.equal(job.settings.cloudModel,'seedream-v5-pro');
-  assert.equal(calls[0].cloudModel,'seedream-v5-pro');
+  assert.equal(job.settings.provider,'imageapi');
+  assert.equal(job.settings.apiProfileId,'cloud-1');
+  assert.equal(calls[0].provider,'imageapi');
+  assert.equal(calls[0].apiProfile.id,'cloud-1');
+  // 旧版 runninghub 偏好自动回落到 comfy（无 apiProfileId）或 imageapi（有 apiProfileId）
+  assert.equal(flow.ready({provider:'runninghub',endpoint:'http://127.0.0.1:8188',checkpoint:'sd15.safetensors'}),true);
+  assert.match(flow.providerLabel({provider:'runninghub',checkpoint:'sd15.safetensors'}),/ComfyUI · sd15/);
+  assert.equal(flow.runSummary({kind:'modify'},asset,{provider:'runninghub',checkpoint:'sd15.safetensors'}).cloud,false);
+  const replay=await flow.run(store,{rerunOf:priorId,endpoint:'http://127.0.0.1:8188',checkpoint:'sd15.safetensors'});
+  assert.equal(replay.settings.provider,undefined);
+  assert.equal(calls[1].provider,'comfy');
 });
 
 test('staged rendering freezes a reference and the finish preset for later comparison and replay', async () => {
@@ -388,13 +435,13 @@ test('staged rendering freezes a reference and the finish preset for later compa
     [reference]:{id:reference,name:'背景参考',width:64,height:48,layers:[{blobId:id()}]}},blocks:{[block]:{x:320,y:25}},jobs:{}};
   const store=memoryStore(doc,new Map());
   const job=await flow.run(store,{kind:'instant',blockId:block,inputs:[reference,source],roles:{[reference]:'style'},
-    fidelity:'realistic',stageStyle:'keyshot',provider:'runninghub'});
+    fidelity:'realistic',stageStyle:'keyshot',provider:'imageapi',apiProfileId:'cloud-1'});
   assert.equal(job.settings.stageStyle,'keyshot');
   assert.match(calls[0].prompt,/KeyShot/);
   assert.equal(job.references[0].id,reference);
   assert.equal(doc.assets[job.outputs[0].id].jobId,job.id);
   delete doc.assets[reference];
-  const again=await flow.run(store,{rerunOf:job.id,stageStyle:'clay',provider:'runninghub'});
+  const again=await flow.run(store,{rerunOf:job.id,stageStyle:'clay',provider:'imageapi',apiProfileId:'cloud-1'});
   assert.equal(again.references[0].blobId,job.references[0].blobId);
   assert.equal(again.settings.stageStyle,'keyshot');
   assert.equal(calls[1].prompt,calls[0].prompt);
@@ -405,7 +452,7 @@ test('outpaint keeps the source snapshot and exact placement when replayed',asyn
   const {flow,calls}=load(new Blob(['source']));
   const source=id(),doc={assets:{[source]:{id:source,name:'台灯',width:64,height:48,layers:[{blobId:id()}]}},blocks:{},jobs:{}};
   const store=memoryStore(doc,new Map());
-  const first=await flow.run(store,{kind:'outpaint',sourceId:source,outpaint:{direction:'left',percent:25},endpoint:'local',checkpoint:'SDXL',provider:'runninghub'});
+  const first=await flow.run(store,{kind:'outpaint',sourceId:source,outpaint:{direction:'left',percent:25},endpoint:'local',checkpoint:'SDXL',provider:'imageapi',apiProfileId:'cloud-1'});
   assert.deepEqual({...calls[0].outpaint},{direction:'left',percent:25,x:16,y:0,width:80,height:48});
   assert.equal(calls[0].provider,'comfy');
   assert.equal(first.settings.quantity,1);
@@ -565,7 +612,7 @@ test('explore runs one candidate per chosen direction with its own prompt and se
   const main=id();
   const doc={assets:{[main]:{id:main,name:'台灯',width:64,height:48,layers:[{id:id(),blobId:id(),visible:true}]}},blocks:{},jobs:{}};
   const store=memoryStore(doc,new Map());
-  const job=await flow.run(store,{kind:'explore',inputs:[main],provider:'runninghub',prompt:'desk lamp',directions:['minimal','retro','tech'],quantity:8});
+  const job=await flow.run(store,{kind:'explore',inputs:[main],provider:'imageapi',apiProfileId:'cloud-1',prompt:'desk lamp',directions:['minimal','retro','tech'],quantity:8});
   assert.equal(job.kind,'explore');
   assert.equal(calls.length,3);
   assert.ok(calls.every(call=>call.kind==='render'));
@@ -575,7 +622,7 @@ test('explore runs one candidate per chosen direction with its own prompt and se
   assert.ok(calls.every(c=>/desk lamp/.test(c.prompt)));
   assert.match(calls[0].prompt,new RegExp(flow.directionPresets.minimal.prompt.slice(0,20).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')));
   assert.equal(new Set(calls.map(c=>c.seed)).size,3);
-  const replay=await flow.run(store,{rerunOf:job.id,provider:'runninghub',directions:['organic','rugged']});
+  const replay=await flow.run(store,{rerunOf:job.id,provider:'imageapi',apiProfileId:'cloud-1',directions:['organic','rugged']});
   assert.deepEqual(replay.settings.directions,['minimal','retro','tech']);
   assert.deepEqual(calls.slice(3).map(c=>c.prompt),calls.slice(0,3).map(c=>c.prompt));
 });
@@ -584,7 +631,7 @@ test('explore refuses fewer than two directions and caps at the limit', async()=
   const {flow}=load(new Blob(['sketch']));
   const main=id();
   const doc={assets:{[main]:{id:main,name:'台灯',width:64,height:48,layers:[{id:id(),blobId:id(),visible:true}]}},blocks:{},jobs:{}};
-  await assert.rejects(flow.run(memoryStore(doc,new Map()),{kind:'explore',inputs:[main],provider:'runninghub',directions:['minimal']}),/至少选择两个/);
+  await assert.rejects(flow.run(memoryStore(doc,new Map()),{kind:'explore',inputs:[main],provider:'imageapi',apiProfileId:'cloud-1',directions:['minimal']}),/至少选择两个/);
   assert.equal(flow.normalizeDirections(['minimal','minimal','bogus','organic']).length,2);
   assert.ok(flow.normalizeDirections(Object.keys(flow.directionPresets).concat('x')).length<=flow.directionLimit);
 });
@@ -717,11 +764,12 @@ test('studio render: a line-art source goes through ControlNet sketch path inste
 /* ── 生成视角严格基于造型数据：结构投影 + 几何锁定 ── */
 
 function renderHarness({controlnets}={}){
-  const live=[], qwen=[], canvases=[];
+  const live=[], qwen=[], canvases=[], compositeModes=[];
   const png=()=>new Blob(['png'],{type:'image/png'});
   const context2d=()=>({
     fillStyle:'',strokeStyle:'',lineWidth:1,lineJoin:'',lineCap:'',globalAlpha:1,
-    fillRect(){},drawImage(){},beginPath(){},moveTo(){},lineTo(){},closePath(){},fill(){},stroke(){},
+    fillRect(){},clearRect(){},drawImage(){if(this.globalCompositeOperation) compositeModes.push(this.globalCompositeOperation);},
+    beginPath(){},moveTo(){},lineTo(){},closePath(){},fill(){},stroke(){},
     getImageData:(x,y,w,h)=>({data:new Uint8ClampedArray(w*h*4)}),
     putImageData(){}
   });
@@ -745,8 +793,21 @@ function renderHarness({controlnets}={}){
       return {json:async()=>({ControlNetLoader:{input:{required:{control_net_name:[['control_v11p_sd15_scribble_fp16']]}}}})};
     }});
   vm.runInContext(fs.readFileSync(__dirname+'/dist/workspace-render.js','utf8'),context);
-  return {render:window.WuyingWorkspaceRender,live,qwen,canvases,png};
+  return {render:window.WuyingWorkspaceRender,live,qwen,canvases,compositeModes,png};
 }
+
+test('受保护的精细渲染保持单图机位，模型输出只覆盖白模轮廓内',async()=>{
+  const {render,live,compositeModes,png}=renderHarness();
+  const blob=await render.generate({kind:'render',preserveMold:true,source:png(),provider:'comfy',
+    endpoint:'http://127.0.0.1:8188',checkpoint:'v1-5.safetensors',prompt:'matte lamp',
+    references:[{role:'ortho-front',blob:png()}]});
+  assert.ok(blob instanceof Blob);
+  assert.equal(live.length,1);
+  assert.equal(live[0].input,'image');
+  assert.equal(live[0].denoiseOverride,.20);
+  assert.doesNotMatch(live[0].prompt,/main left panel/i);
+  assert.deepEqual(compositeModes,['source-atop']);
+});
 
 test('resolveViewAngle：规范角度表 + 角度球自定义覆盖与钳位',()=>{
   const {render}=renderHarness();

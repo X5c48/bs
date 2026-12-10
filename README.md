@@ -16,7 +16,7 @@
 | 造型工作室 `dist/shape-studio.html` | 草图 → 3D 体块（Three.js） |
 | 文件台 `dist/files.html` | 项目与资产管理 |
 | 后台管理 `dist/admin.html` | 出图服务配置（兼容 OpenAI Images API / apilio.ai 中转 / ComfyUI） |
-| 服务端 `server/` | 概念 API、图像 API、RunningHub 适配、工作区存储 |
+| 服务端 `server/` | 概念 API、图像 API、工作区存储 |
 
 ## 快速开始
 
@@ -31,7 +31,6 @@ node --test *.cjs
 
 - **本机 ComfyUI**（推荐）：SD1.5 / CyberRealistic + Scribble/Lineart/Canny ControlNet 实时渲染；Qwen-Image-2.1 高质量出图（全部模型在 `ComfyUI-Installs\毕设\ComfyUI\models`，该安装自包含，与春序安装互不依赖）
 - **Images API 兼容**：OpenAI 官方 / apilio.ai 中转，支持 `image` 与 `image[]` 两种字段格式
-- **RunningHub**：云端工作流
 
 ## 技术要点
 

@@ -50,8 +50,8 @@ function makeRenderHarness({ cloudOk = false, qwenAvailable = true } = {}) {
     window,
     fetch: async (url) => {
       calls.push({ kind: 'fetch', url });
-      if (!cloudOk) return { ok: false, json: async () => ({ error: 'RunningHub 超时' }) };
-      return { ok: true, blob: async () => png('runninghub-ok') };
+      if (!cloudOk) return { ok: false, json: async () => ({ error: '云端超时' }) };
+      return { ok: true, blob: async () => png('cloud-ok') };
     },
     FileReader: MockFileReader,
     createImageBitmap: async () => ({ width: 512, height: 512, close() {} }),
@@ -108,13 +108,13 @@ test('P10: 实物渲染高清交付图（!liveTier）优先走云端，失败时
     scene: { prompt: '户外草地', lighting: 'daylight' },
     size: { width: 512, height: 512 },
     resolve: async () => null,
-    provider: 'runninghub',
-    cloudModel: 'omni-g2',
+    provider: 'imageapi',
+    apiProfile: { id: 'apilio-1', revision: 1 },
     fallbackEndpoint: 'http://127.0.0.1:8188',
     checkpoint: 'v1-5.safetensors',
     seed: 7
   });
-  assert.equal(calls.some(c => c.kind === 'fetch'), true, '先尝试云端 RunningHub');
+  assert.equal(calls.some(c => c.kind === 'imageapi'), true, '先尝试云端图片接口');
   assert.equal(calls.some(c => c.kind === 'testConnection'), true, '未直接配 Qwen 时自动探测本机 Qwen');
   const qwenCall = calls.find(c => c.kind === 'qwen');
   assert.ok(qwenCall, '探测到本机 Qwen 后自动回落出图');

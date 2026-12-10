@@ -30,7 +30,6 @@
       <nav class="admin-tabs" aria-label="接口类型">
         <button type="button" data-panel="images" aria-pressed="true">图片 API</button>
         <button type="button" data-panel="comfy" aria-pressed="false">本机 ComfyUI</button>
-        <button type="button" data-panel="hub" aria-pressed="false">RunningHub</button>
         <button type="button" data-panel="text" aria-pressed="false">文字模型</button>
       </nav>
 
@@ -74,7 +73,13 @@
 
       <section id="panel-comfy" aria-label="本机 ComfyUI" hidden>
         <form id="comfyForm" class="admin-form">
-          <h2>本机 ComfyUI</h2>
+          <h2>ComfyUI（云端 8190 / 本机 8188）</h2>
+          <p id="cloudGpuState" class="admin-muted" role="status">正在检测云端算力状态…</p>
+          <div class="admin-actions">
+            <button id="pickCloudComfy" type="button" class="button button-secondary">连接云端 8190</button>
+            <button id="pickLocalComfy" type="button" class="button button-secondary">切回本机 8188</button>
+            <button id="stopCloudGpu" type="button" class="button button-secondary" title="停止云端 ComfyUI 并关闭云端实例以停止计费">关闭云端停机</button>
+          </div>
           <label for="adminComfyEndpoint">服务地址</label>
           <input id="adminComfyEndpoint" type="url" required placeholder="http://127.0.0.1:8188" spellcheck="false">
           <label for="adminCheckpoint">基础模型</label><select id="adminCheckpoint"><option value="">先读取模型</option></select>
@@ -95,20 +100,6 @@
           <p>用 <code>{{PROMPT}}</code> 标记提示词。图生视频需要 <code>{{FIRST_FRAME}}</code>，支持尾帧的工作流可添加 <code>{{LAST_FRAME}}</code>。可用 <code>{{DURATION}}</code> 接收秒数。留空保存可取消配置。</p>
           <button type="submit" class="button button-secondary">保存视频工作流</button>
           <p id="videoWorkflowStatus" class="admin-status" role="status"></p>
-        </form>
-      </section>
-
-      <section id="panel-hub" aria-label="RunningHub" hidden>
-        <form id="hubAdminForm" class="admin-form">
-          <h2>RunningHub</h2>
-          <label for="adminHubKey">企业级-共享 API Key</label><input id="adminHubKey" type="password" maxlength="512" autocomplete="new-password">
-          <label for="adminHubModel">出图模型</label><select id="adminHubModel"></select>
-          <div class="admin-actions">
-            <button type="submit" class="button button-secondary">保存密钥</button>
-            <button id="testHub" type="button" class="button button-secondary" disabled>测试并查看余额</button>
-            <button id="useHub" type="button" class="button button-primary" disabled>设为出图来源</button>
-          </div>
-          <p id="hubAdminStatus" class="admin-status" role="status"></p>
         </form>
       </section>
 

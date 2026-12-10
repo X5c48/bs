@@ -127,38 +127,39 @@
   function prefs(key) {
     try {return JSON.parse(localStorage.getItem(key)||'{}')||{};} catch{return {};}
   }
+  function normalizeProvider(raw, fallback={}) {
+    if(raw==='imageapi') return 'imageapi';
+    if(raw==='comfy') return 'comfy';
+    // 旧版存档/缓存中的已下线 provider（如 runninghub）自动安全回落
+    if(raw==='runninghub') return fallback.apiProfileId?'imageapi':'comfy';
+    return 'comfy';
+  }
   function modelPrefs() {
     const legacy=prefs('wuying.liveModels'), region=prefs('wuying-region-model-v1');
     let endpoint;
     try {endpoint=localStorage.getItem('wuying.comfyEndpoint');} catch{}
-    return {endpoint:region.endpoint||endpoint||'http://127.0.0.1:8188',
+    const merged={endpoint:region.endpoint||endpoint||'http://127.0.0.1:8188',
       checkpoint:region.checkpoint||legacy.checkpoint||'',controlnet:legacy.controlnet||'',...prefs(prefsKey)};
+    merged.provider=normalizeProvider(merged.provider,merged);
+    return merged;
   }
   const imageToolEndpoint=()=>prefs(prefsKey).endpoint||'http://127.0.0.1:8188';
-  const cloudModels=['qwen-image-2.0-edit','seedream-v4.5','seedream-v5-pro','omni-v2','omni-g2'];
   function saveModel(settings) {
     const saved={...prefs(prefsKey)};
-    for(const key of ['endpoint','checkpoint','controlnet','provider','cloudModel','apiProfileId','apiProfileName']) if(typeof settings[key]==='string') saved[key]=settings[key];
+    for(const key of ['endpoint','checkpoint','controlnet','provider','apiProfileId','apiProfileName']) if(typeof settings[key]==='string') saved[key]=settings[key];
+    saved.provider=normalizeProvider(saved.provider,saved);
     try{localStorage.setItem(prefsKey,JSON.stringify(saved));}catch{}
   }
   function checkModel(endpoint,options) {return g.WuyingComfy.testConnection(endpoint,options);}
-  async function checkCloud({signal}={}) {
-    let response;
-    try{response=await fetch('http://127.0.0.1:8882/api/runninghub/test',{method:'POST',cache:'no-store',signal,
-      headers:{'Content-Type':'application/json'},body:'{}'});}
-    catch(error){if(signal?.aborted)throw error;throw new Error('连不上本机出图后台。请先双击「启动出图后台.cmd」。');}
-    const data=await response.json().catch(()=>null);
-    if(!response.ok) throw new Error(data?.error||'RunningHub 连接失败。');
-    return data;
-  }
   function providerLabel(p=modelPrefs()) {
-    if(p.provider==='imageapi') return '图片 API · '+(p.apiProfileName||'已选接口');
-    if(p.provider==='runninghub') return 'RunningHub · '+(p.cloudModel||cloudModels[0]);
+    const prov=normalizeProvider(p.provider,p);
+    if(prov==='imageapi') return '图片 API · '+(p.apiProfileName||'已选接口');
     return p.checkpoint?'ComfyUI · '+p.checkpoint:'';
   }
   function ready(p=modelPrefs()) {
-    if(p.provider==='imageapi') return !!p.apiProfileId;
-    return p.provider==='runninghub'?cloudModels.includes(p.cloudModel||cloudModels[0]):!!(p.endpoint&&p.checkpoint);
+    const prov=normalizeProvider(p.provider,p);
+    if(prov==='imageapi') return !!p.apiProfileId;
+    return !!(p.endpoint&&p.checkpoint);
   }
 
   const validRoles=['color','material','style'];
@@ -178,15 +179,6 @@
     const text=stylePresets[style]?.text, base=String(prompt||'').trim();
     return (text?(base?base+'\n风格：'+text:'风格：'+text):base).slice(0,5000);
   }
-  const cloudNames={'qwen-image-2.0-edit':'千问 2.0 图像编辑','seedream-v4.5':'Seedream 4.5','seedream-v5-pro':'Seedream V5 Pro · 稳定版','omni-v2':'全能图片 V2','omni-g2':'全能图片 G-2 · 高质量'};
-  // Seedream V5 Pro 是显式选用的模型，其他 Pro 请求沿用全能 G-2 高质量档。
-  // 千问 2.0 最多收 3 张图；连了 4 张时 Standard 自动换成全能图片 V2。
-  function resolveCloudModel(mode,chosen,imageCount) {
-    if(chosen==='seedream-v5-pro') return chosen;
-    let model=mode==='pro'?'omni-g2':String(chosen||cloudModels[0]);
-    if(model==='qwen-image-2.0-edit'&&imageCount>3) model='omni-v2';
-    return model;
-  }
   // 生成前的说明（借鉴 Toonflow「花钱的生成先说清要生成什么、生成几张」）。
   function runSummary(block,primary,p=modelPrefs()) {
     const b=migrateBlock(block), count=(b.kind==='view'&&normalizeViews(b.views).length)||(b.kind==='explore'&&normalizeDirections(b.directions).length)||quantityFor(b.kind,b.quantity);
@@ -196,18 +188,17 @@
       const model=b.kind==='cutout'?'BiRefNet':'Lanczos / UltraSharp';
       return {cloud:false,model,count:1,size,text:['本机 ComfyUI',model,size&&size.width+' × '+size.height].filter(Boolean).join(' · ')};
     }
-    const cloud=p.provider==='runninghub'||p.provider==='imageapi';
-    if(p.provider==='imageapi'){
+    const prov=normalizeProvider(p.provider,p);
+    if(prov==='imageapi'){
       const model=p.apiProfileName||'已选接口';
-      const parts=[providerLabel(p),count+' 张'];
+      const parts=[providerLabel({...p,provider:'imageapi'}),count+' 张'];
       if(size) parts.push(size.width+' × '+size.height);
-      return {cloud,model,count,size,text:parts.join(' · ')+' · 按接口计费'};
+      return {cloud:true,model,count,size,text:parts.join(' · ')+' · 按接口计费'};
     }
-    const model=cloud?resolveCloudModel(b.kind==='instant'?'standard':b.mode,p.cloudModel,(b.inputs||[]).length):p.checkpoint||'';
-    const parts=[cloud?'RunningHub · '+(cloudNames[model]||model):model?'ComfyUI · '+model:'未选择模型',count+' 张'];
-    if(model==='seedream-v5-pro') parts.push('模型 2K');
+    const model=p.checkpoint||'';
+    const parts=[model?'ComfyUI · '+model:'未选择模型',count+' 张'];
     if(size) parts.push(size.width+' × '+size.height);
-    return {cloud,model,count,size,text:parts.join(' · ')+(cloud?' · 按次计费':' · 本机出图')};
+    return {cloud:false,model,count,size,text:parts.join(' · ')+' · 本机出图'};
   }
 
   // 旧 block 用 sourceId + references；新模型对齐 Vizcom：inputs 最多 4 张，最后一张是主图。
@@ -340,7 +331,7 @@
     return {direction,percent,x:direction==='left'?amount:0,y:direction==='top'?amount:0,width,height};
   }
 
-  async function run(store,options,{signal,onStatus=()=>{}}={}) {
+  async function run(store,options,{signal,onStatus=()=>{},onPreview}={}) {
     signal?.throwIfAborted();
     const {blockId}=options;
     const doc=await store.read();
@@ -364,12 +355,16 @@
     const asset=doc.assets[sourceId];
     if(!asset) throw new Error('请先连接一张源图。');
     let partRegion;
+    const locks=g.WuyingDesignModel?.locksOf
+      ? g.WuyingDesignModel.locksOf(asset)
+      : (asset.design?.locks||Object.fromEntries((asset.draft?.parts||[]).filter(part=>part.locked).map(part=>[part.id,true])));
     if(!prior&&options.partId){
       if(kind!=='modify'||!asset.draft||asset.draft.revision!==options.draftRevision)
         throw new Error('部件草稿已更新，请重新读取后再生成。');
-      partRegion=g.WuyingShapeModel.editRegion(asset.draft.parts,options.partId,asset);
+      const partsForEdit=asset.draft.parts.map(part=>({...part,locked:!!locks[part.id]}));
+      partRegion=g.WuyingShapeModel.editRegion(partsForEdit,options.partId,asset);
     }
-    if(!prior&&!partRegion&&asset.draft?.parts.some(part=>part.locked)&&(kind==='modify'||kind==='form')){
+    if(!prior&&!partRegion&&asset.draft?.parts.some(part=>!!locks[part.id])&&(kind==='modify'||kind==='form')){
       throw new Error('该草稿有锁定部件，请进入部件编辑器选择要改的部件。');
     }
     const scene=kind==='scene', studio=kind==='studio';
@@ -428,6 +423,11 @@
     const palette=kind==='color'?normalizePalette(prior?priorSettings.palette:options.palette):[];
     const direction=variationPrompt(form,palette);
     const views=kind==='view'?normalizeViews(prior?priorSettings.views:options.views):[];
+    const viewAngles=prior?priorSettings.viewAngles:options.viewAngles;
+    const projectedMold=prior ? priorSettings.projectedMold===true
+      : kind==='view'&&options.isMold===true&&views.length===1&&!!asset.draft?.parts?.length;
+    const finalRender=prior ? priorSettings.finalRender===true : options.finalRender===true;
+    const preserveMold=kind==='render'&&finalRender&&(prior ? priorSettings.preserveMold===true : options.preserveMold===true);
     const directions=kind==='explore'?normalizeDirections(prior?priorSettings.directions:options.directions):[];
     if(kind==='explore'&&directions.length<2) throw new Error('方案发散至少选择两个设计方向。');
     const shots=studio?normalizeShots(prior?priorSettings.shots:options.shots??['hero','detail']):[];
@@ -444,14 +444,13 @@
       throw new Error('标准投影仅支持正视、左视和俯视。');
     const defaults=modelPrefs();
     const apilioDelivery=kind==='render'&&(prior?priorSettings.delivery==='apilio':options.delivery==='apilio');
-    const chosen=apilioDelivery?'imageapi':options.provider||priorSettings.provider||defaults.provider;
-    const provider=ortho?'projection':!partSource&&!imageTool&&!expanding&&(chosen==='runninghub'||chosen==='imageapi')?chosen:'comfy';
     const profileId=apilioDelivery&&prior?priorSettings.apiProfileId:options.apiProfileId||priorSettings.apiProfileId||defaults.apiProfileId;
+    const rawChosen=apilioDelivery?'imageapi':options.provider||priorSettings.provider||defaults.provider;
+    const chosen=normalizeProvider(rawChosen,{apiProfileId:profileId});
+    const provider=ortho||projectedMold?'projection':!partSource&&!imageTool&&!expanding&&chosen==='imageapi'?'imageapi':'comfy';
     const apiProfile=provider==='imageapi'
       ? await (apilioDelivery?g.WuyingPlatformApi.getApilioProfile(profileId,{signal}):g.WuyingPlatformApi.getProfile(profileId,{signal}))
       : null;
-    const imageCount=(prior?priorRefs.length:refs.length)+1;
-    const cloudModel=resolveCloudModel(mode,options.cloudModel||defaults.cloudModel,imageCount);
     const style=instant?'none':pick('style',Object.keys(stylePresets),'none');
     const requestedStageStyle=prior ? priorSettings.stageStyle : options.stageStyle;
     const stageStyle=instant&&['shaded','realistic'].includes(targetFidelity)&&Object.hasOwn(stylePresets,requestedStageStyle)
@@ -477,7 +476,6 @@
       provider==='comfy'?String(options.endpoint||defaults.endpoint||'').trim():'';
     const checkpoint=provider==='comfy'&&!imageTool?String(options.checkpoint||defaults.checkpoint||'').trim():'';
     if(provider==='comfy'&&!imageTool&&(!endpoint||!checkpoint)) throw new Error('请先连接 ComfyUI 并选择一个模型。');
-    if(provider==='runninghub'&&!cloudModels.includes(cloudModel)) throw new Error('请选择一个 RunningHub 模型。');
     const controlnet=String(options.controlnet??defaults.controlnet??'');
     const distance=form?Math.hypot(form.x,form.y)/Math.SQRT2/100:0;
     const strengthValue=views.length&&prior?priorSettings.strength:options.strength??priorSettings.strength;
@@ -510,7 +508,18 @@
         return {id,role,blobId,blob,reused:true};
       }));
     }else{
-      source=await g.WuyingWorkspaceComposite.toPng(asset,store);
+      if(projectedMold){
+        const angle=g.WuyingWorkspaceRender.resolveViewAngle(views[0],viewAngles?.[views[0]]);
+        source=await g.WuyingBlockRender.renderBlockClayBlob(asset.draft.parts,size.width,size.height,angle.azimuth,angle.elevation);
+        if(!source) throw new Error('无法投影当前部件。请回到精细微调检查部件，再生成白模。');
+      }else if(preserveMold){
+        const projection=doc.jobs[asset.jobId];
+        const approved=projection?.settings?.projectedMold&&projection.outputs?.find(output=>output.id===sourceId);
+        source=approved?.blobId?await store.getBlob(approved.blobId):null;
+        if(!source) throw new Error('已确认的白模素材已丢失，请重新生成并确认白模。');
+      }else{
+        source=await g.WuyingWorkspaceComposite.toPng(asset,store);
+      }
       if(scene){
         // 照片底图（不含笔触）作为重绘底与合成底；草图单独成图作为 ControlNet 控形。
         const only=keep=>({...asset,draft:undefined,transparent:false,layers:(asset.layers||[]).filter(keep)});
@@ -536,17 +545,20 @@
     }
     signal?.throwIfAborted();
     const connectionSettings=apiProfile?{provider,apiProfileId:apiProfile.id,apiProfileName:apiProfile.name,apiModel:apiProfile.model}:
-      imageTool?{endpoint}:provider==='runninghub'?{provider,cloudModel}:{endpoint,checkpoint,controlnet};
+      imageTool?{endpoint}:{endpoint,checkpoint,controlnet};
     const job={id,kind,sourceId,sourceName:asset.name,inputBlobId:prior?prior.inputBlobId:inputBlobId,
       blockId:blockId||null,prompt:instant||imageTool?'':prompt,selection,rerunOf:prior?prior.id:undefined,
       references:references.map(({id,role,blobId})=>({id,role,blobId})),outputs:[],createdAt:now,status:'running',
       settings:{...connectionSettings,
         strength,quantity,seed,aspect,customW,customH,mode,resolution,style,width:size.width,height:size.height,
         ...(influenceKind?{influence}:{})}};
-    if(ortho){job.ortho=ortho;job.settings.provider='projection';}
+    if(ortho) job.ortho=ortho;
+    if(ortho||projectedMold) job.settings.provider='projection';
+    if(projectedMold) job.settings.projectedMold=true;
     if(referenceOnly) job.referenceOnly=true;
     if(apilioDelivery)job.settings.delivery='apilio';
-    if(prior?priorSettings.finalRender:options.finalRender)job.settings.finalRender=true;
+    if(finalRender) job.settings.finalRender=true;
+    if(preserveMold) job.settings.preserveMold=true;
     if(outpaint)job.settings.outpaint=outpaint;
     if(partSource) Object.assign(job,{partSource,protectedAreas});
     if(scene) job.scene=sceneIds;
@@ -556,10 +568,10 @@
     if(palette.length) Object.assign(job.settings,{palette,renderPrompt});
     if(views.length) Object.assign(job.settings,{views,viewPrompts});
     // 角度球精确角度（单视角时）：存进 settings 供重跑时复用
-    if(views.length&&options.viewAngles) job.settings.viewAngles=options.viewAngles;
+    if(views.length&&viewAngles) job.settings.viewAngles=viewAngles;
     if(directions.length) Object.assign(job.settings,{directions,directionPrompts,renderPrompt});
     if(studio) Object.assign(job.settings,{shots,material,shotPrompts,shotSizes});
-    const transparent=kind==='cutout'||(kind==='upscale'&&(prior?priorSettings.transparent:g.WuyingWorkspaceComposite.isTransparent?.(asset)));
+    const transparent=projectedMold||kind==='cutout'||(kind==='upscale'&&(prior?priorSettings.transparent:g.WuyingWorkspaceComposite.isTransparent?.(asset)));
     if(transparent) job.settings.transparent=true;
     if(!prior) delete job.rerunOf;
     const frozen=prior?[]:[{id:inputBlobId,blob:source},...references.map(({blobId,blob})=>({id:blobId,blob})),
@@ -584,8 +596,8 @@
           ? g.WuyingBlockRender.lockedMaterialDirective(asset, { lang: 'zh' }) : '';
         const lockedDirectiveEn = g.WuyingBlockRender?.lockedMaterialDirective
           ? g.WuyingBlockRender.lockedMaterialDirective(asset, { lang: 'en' }) : '';
-        if(!ortho&&kind==='view'&&view){
-          const customAngle=(prior?priorSettings.viewAngles:options.viewAngles)?.[view];
+        if(!ortho&&!projectedMold&&kind==='view'&&view){
+          const customAngle=viewAngles?.[view];
           const resolved=g.WuyingWorkspaceRender?.resolveViewAngle
             ? g.WuyingWorkspaceRender.resolveViewAngle(view,customAngle) : customAngle;
           if(resolved) viewAngle={...resolved,view};
@@ -597,11 +609,11 @@
             if(structureImage) onProgress('已按角度球 ('+Math.round(resolved.azimuth)+'°/'+Math.round(resolved.elevation)+'°) 生成三维结构与深度引导');
           }
         }
-        const blob=ortho?await g.WuyingWorkspaceRender.orthographicDrawing(ortho,view,size):imageTool
+        const blob=projectedMold?source:ortho?await g.WuyingWorkspaceRender.orthographicDrawing(ortho,view,size):imageTool
           ? (await g.WuyingComfy.runImageTool({kind,endpoint,sourceImage:source,size,slot,signal,onStatus:onProgress})).blob
           : await g.WuyingWorkspaceRender.generate({
-          kind:kind==='explore'?'render':kind,source,selection,protectedAreas,outpaint,prompt:view?viewPrompts[view]:heading?directionPrompts[heading]:shot?shotPrompts[shot]:renderPrompt,references,provider,cloudModel,apiProfile,endpoint,checkpoint,controlnet,strength,
-          ...(provider==='runninghub'||provider==='imageapi'?{fallbackEndpoint:defaults.endpoint,fallbackCheckpoint:defaults.checkpoint}:{}),
+          kind:kind==='explore'?'render':kind,source,selection,protectedAreas,outpaint,prompt:view?viewPrompts[view]:heading?directionPrompts[heading]:shot?shotPrompts[shot]:renderPrompt,references,provider,apiProfile,endpoint,checkpoint,controlnet,strength,
+          ...(provider==='imageapi'?{fallbackEndpoint:defaults.endpoint,fallbackCheckpoint:defaults.checkpoint}:{}),
           ...(influenceKind?{influence}:{}),...(scene?{scene:sceneImages}:{}),...(shot?{shot}:{}),
           ...(structureImage?{structureImage}:{}),
           ...(depthImage?{depthImage}:{}),
@@ -609,8 +621,10 @@
           ...(lockedDirectiveZh?{lockedDirectiveZh}:{}),
           ...(lockedDirectiveEn?{lockedDirectiveEn}:{}),
           ...(options.isMold?{isMold:true}:{}),
+          ...(preserveMold?{preserveMold:true}:{}),
           size:shot?shotSizes[shot]:size,mode,resolution:cloudResolution(size,resolution),
-          seed:(seed+i)>>>0,slot,signal,onStatus:onProgress
+          seed:(seed+i)>>>0,slot,signal,onStatus:onProgress,
+          ...(typeof onPreview==='function'?{onPreview:previewBlob=>onPreview(previewBlob,{jobId:id,index:i,count:quantity,label})}:{})
         });
         signal?.throwIfAborted();
         let outW=size.width, outH=size.height;
@@ -652,8 +666,8 @@
     if (hasParts && !job.ortho) return false;
     return true;
   }
-  const api={run,promoteOutput,modelPrefs,saveModel,checkModel,checkCloud,providerLabel,ready,cloudModels,names,
-    migrateBlock,blockRequest,outputSize,aspects,blockDefaults,stylePresets,composePrompt,resolveCloudModel,runSummary,cloudNames,
+  const api={run,promoteOutput,modelPrefs,saveModel,checkModel,providerLabel,ready,names,
+    migrateBlock,blockRequest,outputSize,aspects,blockDefaults,stylePresets,composePrompt,runSummary,
     fidelityStages,fidelityOptions,resolveFidelity,formPresets,directionPresets,normalizeDirections,directionLimit,shotPresets,materialPresets,normalizeShots,shotSize,sketchKinds,sketchBounds,normalizeForm,normalizePalette,quantityOptions,viewPresets,viewBatchLimit,normalizeViews,isImageTool,imageToolEndpoint,
     shouldExcludeFromFinalViews,isFinalViewCandidate};
   if(typeof window!=='undefined') window.WuyingWorkflow=api;

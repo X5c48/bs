@@ -98,7 +98,7 @@
   // 贴线：去孤立杂点 + 轻微抗锯齿；推敲：轻度柔化（2.2px / 72% 墨色）打破像素描线锁定，只保构图与体量；
   // 发散：体量柔化（4.5px / 55% 墨色）转为软轮廓引导，让 Qwen 自由生成专业级工业曲面与结构。
   async function prepareQwenSketch(source, tier = 'balanced', signal) {
-    if (!isPng(source) || typeof createImageBitmap !== 'function') return source;
+    if (!isImageBlob(source) || typeof createImageBitmap !== 'function') return source;
     const preset = {
       strict: { blur: 0, alpha: 1, denoiseDots: true },
       tight: { blur: .4, alpha: .94, denoiseDots: true },
@@ -180,7 +180,7 @@
     heavy: '造型厚重稳健、低重心扎实质感与厚实截面',
     light: '造型轻盈纤薄、通透悬浮感与修长优雅的截面'
   };
-  function buildQwenLivePrompt({ tier = 'balanced', style = 'studio', tendency = {}, brief = '', theme = '', rationalizeSummary = '', extra = '' } = {}) {
+  function buildQwenLivePrompt({ tier = 'balanced', style = 'studio', tendency = {}, brief = '', theme = '', rationalizeSummary = '', extra = '', hasImage = false, hasInk = false } = {}) {
     const mode = normalizeExploreStyle(style);
     const subject = brief ? '产品方向为「' + brief + '」。' : '请将其作为一件完整的现代工业设计产品。';
     const picked = tendencySelection(tendency);
@@ -190,17 +190,52 @@
       : mode === 'sketch'
         ? '最终呈现为顶级工业设计师手绘概念草图：白纸底色，流畅自信的针管笔透视线稿配合轻盈通透的马克笔灰阶体块明暗与高光留白，几何圆弧与透视精准规范，无杂乱背景与多余物体，单一产品居中构图。'
         : '最终呈现为照片级 KeyShot 工业设计三维影棚产品渲染图：真实的哑光/缎面/阳极氧化金属与玻璃等材质分区对比，精准利落的倒角、真实分件接缝与合理功能细节，柔和的三点影棚软箱高光与自然环境光遮蔽，置于极简干净的浅色无缝影棚背景中，带自然柔和的地面接触阴影，单一产品居中，画面极致锐利通透。';
-    const tierLead = {
-      strict: '将图1中的草图高保真转化为专业成品级画面。' + subject + '严格锁定图1中每一条结构轮廓、部件位置、比例关系与视角朝向，仅补充专业工业设计光影、材质质感与干净倒角，严禁改动原始轮廓线。',
-      tight: '将图1中的草图转化为专业成品级画面。' + subject + '严格保留图1的构图布局、部件位置与朝向视角，但彻底消除手绘抖动与歪斜轮廓，将所有外形修正为精准的工业几何曲面、正圆与对称比例。',
-      balanced: '以图1中的草图作为初始构图与造型创意参考（不要照描歪斜简陋的原始手绘线条），请重新设计并升维为一件专业、美观、可制造的工业设计作品。' + subject + '重构协调优雅的比例与立体三维透视，把简笔画部件转化为真实的工业结构、精准正圆与雕塑感曲面，补充合理的机械/功能细节。',
-      loose: '仅将图1中的草图作为最初的概念灵感来源，不要受限于原始简陋外形，请大胆进行工业设计造型发散，重新构思一个更具前瞻性与美学张力的全新产品设计方案。' + subject + '自由优化比例、轮廓语言、体块穿插与精致功能结构，同时保持单一主体与清晰的三维展示视角。'
-    }[exploreTier(tier).id];
+    const tierId = exploreTier(tier).id;
+    let tierLead;
+    if (hasImage && hasInk) {
+      // 有底图 + 手绘叠画：完整理解已有产品主体与每一处手绘新增/修改笔触，融成同材质一体实体结构，绝不渲染成黑铁丝/涂鸦线、绝不突围。
+      const looseEdit = tierId === 'loose'
+        ? '在保持原主体核心产品识别度与材质语言一致的前提下，可适度做克制的造型发散与比例优化，但绝不凭空突围或偏离主体。'
+        : '除手绘新增或修改的局部部件外，原产品主体外形、比例、材质、配色、光影与透视视角保持高度一致，绝不改变主体类别、绝不突兀变形或向外突围。';
+      tierLead = '图1展示了一件已有的产品主体，以及设计师直接画在产品表面和轮廓上的手绘修改草图笔触。' + subject
+        + '请先完整理解图1中原产品的主体形态、材质工艺、色彩与光影，再精准识别图中每一处手绘笔触标注的位置与意图（包括边缘新增体块/提手/鳍片，以及机身或底座表面的圆形旋钮、按键、开孔、接口等细节），将所有手绘标注全部转化为真实、立体、实体化的工业设计部件，使其与原产品主体采用完全相同的材质、表面工艺、色彩与设计语言，通过精致倒角与自然分件接缝一体成型地无缝融入主体。'
+        + '必须严格遵守：1）彻底抹除并替换全部手绘线条笔迹，画面中绝对不能出现黑色铁丝、线框、平面涂鸦或背景中漂浮的多余杂线；2）' + looseEdit;
+    } else if (hasImage) {
+      tierLead = '图1展示了一件已有的产品主体。' + subject
+        + '请完整理解并严格保留图1中产品的主体造型、比例关系、材质工艺、部件布局与透视视角，在其基础上提升三维光影质感与工业细节精致度，绝不随意改型、不凭空增加无关部件、不突兀突围。';
+    } else {
+      tierLead = {
+        strict: '将图1中的草图高保真转化为专业成品级画面。' + subject + '严格锁定图1中每一条结构轮廓、部件位置、比例关系与视角朝向，彻底消除手绘黑线痕迹，将所有绘制部位转化为同材质一体的真实工业设计结构与光影，严禁改动原始轮廓或向外突围。',
+        tight: '将图1中的草图转化为专业成品级画面。' + subject + '严格尊重图1的构图布局、部件位置、轮廓范围与朝向视角，将所有手绘线条转化为与主体材质和语言高度统一的精准工业几何曲面、正圆与对称实体结构，彻底清除草图黑线，绝不凭空增减部件或突围。',
+        balanced: '严格参考并理解图1中手绘草图描绘的产品主体、轮廓比例与每一处绘制部件。' + subject + '在不突破主体轮廓、不凭空向外突围的前提下，将手绘线条整体升维为协调、专业、可制造的工业设计实体结构，所有新增与主体部件采用统一和谐的材质、工艺与三维光影，彻底消除黑线涂鸦痕迹。',
+        loose: '以图1中的草图作为核心主体框架进行克制的工业设计造型发散。' + subject + '在保持核心产品类别、主体边界与清晰三维视角一致的前提下，优化比例、轮廓语言、体块穿插与精致功能结构，确保所有部件材质统一、自然融为一体，不杂乱突围。'
+      }[tierId];
+    }
     const structureClause = rationalizeSummary ? rationalizeSummary : '';
     const themeClause = theme ? '外观材质与风格补充要求：' + theme + '。' : '';
     const tendencyClause = tendencyZh ? '形态语言倾向：' + tendencyZh + '。' : '';
     const extraClause = extra ? extra : '';
     return [tierLead, structureClause, tendencyClause, themeClause, extraClause, styleDesc].filter(Boolean).join('');
+  }
+  function buildFlux2KleinLivePrompt({ style = 'studio', tier = 'balanced', hasImage = false, hasInk = false, userPrompt = '', tendency = {}, extra = '' } = {}) {
+    const mode = normalizeExploreStyle(style);
+    const tendencyEn = sketchTendencyDirective(tendency);
+    const styleEn = mode === 'clay'
+      ? 'Sculpted matte warm-grey industrial design clay model in a clean neutral light studio, crisp chamfers, clean panel seams, soft three-point softbox lighting, natural contact shadow.'
+      : mode === 'sketch'
+        ? 'Clean professional industrial design marker concept sketch on plain white paper, crisp perspective contours, smooth grey marker shading, single centered product, no background clutter.'
+        : 'Photorealistic KeyShot industrial design studio product photograph, crisp machined chamfers, cohesive surface finish, clean panel seams, soft three-point softbox lighting, subtle ambient occlusion, seamless clean light neutral studio background, natural contact shadow.';
+    let lead;
+    if (hasImage && hasInk) {
+      lead = 'Edit the reference product image directly by carefully understanding both the existing manufactured product and every single hand-drawn sketch mark drawn onto its body, edges, or base. Convert EVERY hand-drawn mark—both larger silhouette additions (such as fins, tabs, handles, housings) AND small surface details (such as circular buttons, dials, ports, vents, or seams)—into solid, 3D manufactured physical parts made of the EXACT SAME material, color, surface finish, and industrial design language as the main product body, seamlessly integrated with crisp chamfers and flush seams. Completely replace all drawn ink strokes so ZERO black wire outlines, marker lines, or floating stray background strokes remain. Keep all unedited parts of the main product silhouette, proportions, materials, lighting, and camera angle strictly identical to the reference without protruding awkwardly, breaking out of the subject, or adding unrelated objects.';
+    } else if (hasImage) {
+      lead = 'Faithfully refine the reference product photograph while strictly preserving the exact existing product silhouette, proportions, component layout, materials, colors, and camera angle. Enhance industrial surface finish, bevel precision, and studio lighting naturally without changing the product form or adding extra protruding parts.';
+    } else if (exploreTier(tier).id === 'loose') {
+      lead = 'Use the sketched product in the reference image as the core subject frame. Refine proportions and sculpted industrial surfaces into a cohesive, manufacturable single product with unified materials, clean chamfers, and zero leftover black sketch lines, keeping the design contained within the main product identity without random extra objects.';
+    } else {
+      lead = 'Faithfully realize the hand-drawn product sketch in the reference image into a cohesive, solid 3D industrial design product. Respect every drawn silhouette, component position, proportion, and camera angle; transform all drawn lines into integrated physical parts sharing one unified material language and crisp chamfers, with zero unrendered sketch lines and no extra parts breaking out of the main subject.';
+    }
+    return [lead, userPrompt, tendencyEn ? 'Form tendency: ' + tendencyEn + '.' : '', extra, styleEn].filter(Boolean).join(' ');
   }
   // 结合产品方向对可见手绘图层做几何合理化：
   // 1) 100% 忠实档（strict）严格保留原始手绘，不做几何改写；
@@ -224,19 +259,24 @@
     }
     return false;
   }
-  async function rationalizeSource(assetLike, { brief = '', theme = '', tier = 'balanced', target = 'qwen', signal } = {}) {
+  async function rationalizeSource(assetLike, { brief = '', theme = '', tier = 'balanced', target = 'qwen', fast = false, maxDim = 0, signal } = {}) {
     const engine = window.WuyingSketchRationalize;
     if (!engine || !assetLike?.layers?.length) return null;
     if (tier === 'strict') return null;
     const hasVisibleImage = assetLike.layers.some(l => l.visible !== false && (l.opacity ?? 1) > 0 && l.kind === 'image' && l.blobId);
     if (hasVisibleImage || hasRichSketchStrokes(assetLike.layers)) return null;
-    const width = clamp(Math.round(Number(assetLike.width) || 1024), 64, 4096);
-    const height = clamp(Math.round(Number(assetLike.height) || 768), 64, 4096);
+    let width = clamp(Math.round(Number(assetLike.width) || 1024), 64, 4096);
+    let height = clamp(Math.round(Number(assetLike.height) || 768), 64, 4096);
+    if (fast && maxDim >= 256 && Math.max(width, height) > maxDim) {
+      const s = maxDim / Math.max(width, height);
+      width = Math.max(64, Math.round(width * s));
+      height = Math.max(64, Math.round(height * s));
+    }
     const analysis = engine.rationalizeLayers(assetLike.layers, { width, height, brief, theme, tier });
     if (!analysis.hasInk) return null;
     signal?.throwIfAborted();
     const canvas = engine.renderRationalizedCanvas(analysis, { width, height, tier, target, createCanvas: makeCanvas });
-    const blob = await toPng(canvas);
+    const blob = fast ? await toFastBlob(canvas) : await toPng(canvas);
     signal?.throwIfAborted();
     return { ...analysis, blob };
   }
@@ -351,8 +391,7 @@
     const r = v => Math.round((Number(v) || 0) * 100) / 100;
     const rows = [];
     for (const part of list) {
-      const isLocked = Object.prototype.hasOwnProperty.call(locks || {}, part.id) ? !!locks[part.id] : !!part.locked;
-      if (!isLocked) continue;
+      if (!(locks && locks[part.id])) continue;
       const pts = model?.polygon ? model.polygon(part).map(p => [r(p.x), r(p.y)]) : [];
       rows.push([part.id, part.shape, r(part.x), r(part.y), r(part.width), r(part.height), r(part.depth), r(part.z), r(part.angle), pts]);
     }
@@ -362,7 +401,7 @@
 
   function planLockedLiveFrame({ prevParts = [], nextParts = [], locks = {}, prevAngle = null, nextAngle = null, prevPlacement = null, nextPlacement = null, hasPrevFrame = false } = {}) {
     const nextList = Array.isArray(nextParts) ? nextParts : [];
-    const isLockedOf = p => Object.prototype.hasOwnProperty.call(locks || {}, p.id) ? !!locks[p.id] : !!p.locked;
+    const isLockedOf = p => !!(locks && locks[p.id]);
     const lockedCount = nextList.filter(isLockedOf).length;
     if (!hasPrevFrame || !lockedCount) {
       return { canReuseLockedPixels: false, lockedCount, reason: !hasPrevFrame ? 'no-base-frame' : 'no-locked-parts' };
@@ -390,7 +429,7 @@
     const model = window.WuyingShapeModel;
     const block = window.WuyingBlockRender;
     const list = model?.normalizeParts ? model.normalizeParts(parts) : (parts || []);
-    const isLockedOf = p => Object.prototype.hasOwnProperty.call(locks || {}, p.id) ? !!locks[p.id] : !!p.locked;
+    const isLockedOf = p => !!(locks && locks[p.id]);
     const lockedIds = new Set(list.filter(isLockedOf).map(p => p.id));
     if (!lockedIds.size) return nextFrame;
 
@@ -634,11 +673,14 @@
   function orthoSnapshot(asset) {
     const geometry=window.WuyingShapeModel;
     const front=asset.design?.views?.front;
+    const locks=window.WuyingDesignModel?.locksOf
+      ? window.WuyingDesignModel.locksOf(asset)
+      : (asset.design?.locks||Object.fromEntries((asset.draft?.parts||[]).filter(p=>p.locked).map(p=>[p.id,true])));
     const parts=geometry.normalizeParts(asset.draft.parts).map(part=>{
       const outline=front?.outlines?.[part.id] || geometry.outline(part);
       const inspected=window.WuyingSketchRules.inspect(outline);
       if(!inspected.ok) throw new Error('部件轮廓无法投影：'+part.name);
-      return {id:part.id,name:part.name||part.id,locked:asset.design?.locks?.[part.id]??part.locked??false,
+      return {id:part.id,name:part.name||part.id,locked:!!locks[part.id],
         outline,box:inspected.bounds,z:part.z,depth:part.depth};
     });
     return {revision:asset.draft.revision,parts};
@@ -688,8 +730,21 @@
     });
   }
 
+  function toFastBlob(canvas, quality = 0.88) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob(blob => {
+        if (blob && blob.type === 'image/webp' && blob.size > 0) return resolve(blob);
+        canvas.toBlob(png => png ? resolve(png) : reject(new Error('无法导出出图图像。')), 'image/png');
+      }, 'image/webp', quality);
+    });
+  }
+
   function isPng(blob) {
     return blob instanceof Blob && blob.size > 0 && blob.type === 'image/png';
+  }
+
+  function isImageBlob(blob) {
+    return blob instanceof Blob && blob.size > 0 && ['image/png', 'image/webp', 'image/jpeg'].includes(blob.type);
   }
 
   const alignedInputCache = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -757,12 +812,13 @@
     }
   }
 
-  async function alignedInput(source, controlsShape, signal, frameWidth=modelWidth, frameHeight=modelHeight, measureMargins=false) {
-    const cacheKey = `${frameWidth}x${frameHeight}|${controlsShape ? 1 : 0}|${measureMargins ? 1 : 0}`;
+  async function alignedInput(source, controlsShape, signal, frameWidth=modelWidth, frameHeight=modelHeight, measureMargins=false, fast=false) {
+    const cacheKey = `${frameWidth}x${frameHeight}|${controlsShape ? 1 : 0}|${measureMargins ? 1 : 0}|${fast ? 1 : 0}`;
     if (alignedInputCache && source instanceof Blob && alignedInputCache.has(source)) {
       const hit = alignedInputCache.get(source).get(cacheKey);
       if (hit) return hit;
     }
+    const encodeCanvas = c => (fast ? toFastBlob(c) : toPng(c));
     const bitmap = await createImageBitmap(source);
     try {
       signal?.throwIfAborted();
@@ -789,7 +845,7 @@
       context.fillRect(0, 0, frameWidth, frameHeight);
       context.imageSmoothingQuality = 'high';
       context.drawImage(bitmap, x, y, width, height);
-      const image = redraw ? await toPng(canvas) : source;
+      const image = redraw ? await encodeCanvas(canvas) : source;
       if (!controlsShape) return saveCache({ image, bounds });
 
       const pixels = context.getImageData(0, 0, frameWidth, frameHeight);
@@ -823,7 +879,7 @@
           const emptyEdges = [left / width, (width - 1 - right) / width, top / height, (height - 1 - bottom) / height];
           const margins = right >= 0 && emptyEdges.some(value => value >= .07) ? emptyEdges : undefined;
           context.putImageData(pixels, 0, 0);
-          return saveCache({ image: await toPng(canvas), guide: hasColor ? image : undefined, bounds, margins, extractedLines: true });
+          return saveCache({ image: await encodeCanvas(canvas), guide: hasColor ? image : undefined, bounds, margins, extractedLines: true });
         }
       }
 
@@ -851,7 +907,7 @@
       if (!hasColor && !contrastBoosted) return saveCache({ image, bounds, margins });
 
       context.putImageData(pixels, 0, 0);
-      return saveCache({ image:await toPng(canvas), guide:hasColor ? image : undefined, bounds, margins });
+      return saveCache({ image:await encodeCanvas(canvas), guide:hasColor ? image : undefined, bounds, margins });
     } finally { bitmap.close(); }
   }
 
@@ -874,8 +930,8 @@
     });
   }
 
-  async function cropResult(blob, bounds, size, margins) {
-    if (!bounds && !size && !margins && isPng(blob)) return blob;
+  async function cropResult(blob, bounds, size, margins, fastLive = false) {
+    if (!bounds && !margins && isImageBlob(blob) && (!size || fastLive)) return blob;
     const bitmap = await createImageBitmap(blob);
     try {
       const box = bounds || { x:0, y:0, width:bitmap.width, height:bitmap.height, frameWidth:bitmap.width, frameHeight:bitmap.height };
@@ -883,18 +939,18 @@
       const width = Math.max(1, Math.round(box.width * sx));
       const height = Math.max(1, Math.round(box.height * sy));
       if(size && Math.abs(width/height-size.width/size.height)<.006){
-        if(!bounds && !margins && bitmap.width===size.width && bitmap.height===size.height && isPng(blob)) return blob;
+        if(!bounds && !margins && (fastLive || (bitmap.width===size.width && bitmap.height===size.height)) && isImageBlob(blob)) return blob;
         const target=makeCanvas(size.width,size.height),context=target.getContext('2d');
         context.imageSmoothingQuality='high';
         context.drawImage(bitmap,box.x*sx,box.y*sy,box.width*sx,box.height*sy,0,0,size.width,size.height);
         clearSketchMargins(context,margins);
-        return toPng(target);
+        return fastLive ? toFastBlob(target) : toPng(target);
       }
       const canvas = makeCanvas(width, height);
       const context=canvas.getContext('2d');
       context.drawImage(bitmap, box.x * sx, box.y * sy, box.width * sx, box.height * sy, 0, 0, width, height);
       clearSketchMargins(context,margins);
-      return await toPng(canvas);
+      return await (fastLive ? toFastBlob(canvas) : toPng(canvas));
     } finally { bitmap.close(); }
   }
 
@@ -948,7 +1004,6 @@
     }).join(', ');
   }
 
-  const cloudOrigin = 'http://127.0.0.1:8882';
   const cloudRoles = { color:'color reference', material:'material reference', style:'style reference' };
 
   function dataUrl(blob) {
@@ -975,28 +1030,6 @@
       canvas.getContext('2d').drawImage(bitmap, (width - w) / 2, (height - h) / 2, w, h);
       return await toPng(canvas);
     } finally { bitmap.close(); }
-  }
-
-  async function cloudRender({ model, prompt, image, references, signal, size, mode, resolution }) {
-    const { width, height } = size || await sizeOf(image);
-    const images = [await dataUrl(image)];
-    for (const ref of references) images.push(await dataUrl(ref.blob));
-    signal?.throwIfAborted();
-    let response;
-    try {
-      response = await fetch(cloudOrigin + '/api/runninghub/render', {
-        method:'POST', cache:'no-store', signal, headers:{ 'Content-Type':'application/json' },
-        body:JSON.stringify({ model, prompt, images, aspect:width / height, mode, resolution })
-      });
-    } catch (error) {
-      if (signal?.aborted) throw error;
-      throw new Error('连不上本机出图后台。请先双击「启动出图后台.cmd」。');
-    }
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null);
-      throw new Error(payload?.error || 'RunningHub 出图失败。');
-    }
-    return fitTo(await response.blob(), width, height);
   }
 
   async function profileRender({apiProfile,prompt,image,references,signal,size}) {
@@ -1101,14 +1134,13 @@
     const { kind, source, selection, signal, onStatus } = options;
     const references = options.references || [];
     const prompt = cloudPrompt(kind, String(options.prompt || '').trim(), references, editRegion);
-    const custom=options.provider==='imageapi', render=custom?profileRender:cloudRender;
-    const providerArgs={model:options.cloudModel,apiProfile:options.apiProfile,mode:options.mode,resolution:options.resolution};
+    const providerArgs = { apiProfile: options.apiProfile };
     if (editRegion) {
-      onStatus?.(custom?'正在裁出选区并上传图片接口…':'正在裁出选区并上传 RunningHub…');
+      onStatus?.('正在裁出选区并上传图片接口…');
       const mask = window.WuyingImageSelection;
       const prepared = await mask.prepare(source, selection, options.protectedAreas);
       const { width, height } = await sizeOf(prepared.sourceImage);
-      const patch = await render({ ...providerArgs,prompt,image:prepared.sourceImage,references,signal });
+      const patch = await profileRender({ ...providerArgs, prompt, image: prepared.sourceImage, references, signal });
       signal?.throwIfAborted();
       // 选区外像素由本地合成保证不变，云端只负责选区内的内容。
       return mask.composite(prepared, await fitTo(patch, width, height), { feather:14 });
@@ -1118,8 +1150,8 @@
       : [String(options.prompt || '').trim(), qwenDirective].filter(Boolean).join(' ');
     return deliverCloudWithQwenFallback({
       runCloud: () => {
-        onStatus?.(custom?'正在请求图片接口…':'正在上传 RunningHub 并排队…');
-        return render({ ...providerArgs,prompt,image:source,references,signal,size:options.size });
+        onStatus?.('正在请求图片接口…');
+        return profileRender({ ...providerArgs, prompt, image: source, references, signal, size: options.size });
       },
       qwenPrompt: qwenFallbackPrompt,
       sourceImage: source,
@@ -1140,14 +1172,13 @@
     const base = await mask.prepare(scene.photo, selection);
     signal?.throwIfAborted();
     const amount = Number.isFinite(options.strength) ? clamp(options.strength, .25, .95) : .85;
-    if (options.provider === 'runninghub' || options.provider === 'imageapi') {
-      const custom = options.provider === 'imageapi', render = custom ? profileRender : cloudRender;
+    if (options.provider === 'imageapi') {
       const withSketch = await mask.prepare(source, selection);
       const { width, height } = await sizeOf(base.sourceImage);
-      onStatus?.(custom ? '正在请求图片接口…' : '正在上传 RunningHub 并排队…');
+      onStatus?.('正在请求图片接口…');
       const prompt = cloudPrompt('scene', String(options.prompt || '').trim(), options.references || [], true);
-      const patch = await render({ model:options.cloudModel, apiProfile:options.apiProfile, mode:options.mode, resolution:options.resolution,
-        prompt, image:withSketch.sourceImage, references:options.references || [], signal });
+      const patch = await profileRender({ apiProfile: options.apiProfile,
+        prompt, image: withSketch.sourceImage, references: options.references || [], signal });
       signal?.throwIfAborted();
       return mask.composite(base, await fitTo(patch, width, height), { feather:14 });
     }
@@ -1241,7 +1272,7 @@
     const baseH = Math.max(64, Number(size?.height || 768));
 
     // P10 实物渲染高清交付图（非实时 liveTier）：配了云端图像 API 时优先走云端，失败自动回落本机 Qwen。
-    const useCloudDelivery = !liveTier && (options.provider === 'runninghub' || (options.provider === 'imageapi' && options.apiProfile));
+    const useCloudDelivery = !liveTier && options.provider === 'imageapi' && !!options.apiProfile;
     if (useCloudDelivery) {
       const width = Math.max(256, Math.round(baseW / 16) * 16);
       const height = Math.max(256, Math.round(baseH / 16) * 16);
@@ -1250,13 +1281,12 @@
       signal?.throwIfAborted();
       const cloudText = board.scenePrompt(state, options.prompt);
       const qwenText = board.sceneQwenPrompt ? board.sceneQwenPrompt(state, options.prompt) : cloudText;
-      const custom = options.provider === 'imageapi', render = custom ? profileRender : cloudRender;
       return deliverCloudWithQwenFallback({
         runCloud: () => {
-          onStatus?.(custom ? '正在请求云端图片接口生成交付图…' : '正在上传 RunningHub 生成交付图…');
-          return render({
-            model: options.cloudModel, apiProfile: options.apiProfile, mode: options.mode || 'pro',
-            resolution: options.resolution || '1k', prompt: cloudText, image: composed.image, references: [], signal, size: { width, height }
+          onStatus?.('正在请求云端图片接口生成交付图…');
+          return profileRender({
+            apiProfile: options.apiProfile,
+            prompt: cloudText, image: composed.image, references: [], signal, size: { width, height }
           });
         },
         qwenPrompt: qwenText,
@@ -1436,15 +1466,14 @@
       const got = await sizeOf(blob);
       return got.width === size.width && got.height === size.height ? blob : fitTo(blob, size.width, size.height);
     };
-    if (options.provider === 'runninghub' || options.provider === 'imageapi') {
-      const custom = options.provider === 'imageapi', render = custom ? profileRender : cloudRender;
+    if (options.provider === 'imageapi') {
       const prompt = cloudPrompt('studio', String(options.prompt || '').trim(), [], false);
       const qwenFallbackPrompt = [String(options.prompt || '').trim(), intents.studio, qwenDirective].filter(Boolean).join(' ');
       return fit(await deliverCloudWithQwenFallback({
         runCloud: () => {
-          onStatus?.(custom ? '正在请求图片接口…' : '正在上传 RunningHub 并排队…');
-          return render({ model:options.cloudModel, apiProfile:options.apiProfile, mode:options.mode, resolution:options.resolution,
-            prompt, image, references:[], signal, size });
+          onStatus?.('正在请求图片接口…');
+          return profileRender({ apiProfile: options.apiProfile,
+            prompt, image, references: [], signal, size });
         },
         qwenPrompt: qwenFallbackPrompt,
         sourceImage: image,
@@ -1487,7 +1516,7 @@
   // keepRunning=false：新输入立即中止旧请求（旧结果永不显示）。
   // keepRunning=true（Krea/Krita 式实时）：同一时刻只跑一个请求，期间只保留最新一份输入，
   // 跑完后先显示这一帧再接着跑最新输入。帧按提交顺序出现，旧帧不会盖过新帧。
-  function createLatestPreview({render,onState,debounce=650,keepRunning=false,signature=null}) {
+  function createLatestPreview({render,onState,debounce=650,keepRunning=false,interruptRunning=null,signature=null}) {
     let timer, active, queued, hasQueued=false, activeSig=null, lastDoneSig=null;
     function cancel() {
       clearTimeout(timer);
@@ -1543,9 +1572,22 @@
           if(!active&&!timer&&sig===lastDoneSig) return;
         }
       }
+      const shouldInterrupt = !keepRunning || (typeof interruptRunning === 'function' && !!interruptRunning(input));
       if(!keepRunning)cancel();
       queued=input;
       hasQueued=true;
+      // 重模型（FLUX.2 Klein / Qwen）连续落笔时：防抖后自动中断过时在途帧，立刻启动最新笔触，避免苦等旧帧。
+      if(active&&shouldInterrupt){
+        if(!timer){
+          timer=setTimeout(()=>{
+            timer=null;
+            if(!hasQueued)return;
+            if(active){const old=active;active=null;activeSig=null;old.abort();}
+            next();
+          },debounce);
+        }
+        return;
+      }
       // 进行中或已在倒计时：只替换待渲染输入，不重置计时，边画边出帧。
       if(active||timer)return;
       onState({status:'waiting'});
@@ -1606,6 +1648,38 @@
     }finally{base.close();}
   }
 
+  async function renderApprovedMold(options) {
+    const {source,signal,onStatus}=options;
+    const clay=await createImageBitmap(source);
+    try {
+      const canvas=makeCanvas(clay.width,clay.height);
+      const ctx=canvas.getContext('2d');
+      const backdrop='#f2f1ef';
+      ctx.fillStyle=backdrop;
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(clay,0,0);
+      onStatus?.('已锁定确认白模的轮廓与机位，正在渲染材质…');
+      const useCloud=options.provider==='imageapi';
+      const output=await generate({...options,preserveMold:false,lockedClayPass:true,source:await toPng(canvas),
+        references:useCloud?options.references:[],size:{width:clay.width,height:clay.height}});
+      signal?.throwIfAborted();
+      const rendered=await createImageBitmap(output);
+      try {
+        ctx.clearRect(0,0,canvas.width,canvas.height);
+        ctx.drawImage(clay,0,0);
+        // 保留白模的透明覆盖范围与一部分原始明暗。模型只贡献部件范围内的材质与照明。
+        ctx.globalCompositeOperation='source-atop';
+        ctx.globalAlpha=.68;
+        ctx.drawImage(rendered,0,0,canvas.width,canvas.height);
+        ctx.globalAlpha=1;
+        ctx.globalCompositeOperation='destination-over';
+        ctx.fillRect(0,0,canvas.width,canvas.height);
+        signal?.throwIfAborted();
+        return await toPng(canvas);
+      } finally { rendered.close(); }
+    } finally { clay.close(); }
+  }
+
   async function generate(options) {
     const { kind, source, selection, signal, onStatus } = options;
     signal?.throwIfAborted();
@@ -1614,10 +1688,11 @@
       return expandCanvas(options);
     }
     if (!Object.hasOwn(intents, kind)) throw new Error('未知的出图操作。');
-    if (!isPng(source)) throw new Error('出图需要有效的 PNG 源图。');
+    if (!isImageBlob(source)) throw new Error('出图需要有效的 PNG 源图。');
+    if (kind === 'render' && options.preserveMold) return renderApprovedMold(options);
     if (kind === 'scene') return generateScene(options);
     if (kind === 'studio') return generateStudio(options);
-    if (options.provider === 'runninghub' || options.provider === 'imageapi') {
+    if (options.provider === 'imageapi') {
       const regional = kind === 'modify' && !!selection?.length;
       if (regional && !window.WuyingImageSelection.enough(selection)) throw new Error('请选择一块有效区域。');
       const cloudRefs = kind === 'view' && isPng(options.structureImage)
@@ -1695,6 +1770,54 @@
     const lockedZh = String(options.lockedDirectiveZh || '').trim();
     const finalPrompt = [prompt, exactAngleEn, lockedEn, structureLocked ? geometryLockPrompt : ''].filter(Boolean).join(' ');
 
+    // FLUX.2 Klein 4B / 9B 通道：4 步蒸馏高速实时预览与出图（ReferenceLatent 锁草图轮廓，适配云端 32G 显存）。
+    // 实时造型探索优先低像素预算提速（候选 512px、极速 640px、默认探索 704px、细腻 896px），高清增强与正式出图保持 1024px / 6 步。
+    const flux2KleinModel = /^flux[-_ ]?2[-_ ]?klein/i.test(String(checkpoint || ''));
+    if (flux2KleinModel && typeof comfy.renderFlux2Klein === 'function') {
+      if (editRegion) throw new Error('选区重绘请换 SD1.5 模型；FLUX.2 Klein 支持高速整图实时渲染与改稿。');
+      signal?.throwIfAborted();
+      const targetLong = options.candidate
+        ? 512
+        : options.live
+          ? (options.liveTier === 'speed' ? 640 : options.liveTier === 'quality' ? (options.explore ? 896 : 960) : (options.explore ? 704 : 768))
+          : 1024;
+      const baseSize = options.size || await sizeOf(source).catch(() => ({ width: 1024, height: 768 }));
+      const aspect = (baseSize.width || 1024) / Math.max(1, baseSize.height || 768);
+      const w = aspect >= 1 ? targetLong : Math.round((targetLong * aspect) / 16) * 16;
+      const h = aspect >= 1 ? Math.round((targetLong / aspect) / 16) * 16 : targetLong;
+      const kleinPrompt = options.explore || options.hasImage
+        ? buildFlux2KleinLivePrompt({
+            style: options.explore?.style || 'studio',
+            tier: options.explore?.tier || 'balanced',
+            hasImage: !!options.hasImage,
+            hasInk: !!options.hasInk,
+            userPrompt: String(options.prompt || '').trim(),
+            tendency: options.explore?.tendency || {},
+            extra: String(options.candidateExtra || '').trim()
+          })
+        : finalPrompt;
+      const { blob } = await comfy.renderFlux2Klein({
+        ...shared,
+        prompt: kleinPrompt,
+        sourceImage: source,
+        width: Math.max(256, w),
+        height: Math.max(256, h),
+        steps: options.live ? 4 : 6,
+        live: !!options.live,
+        onPreview: options.onPreview,
+        cancelPending: !!options.live
+      });
+      signal?.throwIfAborted();
+      const size = options.size;
+      if (size && !options.live) {
+        const got = await sizeOf(blob);
+        if (got.width !== size.width || got.height !== size.height) {
+          return fitTo(blob, size.width, size.height);
+        }
+      }
+      return blob;
+    }
+
     // Qwen-Image-2.1 通道：整图、视角旋转与实时预览共用同一条链路。
     // 视角旋转（kind==='view'）：
     //   - 绝不追加「保持原视角不变」的 qwenDirective（避免与旋转角度互相抵消）；
@@ -1705,7 +1828,7 @@
       if (editRegion) throw new Error('选区重绘请换 SD1.5 模型；Qwen-Image-2.1 支持整图渲染与改稿。');
       signal?.throwIfAborted();
       const rawReference = structureLocked ? source : source;
-      const reference = !structureLocked && plan && options.live && options.explore?.softCondition !== false && !options.preRationalized
+      const reference = !structureLocked && !options.hasImage && plan && options.live && options.explore?.softCondition !== false && !options.preRationalized
         ? await prepareQwenSketch(rawReference, plan.id, signal)
         : rawReference;
       const guideImage = structureLocked ? options.structureImage : undefined;
@@ -1728,7 +1851,7 @@
         ...(guideImage ? { guideImage } : {}),
         resolution,
         steps: qwenSteps,
-        onPreview: options.live ? options.onPreview : undefined,
+        onPreview: options.onPreview,
         cancelPending: !!options.live
       });
       signal?.throwIfAborted();
@@ -1744,7 +1867,7 @@
       return blob;
     }
 
-    if (structureLocked && (options.provider === 'runninghub' || options.provider === 'imageapi')) {
+    if (structureLocked && options.provider === 'imageapi') {
       // 云端重新走 cloudPrompt 组装，这里只追加几何锁定的指令
       return generateCloud({ ...options, source: options.structureImage,
         prompt: [String(options.prompt || '').trim(), geometryLockPrompt].filter(Boolean).join(' ') },
@@ -1765,7 +1888,7 @@
     }
 
     onStatus?.(structureLocked ? '正在按造型结构锁定视角…' : '正在准备源图…');
-    const sketch = !options.moldSheet&&(kind === 'render' || kind === 'instant' || structureLocked);
+    const sketch = !options.moldSheet&&!options.lockedClayPass&&(kind === 'render' || kind === 'instant' || structureLocked);
     let controlnet = sketch ? String(options.controlnet || '').trim() : '';
     // 结构锁定或实时造型探索没配 ControlNet 时，自动挑一个 scribble/lineart，避免退化成无控形裸图生图
     const needAutoControl = structureLocked || !!(plan && sketch);
@@ -1794,12 +1917,12 @@
     const latentWidth=latentDim.width, latentHeight=latentDim.height;
     const nativeSketch=!!(plan && options.live && sketch);
     const { image, guide, bounds, margins } = await alignedInput(conditionSource, !!controlnet, signal,
-      nativeSketch?latentWidth:frame.width,nativeSketch?latentHeight:frame.height,nativeSketch && plan.id!=='loose');
+      nativeSketch?latentWidth:frame.width,nativeSketch?latentHeight:frame.height,nativeSketch && plan.id!=='loose',!!options.live);
     signal?.throwIfAborted();
     let strength = amount;
     let endPercent;
     let controlStrength;
-    let denoiseOverride=options.moldSheet ? .28 : undefined;
+    let denoiseOverride=options.lockedClayPass ? .20 : options.moldSheet ? .28 : undefined;
     if (structureLocked) {
       // 视角生成必须贴合角度球投影结构：ControlNet 全程强控（strength ≥ .88，end_percent = 1）
       strength = Math.max(amount, .88);
@@ -1819,7 +1942,7 @@
         strength = mapping.strength;
         endPercent = mapping.endPercent;
       }
-    } else if(!options.moldSheet) {
+    } else if(!options.moldSheet&&!options.lockedClayPass) {
       const [maximum, minimum] = preservation[kind];
       strength = maximum - (maximum - minimum) * (amount - .25) / .7;
     }
@@ -1831,17 +1954,17 @@
       ...(denoiseOverride !== undefined ? { denoiseOverride } : {}),
       ...(endPercent !== undefined ? { endPercent } : {}),
       latentWidth,latentHeight,finalWidth:frame.width,finalHeight:frame.height,tier,sketchPreview:nativeSketch,
-      onPreview:nativeSketch?options.onPreview:undefined,
+      onPreview:options.onPreview,
       negative:plan ? plan.negative
         : 'lowres, worst quality, low quality, jpeg artifacts, blurry, out of focus, watermark, unwanted text, duplicate objects, clutter, bad anatomy, deformed, oversaturated'
     });
     signal?.throwIfAborted();
     const mergedSize=nativeSketch && options.size;
-    const output = await cropResult(blob, bounds, mergedSize, margins);
+    const output = await cropResult(blob, bounds, mergedSize, margins, !!options.live);
     signal?.throwIfAborted();
-    // 选了非原始比例或分辨率时，把本机结果居中裁切到目标尺寸。
+    // 选了非原始比例或分辨率时，把本机结果居中裁切到目标尺寸（实时预览跳过二次重编码，靠 CSS 等比铺满）。
     const size = options.size;
-    if (size) {
+    if (size && !options.live) {
       const got = await sizeOf(output);
       if (got.width !== size.width || got.height !== size.height) return fitTo(output, size.width, size.height);
     }

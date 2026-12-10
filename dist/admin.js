@@ -4,7 +4,7 @@
   const api=window.WuyingPlatformApi,flow=window.WuyingWorkflow;
   const tabs=Array.from(document.querySelectorAll('[data-panel]'));
   const profileForm=$('apiForm'), list=$('apiList'), endpoint=$('adminComfyEndpoint');
-  let profiles=[], selected=null, dirty=false, imageBusy=false, previewUrl, comfyRead='', hubConfig, comfyBusy=false;
+  let profiles=[], selected=null, dirty=false, imageBusy=false, previewUrl, comfyRead='', comfyBusy=false;
 
   const status=(id,message,error=false)=>{
     $(id).textContent=message;
@@ -29,40 +29,7 @@
     }
   }
   tabs.forEach(tab=>tab.onclick=()=>choosePanel(tab.dataset.panel));
-  const video=window.WuyingVideo, savedVideo=video?.comfyConfig();
-  if($('videoWorkflowForm')) $('videoWorkflowForm').hidden=!video;
-  if(video){
-  $('videoComfyEndpoint').value=savedVideo?.endpoint||flow.modelPrefs().endpoint||'http://127.0.0.1:8188';
-  const workflowInput=$('videoWorkflowJson');
-  let presetSource=null;
-  if(savedVideo?.preset==='ltx-2b'){
-    presetSource=JSON.stringify(video.ltxWorkflow('image'),null,2);
-    workflowInput.value=presetSource;
-  }else if(savedVideo)workflowInput.value=JSON.stringify(savedVideo.workflow,null,2);
-  $('loadLtxVideo').onclick=async()=>{
-    const button=$('loadLtxVideo');
-    button.disabled=true;
-    status('videoWorkflowStatus','正在检查本机视频模型…');
-    try{
-      const preset=await video.ltxPreset($('videoComfyEndpoint').value.trim());
-      presetSource=JSON.stringify(preset,null,2);
-      workflowInput.value=presetSource;
-      status('videoWorkflowStatus','已载入 LTX-Video 2B 预设。保存后在工作台切换首帧、首尾帧或文生视频。');
-    }catch(error){status('videoWorkflowStatus',error.message,true);}
-    finally{button.disabled=false;}
-  };
-  $('videoWorkflowForm').onsubmit=async event=>{
-    event.preventDefault();
-    try{
-      const endpoint=$('videoComfyEndpoint').value.trim(), source=workflowInput.value;
-      if(presetSource!==null&&source.trim()===presetSource){
-        await video.ltxPreset(endpoint);
-        video.saveComfyPreset(endpoint);
-      }else video.saveComfy(endpoint,source);
-      status('videoWorkflowStatus','已更新本机视频设置。');
-    }catch(error){status('videoWorkflowStatus',error.message,true);}
-  };
-  }
+  if($('videoWorkflowForm')) $('videoWorkflowForm').hidden=true;
 
   function drawProfiles(){
     const active=flow.modelPrefs();
@@ -212,36 +179,54 @@
     use({provider:'comfy',endpoint:comfyRead,checkpoint:$('adminCheckpoint').value,controlnet:$('adminControlnet').value},'comfyStatus');
   };
 
-  function showHub(config){
-    hubConfig=config;
-    $('adminHubKey').value='';
-    $('adminHubKey').placeholder=config.hasKey?'已保存，重新填写可替换':'粘贴企业级-共享 API Key';
-    $('testHub').disabled=$('useHub').disabled=!config.ready;
-  }
-  $('hubAdminForm').onsubmit=async event=>{
-    event.preventDefault();
-    const key=$('adminHubKey').value.trim();
-    if(!key){status('hubAdminStatus','请粘贴 API Key。',true);return;}
-    try {
-      showHub(await api.request('runninghub/config',{key}));
-      status('hubAdminStatus','密钥已保存。');
-    }catch(error){status('hubAdminStatus',error.message,true);}
-  };
-  $('testHub').onclick=async()=>{
-    $('testHub').disabled=true;
-    status('hubAdminStatus','正在检查 RunningHub…');
+  async function refreshCloudGpu(){
+    const el=$('cloudGpuState');
+    if(!el) return;
     try{
-      const info=await flow.checkCloud();
-      status('hubAdminStatus','连接成功'+(info.remainMoney!=null?' · 余额 ¥'+info.remainMoney:'')+(info.remainCoins!=null?' · 剩余 RH 币 '+info.remainCoins:''));
-    }catch(error){status('hubAdminStatus',error.message,true);}
-    finally{$('testHub').disabled=!hubConfig?.ready;}
-  };
-  $('useHub').onclick=()=>{
-    if(hubConfig?.ready) use({provider:'runninghub',cloudModel:$('adminHubModel').value},'hubAdminStatus');
-  };
-  for(const model of flow.cloudModels) $('adminHubModel').add(new Option(flow.cloudNames[model]||model,model));
+      const res=await fetch('/api/workspace/health',{cache:'no-store',credentials:'same-origin'});
+      const data=res.ok?await res.json():null;
+      const cg=data?.cloudGpu;
+      if(!cg||!cg.configured){
+        el.textContent='云端算力（8190）：未检测到 wuying-gpu 配置，当前使用本机 8188。';
+        return;
+      }
+      const stateText={idle:'待连接',starting:'正在连接云端并建立 8190 隧道…',ready:'云端已就绪（'+cg.endpoint+'）',offline:'云端未在线'+(cg.lastError?' · '+cg.lastError:''),stopping:'正在关闭云端…',stopped:'已关闭'}[cg.state]||cg.state;
+      el.textContent='云端算力（'+cg.alias+'）：'+stateText;
+    }catch{
+      el.textContent='云端算力状态读取失败。';
+    }
+  }
+  $('pickCloudComfy')?.addEventListener('click',async()=>{
+    try{localStorage.removeItem('wuying-prefer-local-comfy');}catch{}
+    endpoint.value='http://127.0.0.1:8190';
+    comfyRead=''; comfyButtons();
+    await fetch('/api/workspace/cloud/start',{method:'POST',credentials:'same-origin'}).catch(()=>{});
+    void refreshCloudGpu();
+    $('comfyForm').requestSubmit();
+  });
+  $('pickLocalComfy')?.addEventListener('click',()=>{
+    try{localStorage.setItem('wuying-prefer-local-comfy','1');}catch{}
+    endpoint.value='http://127.0.0.1:8188';
+    comfyRead=''; comfyButtons();
+    $('comfyForm').requestSubmit();
+  });
+  $('stopCloudGpu')?.addEventListener('click',async()=>{
+    const btn=$('stopCloudGpu');
+    btn.disabled=true;
+    status('comfyStatus','正在停止云端 ComfyUI 并下发云端关机…');
+    try{
+      const res=await fetch('/api/workspace/cloud/stop',{
+        method:'POST',credentials:'same-origin',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({shutdownHost:true})
+      });
+      if(!res.ok) throw new Error('HTTP '+res.status);
+      status('comfyStatus','已下发云端关机指令（停止计费）。如需继续出图可点「切回本机 8188」。');
+    }catch(error){ status('comfyStatus','关闭云端失败：'+error.message,true); }
+    finally{ btn.disabled=false; void refreshCloudGpu(); }
+  });
+  void refreshCloudGpu();
   const prefs=flow.modelPrefs();
-  if(flow.cloudModels.includes(prefs.cloudModel)) $('adminHubModel').value=prefs.cloudModel;
 
   function showText(config){
     $('textUrl').value=config.baseUrl||'';
@@ -265,7 +250,6 @@
     profiles=await api.list();
     fillProfile(profiles.find(item=>item.id===prefs.apiProfileId)||profiles[0]||null);
   });
-  void api.request('runninghub/config').then(showHub).catch(error=>status('hubAdminStatus',error.message,true));
   void api.request('concept/config').then(showText).catch(error=>status('textAdminStatus',error.message,true));
   window.addEventListener('pagehide',()=>{if(previewUrl) URL.revokeObjectURL(previewUrl);});
 })();

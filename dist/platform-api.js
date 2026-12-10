@@ -12,9 +12,6 @@
       throw new Error('无法连接物映后台，请启动「启动出图后台.cmd」。');
     }
     if(!response.ok){
-      if(response.status===404&&route.startsWith('runninghub/video/')){
-        throw new Error('当前出图后台尚未载入视频接口。请更新并重启出图后台，然后在后台管理重新填写 RunningHub 密钥。');
-      }
       if(response.status===404&&route==='image-profiles') throw new Error('后台还未加载当前版本，请重新启动出图后台。');
       const payload=await response.json().catch(()=>null);
       throw new Error(payload?.error||'物映后台返回 HTTP '+response.status+'。');

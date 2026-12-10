@@ -9,6 +9,7 @@ verify-workbench.cjs
 .openai/
 # 开发过程临时截图/探针图，只留本地不进仓库
 /tools/*.png
+/tools/*.glb
 /tools/shots/
 /debug.log
 /tools/__pycache__/

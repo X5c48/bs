@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="workspace-variation.css">
   <script src="project-store.js" defer></script><script src="workspace-store.js" defer></script><script src="workspace-account.js" defer></script><script src="workspace-assets.js" defer></script>
   <script src="comfy.js" defer></script><script src="image-selection.js" defer></script>
-  <script src="shape-model.js" defer></script><script src="workspace-composite.js" defer></script><script src="platform-api.js" defer></script><script src="workspace-render.js" defer></script>
+  <script src="design-model.js" defer></script><script src="shape-model.js" defer></script><script src="workspace-composite.js" defer></script><script src="platform-api.js" defer></script><script src="workspace-render.js" defer></script>
   <script src="workspace-workflow.js" defer></script><script src="workspace-variation.js" defer></script>
   <script src="sketch-explore.js" defer></script><script src="sketch-pad.js" defer></script><script src="workbench.js" defer></script>
 </head>
@@ -74,11 +74,7 @@
   <dialog id="modelDialog" aria-labelledby="modelTitle">
     <form class="wb-modal" id="modelForm">
       <header><h2 id="modelTitle">出图模型</h2><button type="button" id="closeModel" aria-label="关闭">×</button></header>
-      <label for="modelProvider">出图来源</label><select id="modelProvider"><option value="runninghub">RunningHub 云端 API</option><option value="comfy">本机 ComfyUI</option><option value="imageapi">自定义图片 API</option></select>
-      <div id="cloudFields" class="wb-modal-group">
-        <label for="cloudModel">RunningHub 模型</label><select id="cloudModel"><option value="qwen-image-2.0-edit">千问 2.0 图像编辑（推荐起步）</option><option value="seedream-v4.5">Seedream 4.5 图生图</option><option value="seedream-v5-pro">Seedream V5 Pro · 稳定版</option><option value="omni-v2">全能图片 V2 · 官方稳定版</option><option value="omni-g2">全能图片 G-2 · 官方稳定版</option></select>
-        <p>在「后台管理」填写 RunningHub 密钥。</p>
-      </div>
+      <label for="modelProvider">出图来源</label><select id="modelProvider"><option value="comfy">本机 ComfyUI</option><option value="imageapi">自定义图片 API</option></select>
       <div id="imageApiFields" class="wb-modal-group" hidden>
         <label for="modelImageApi">图片接口</label><select id="modelImageApi"></select>
       </div>

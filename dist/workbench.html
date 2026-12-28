@@ -4,24 +4,27 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#1a1a1c">
-  <title>工作台 · 物映</title>
+  <title>设计工作台 · 物映</title>
   <link rel="icon" href="assets/icon.svg">
   <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="workbench.css">
   <link rel="stylesheet" href="workspace-variation.css">
+  <script defer src="project-nav.js"></script>
   <script src="project-store.js" defer></script><script src="workspace-store.js" defer></script><script src="workspace-account.js" defer></script><script src="workspace-assets.js" defer></script>
   <script src="comfy.js" defer></script><script src="image-selection.js" defer></script>
   <script src="design-model.js" defer></script><script src="shape-model.js" defer></script><script src="workspace-composite.js" defer></script><script src="platform-api.js" defer></script><script src="workspace-render.js" defer></script>
   <script src="workspace-workflow.js" defer></script><script src="workspace-variation.js" defer></script>
   <script src="sketch-explore.js" defer></script><script src="sketch-pad.js" defer></script><script src="workbench.js" defer></script>
+  <link rel="stylesheet" href="project-nav.css">
 </head>
 <body>
   <header class="wb-header">
-    <div class="wb-identity"><a class="wb-logo" href="files.html" title="返回文件"><img src="assets/icon.svg" alt="">物映</a><span aria-hidden="true">/</span><span id="fileName"></span></div>
-    <nav class="wb-modes" aria-label="模式"><a aria-current="page" href="#">工作台</a><a id="studioMode" href="image-studio.html">图像编辑</a></nav>
-    <div class="wb-actions">
+    <div class="wb-identity"><a class="wb-logo" href="files.html" title="返回项目"><img src="assets/icon.svg" alt="">项目首页</a><span aria-hidden="true">/</span><span id="fileName"></span><span class="wy-board-label">设计工作台</span></div>
+
+    <div class="wb-actions"><span id="navSaved" role="status">载入中</span>
+      <button type="button" class="wy-assets" aria-haspopup="dialog" disabled>项目资产</button>
       <button type="button" id="toggleView" aria-expanded="false" aria-controls="viewMenu">视图</button>
-      <button type="button" id="openModel">模型连接</button>
+      <a class="wy-settings" href="admin.html" hidden>设置</a>
       <button type="button" id="exportSelected" disabled title="导出选中的图">导出</button>
     </div>
   </header>
@@ -29,18 +32,26 @@
     <label><input type="checkbox" id="viewDetails">显示图像信息</label>
     <label><input type="checkbox" id="viewBlocks">显示操作节点</label>
     <label><input type="checkbox" id="viewWires">显示连线</label>
-    <hr><button type="button" id="viewFit">适应画面</button>
+    <label><input type="checkbox" id="viewGroups">显示来源分组</label>
+    <button type="button" id="openModel" hidden>出图设置</button><hr><button type="button" id="viewTidyGroups">按来源分组整理</button>
+    <button type="button" id="viewFit">适应画面</button>
   </div>
   <main class="wb-shell" id="workbenchShell">
-    <section class="wb-workarea" aria-label="自由工作台">
-      <div class="wb-viewport" id="workspaceViewport" tabindex="0" aria-label="工作台画布。拖动空白处平移，滚轮缩放">
+    <section class="wb-workarea" aria-label="设计工作台画布">
+      <div class="wb-group-bar" id="wbGroupBar" hidden role="toolbar" aria-label="按来源分组导航">
+        <div class="wb-group-chips" id="wbGroupChips"></div>
+        <button type="button" id="wbTidyGroups" title="按来源草图把节点分组排布">按来源整理</button>
+        <button type="button" id="wbBackToSource" class="wb-primary" hidden title="一步返回当前选中方案的来源草图">← 返回来源草图</button>
+      </div>
+      <div class="wb-viewport" id="workspaceViewport" tabindex="0" aria-label="设计工作台画布。拖动空白处平移，滚轮缩放">
         <div id="workspaceWorld" class="wb-world">
+          <div id="workspaceGroups" class="wb-groups" aria-hidden="false"></div>
           <svg id="workspaceWires" class="wb-wires" aria-hidden="true"></svg>
           <div id="workspaceItems" class="wb-items"></div>
         </div>
         <section id="workspaceEmpty" class="wb-empty" hidden>
-          <h1>从草图开始</h1>
-          <p>先画概念草图或导入参考图，再逐步推敲造型、拆分部件与渲染。</p>
+          <h1>从草图开始设计</h1>
+          <p>画一张草图或导入图片，开始探索方案。</p>
           <label class="wb-empty-canvas" id="wbEmptyCanvasField"><span>画布比例</span><select id="wbCanvasAspect" aria-label="画布比例"><option value="4:3" selected>4:3 横屏（1024×768）</option><option value="1:1">1:1 方形（1024×1024）</option><option value="16:9">16:9 宽屏（1024×576）</option><option value="3:4">3:4 竖屏（768×1024）</option><option value="9:16">9:16 竖屏（576×1024）</option></select></label>
           <div><button type="button" class="wb-primary" id="emptySketch">开始画草图</button><button type="button" id="emptyPad">快速草图</button><button type="button" id="emptyImport">导入图片</button><button type="button" id="emptyDraft" hidden>新建部件草稿</button></div>
         </section>
@@ -59,7 +70,7 @@
       <div class="wb-menu" id="connectMenu" hidden></div>
       <div class="wb-menu wb-context" id="contextMenu" role="menu" hidden></div>
       <div class="wb-zoom" role="group" aria-label="缩放">
-        <button type="button" id="zoomOut" aria-label="缩小">−</button><button type="button" id="zoomFit" title="适应工作台">100%</button><button type="button" id="zoomIn" aria-label="放大">+</button>
+        <button type="button" id="zoomOut" aria-label="缩小">−</button><button type="button" id="zoomFit" title="适应设计工作台">100%</button><button type="button" id="zoomIn" aria-label="放大">+</button>
       </div>
       <p id="workbenchStatus" role="status" class="wb-status"></p>
       <div id="workbenchToast" role="alert" aria-live="assertive" class="wb-toast" hidden></div>
@@ -83,7 +94,7 @@
         <label for="modelCheckpoint">基础模型</label><select id="modelCheckpoint"></select>
         <label for="modelControlnet">草图控形模型</label><select id="modelControlnet"></select>
       </div>
-      <a class="wb-button" href="admin.html">后台管理</a>
+      <a class="wb-button" href="admin.html">打开设置</a>
       <button type="button" id="testModel">连接并读取模型</button>
       <p id="modelStatus" role="status"></p>
       <button type="submit" id="saveModel" class="wb-primary" disabled>保存</button>
@@ -126,7 +137,7 @@
   </dialog>
   <dialog id="compareDialog" aria-labelledby="compareTitle">
     <div class="wb-modal wb-compare">
-      <header><h2 id="compareTitle">出图对照</h2><button type="button" id="closeCompare" aria-label="关闭">×</button></header>
+      <header><h2 id="compareTitle">源图对照</h2><button type="button" id="closeCompare" aria-label="关闭">×</button></header>
       <div><figure><img id="sourceCompare" alt="生成时的源图"><figcaption>生成时的源图</figcaption></figure><figure><img id="resultCompare" alt="生成结果"><figcaption>生成结果</figcaption></figure></div>
     </div>
   </dialog>

@@ -3,8 +3,8 @@ export async function openDocument(project,store){
   document.title=project.name+' · 物映';
   const make=(tag,text)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;return node};
   const sheet=make('main');sheet.className='review-document';
-  const back=make('a','← 我的文件');back.href='files.html';
-  if(project.fileType!=='review-document'){back.textContent='← 返回工作台';back.href='workbench.html?project='+encodeURIComponent(project.id);}
+  const back=make('a','← 项目');back.href='files.html';
+  if(project.fileType!=='review-document'){back.textContent='← 返回项目画布';back.href='workbench.html?project='+encodeURIComponent(project.id);}
   sheet.append(back,make('h1',data.title||project.name),make('p',data.steps.length+' 个步骤 · '+data.steps.filter(s=>s.mediaId).length+' 张截图 · '+data.status));
   const jump=make('select');jump.setAttribute('aria-label','定位步骤');sheet.append(jump);
   jump.onchange=()=>document.getElementById('step-'+jump.value)?.scrollIntoView();

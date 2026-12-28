@@ -16,6 +16,7 @@ test('浏览器 Worker 自行加载拆分轮廓所需的草图规则', () => {
   const load = script => vm.runInContext(fs.readFileSync(path.join(__dirname, 'dist', script), 'utf8'), worker);
   worker.importScripts = (...scripts) => scripts.forEach(load);
   load('compute-worker.js');
+  assert.deepEqual(messages, [], messages[0]?.error);
   const size = 120;
   const rgba = new Uint8ClampedArray(size * size * 4).fill(255);
   for (let y = 20; y < 100; y++) {
@@ -27,6 +28,53 @@ test('浏览器 Worker 自行加载拆分轮廓所需的草图规则', () => {
   worker.onmessage({ data: { id: 1, task: 'detectFromImage', payload: {buffer:rgba.buffer,width:size,height:size} } });
   assert.equal(messages.at(-1).ok, true, messages.at(-1).error);
   assert.ok(messages.at(-1).result.parts.length > 0);
+});
+
+test('重新拆分底图时，内嵌部件仍以已锁定的主体为父部件', async () => {
+  const vm = require('node:vm');
+  const model = require('./dist/shape-model.js');
+  const vectorize = require('./dist/vectorize.js');
+  const width = 512, height = 512;
+  const source = { width, height, draft: { reference: { blobId: 'reference' } } };
+  const rgba = new Uint8ClampedArray(width * height * 4).fill(255);
+  function paintRect(left, top, right, bottom, gray) {
+    for (let y = top; y < bottom; y++) {
+      for (let x = left; x < right; x++) {
+        const i = (y * width + x) * 4;
+        rgba.fill(gray, i, i + 3);
+      }
+    }
+  }
+  paintRect(106, 151, 406, 361, 140);
+  paintRect(210, 207, 290, 272, 55);
+  const locked = model.createPart('body', 'rectangle', '主体', {
+    x: 256, y: 256, width: 300, height: 210, angle: 0, depth: 90, z: 20, locked: true
+  }, source);
+  const lockedGeometry = structuredClone(locked);
+  const page = fs.readFileSync(path.join(__dirname, 'dist', 'shape-studio.js'), 'utf8');
+  const start = page.indexOf('  async function vectorizeReference()');
+  const end = page.indexOf("  $('vectorize').onclick", start);
+  let saved;
+  await vm.runInNewContext(page.slice(start, end) + '\nvectorizeReference()', {
+    $: () => ({ value: 'standard' }),
+    asset: () => source,
+    cachedUrl: async () => 'blob:reference',
+    Image: class { set src(url) { this.onload(); } },
+    document: { createElement: () => ({
+      getContext: () => ({ drawImage() {}, getImageData: () => ({ data: rgba }) })
+    }) },
+    window: {}, structuredClone, model, vectorize, isLocked: part => part.locked,
+    uid: () => 'new-inset',
+    saveDraft: async update => { saved = update([locked], source); },
+    selected: locked.id, selectedIds: new Set([locked.id])
+  });
+  assert.equal(saved.length, 2);
+  assert.deepEqual(saved[0], lockedGeometry);
+  const inset = saved[1];
+  assert.equal(inset.parentId, locked.id);
+  assert.equal(inset.depthLayer, 1);
+  const front = locked.z - locked.depth / 2;
+  assert.ok(inset.z - inset.depth / 2 < front && inset.z + inset.depth / 2 > front);
 });
 
 test('P2 对比弹窗数学工具：缩放夹紧、平移边界与 A/B 叠图配对', () => {

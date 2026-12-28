@@ -66,8 +66,25 @@ function runSshCommand(alias, remoteCmd, { timeoutMs = 12_000, spawnFn = spawn }
   });
 }
 
+function normalizeAliases(alias, aliases) {
+  const list = [];
+  const add = value => {
+    const clean = String(value || '').trim();
+    if (clean && !list.includes(clean)) list.push(clean);
+  };
+  if (Array.isArray(aliases)) {
+    for (const item of aliases) add(item);
+  } else if (typeof aliases === 'string' && aliases.trim()) {
+    for (const item of aliases.split(',')) add(item);
+  }
+  add(alias);
+  if (!aliases && alias === 'wuying-gpu') add('wuying-gpu-bak');
+  return list;
+}
+
 function createCloudGpuManager({
   alias = process.env.WUYING_CLOUD_SSH_ALIAS || 'wuying-gpu',
+  aliases = process.env.WUYING_CLOUD_SSH_ALIASES || null,
   localPort = Number(process.env.WUYING_CLOUD_PORT || 8190),
   remotePort = Number(process.env.WUYING_CLOUD_REMOTE_PORT || 6006),
   startScript = process.env.WUYING_CLOUD_START_CMD || 'bash /root/start-comfyui.sh',
@@ -79,6 +96,8 @@ function createCloudGpuManager({
   probeFn = probeLocalPort,
   runSshFn = runSshCommand
 } = {}) {
+  const candidateAliases = normalizeAliases(alias, aliases);
+  let activeAlias = null;
   let state = 'idle'; // idle | unconfigured | starting | ready | offline | stopping | stopped
   let lastError = '';
   let lastReadyAt = 0;
@@ -94,11 +113,22 @@ function createCloudGpuManager({
     }
   }
 
-  function isConfigured() {
-    return hasSshAlias(alias, sshConfigPath);
+  function configuredAliases() {
+    return candidateAliases.filter(name => hasSshAlias(name, sshConfigPath));
   }
 
-  function spawnTunnel() {
+  function isConfigured() {
+    return configuredAliases().length > 0;
+  }
+
+  function killTunnel() {
+    if (!tunnel) return;
+    const old = tunnel;
+    tunnel = null;
+    try { old.kill(); } catch {}
+  }
+
+  function spawnTunnel(targetAlias) {
     if (tunnel || stopping) return;
     const args = [
       '-N',
@@ -107,9 +137,9 @@ function createCloudGpuManager({
       '-o', 'ServerAliveInterval=30',
       '-o', 'ServerAliveCountMax=3',
       '-L', `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`,
-      alias
+      targetAlias
     ];
-    log('启动 SSH 隧道 -> ' + alias + ' (127.0.0.1:' + localPort + ' -> 127.0.0.1:' + remotePort + ')');
+    log('启动 SSH 隧道 -> ' + targetAlias + ' (127.0.0.1:' + localPort + ' -> 127.0.0.1:' + remotePort + ')');
     const child = spawnFn('ssh', args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     tunnel = child;
     let errBuf = '';
@@ -118,13 +148,13 @@ function createCloudGpuManager({
       if (tunnel === child) tunnel = null;
       lastError = err?.message || String(err);
       if (!stopping) state = 'offline';
-      log('SSH 隧道启动异常：' + lastError);
+      log('SSH 隧道启动异常（' + targetAlias + '）：' + lastError);
     });
     child.on('close', code => {
       if (tunnel === child) tunnel = null;
       if (stopping) return;
       state = 'offline';
-      lastError = errBuf.trim() || ('SSH 隧道已断开（code ' + code + '）');
+      lastError = errBuf.trim() || ('SSH 隧道已断开（' + targetAlias + '，code ' + code + '）');
       log(lastError);
       if (!reconnectTimer) {
         reconnectTimer = setTimeout(() => {
@@ -143,7 +173,7 @@ function createCloudGpuManager({
         state = 'ready';
         lastError = '';
         lastReadyAt = Date.now();
-        log('云端 ComfyUI 已就绪：http://127.0.0.1:' + localPort);
+        log('云端 ComfyUI 已就绪（' + (activeAlias || alias) + '）：http://127.0.0.1:' + localPort);
         return true;
       }
       await new Promise(r => setTimeout(r, 1200));
@@ -154,9 +184,10 @@ function createCloudGpuManager({
   async function start() {
     if (stopping) return false;
     if (startPromise) return startPromise;
-    if (!isConfigured()) {
+    const configured = configuredAliases();
+    if (!configured.length) {
       state = 'unconfigured';
-      lastError = '未在 ~/.ssh/config 中配置 ' + alias;
+      lastError = '未在 ~/.ssh/config 中配置 ' + candidateAliases.join(' / ');
       return false;
     }
     startPromise = (async () => {
@@ -164,22 +195,33 @@ function createCloudGpuManager({
       lastError = '';
       try {
         if (await probeFn(localPort, 1200)) {
+          if (!activeAlias) activeAlias = configured[0];
           state = 'ready';
           lastReadyAt = Date.now();
           return true;
         }
-        await runSshFn(alias, startScript, { timeoutMs: 15_000, spawnFn });
-        spawnTunnel();
-        const ok = await waitUntilReady(45_000);
-        if (!ok && !stopping) {
-          state = 'offline';
-          lastError = '云端 ComfyUI 启动超时（端口 ' + localPort + ' 未就绪）';
+        const errors = [];
+        for (const candidate of configured) {
+          if (stopping) return false;
+          try {
+            await runSshFn(candidate, startScript, { timeoutMs: 15_000, spawnFn });
+            activeAlias = candidate;
+            spawnTunnel(candidate);
+            const ok = await waitUntilReady(45_000);
+            if (ok) return true;
+            killTunnel();
+            errors.push(candidate + ': 云端 ComfyUI 启动超时（端口 ' + localPort + ' 未就绪）');
+          } catch (error) {
+            killTunnel();
+            const msg = error?.message || String(error);
+            errors.push(candidate + ': ' + msg);
+            log('连接云端失败（' + candidate + '）：' + msg);
+          }
         }
-        return ok;
-      } catch (error) {
-        state = 'offline';
-        lastError = error?.message || String(error);
-        log('连接云端失败：' + lastError);
+        if (!stopping) {
+          state = 'offline';
+          lastError = errors.join('；');
+        }
         return false;
       } finally {
         startPromise = null;
@@ -196,32 +238,34 @@ function createCloudGpuManager({
     stopping = true;
     state = 'stopping';
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (tunnel) {
-      try { tunnel.kill(); } catch {}
-      tunnel = null;
-    }
+    killTunnel();
     let remoteResult = 'skipped';
-    if (isConfigured()) {
+    const configured = configuredAliases();
+    const stopTarget = activeAlias || configured[0] || '';
+    if (stopTarget) {
       const cmd = shutdownHost
         ? `${stopScript}; nohup sh -c 'sleep 2; shutdown -h now || poweroff -f' >/dev/null 2>&1 & echo CLOUD_SHUTDOWN_SCHEDULED`
         : stopScript;
       try {
-        const res = await runSshFn(alias, cmd, { timeoutMs: 8000, spawnFn });
+        const res = await runSshFn(stopTarget, cmd, { timeoutMs: 8000, spawnFn });
         remoteResult = res.stdout || 'ok';
-        log('云端关闭指令已下发（shutdownHost=' + shutdownHost + '）：' + remoteResult);
+        log('云端关闭指令已下发（' + stopTarget + '，shutdownHost=' + shutdownHost + '）：' + remoteResult);
       } catch (error) {
         remoteResult = 'error:' + (error?.message || String(error));
-        log('云端关闭指令执行异常（可能云端已关机）：' + remoteResult);
+        log('云端关闭指令执行异常（' + stopTarget + '，可能云端已关机）：' + remoteResult);
       }
     }
     state = 'stopped';
-    return { stopped: true, shutdownHost: !!shutdownHost, remoteResult };
+    return { stopped: true, alias: stopTarget || null, shutdownHost: !!shutdownHost, remoteResult };
   }
 
   function status() {
+    const configured = configuredAliases();
     return {
-      configured: isConfigured(),
-      alias,
+      configured: configured.length > 0,
+      alias: activeAlias || configured[0] || candidateAliases[0] || alias,
+      activeAlias,
+      aliases: configured,
       endpoint: 'http://127.0.0.1:' + localPort,
       localPort,
       remotePort,

@@ -139,6 +139,7 @@
     const address = url(id) + '/document';
     const read = () => request(address);
     const blobsById = new Map();
+    const MAX_BLOB_CACHE = 48;
     let writes = Promise.resolve();
 
     return {
@@ -147,9 +148,19 @@
       getBlob: key => {
         if (!uuid.test(key || '')) return Promise.resolve(null);
         const normalized = key.toLowerCase();
-        if (blobsById.has(normalized)) return blobsById.get(normalized);
+        if (blobsById.has(normalized)) {
+          const cached = blobsById.get(normalized);
+          blobsById.delete(normalized);
+          blobsById.set(normalized, cached);
+          return cached;
+        }
         const pending = getMedia(id, 'workspace', normalized);
         blobsById.set(normalized, pending);
+        while (blobsById.size > MAX_BLOB_CACHE) {
+          const oldest = blobsById.keys().next().value;
+          if (oldest === normalized) break;
+          blobsById.delete(oldest);
+        }
         pending.then(blob => { if (!blob) blobsById.delete(normalized); }, () => blobsById.delete(normalized));
         return pending;
       },
@@ -167,6 +178,7 @@
           await request(address, { method: 'PUT', data: { document, revision, media } });
           return document;
         });
+        window.WuyingNav?.track(run);
         writes = run.catch(() => {});
         return run;
       }

@@ -167,18 +167,19 @@
       const onBoard = !!(chosen && doc.assets[chosen.id]);
       $('#studioCompareApply').disabled = !chosen?.blobId;
       $('#studioComparePromote').disabled = !chosen || onBoard;
-      $('#studioComparePromote').textContent = onBoard ? '已在工作台' : '放到工作台';
-      if (!chosen) status($('#studioCompareStatus'), '点选一张候选，再采用或放到工作台。');
+      $('#studioComparePromote').textContent = onBoard ? '已在项目画布' : '放到项目画布';
+      if (!chosen) status($('#studioCompareStatus'), '点选一张候选，再采用或放到项目画布。');
       onApplyState?.(chosen, job);
     }
 
-    function open(jobId) {
+    function open(jobId,outputId) {
       const doc = getDoc();
       const job = doc?.jobs?.[jobId];
       if (!job?.outputs?.length) return;
       const picked = getPicked?.();
       state.jobId = jobId;
-      state.outputId = picked?.jobId === jobId ? picked.outputId : undefined;
+      state.outputId = job.outputs.some(item=>item.id===outputId && item.blobId && !item.removedFromResults)
+        ? outputId : picked?.jobId === jobId ? picked.outputId : undefined;
       state.splitMode = false;
       state.splitPos = 50;
       resetView();

@@ -15,6 +15,7 @@
   };
   // renderLive exposes image-to-image strength as preservation, inverse to edit intensity.
   const preservation = {
+    render: [0.86, 0.36],
     modify: [0.95, 0.25],
     color: [0.95, 0.68],
     form: [0.72, 0.25],
@@ -27,6 +28,7 @@
     style: 'Style reference palette'
   };
   let sharedControlnetCache = null;
+  const sketchControls = new Map();
 
   // 视角预设 → 结构投影角度（方位角/俯仰角，度）。与 WuyingAngleSphere 的扇区一致；
   // 角度球单视角时会用球上的精确角度覆盖这里的规范值。
@@ -680,7 +682,7 @@
       const outline=front?.outlines?.[part.id] || geometry.outline(part);
       const inspected=window.WuyingSketchRules.inspect(outline);
       if(!inspected.ok) throw new Error('部件轮廓无法投影：'+part.name);
-      return {id:part.id,name:part.name||part.id,locked:!!locks[part.id],
+      return {id:part.id,name:part.name||part.id,locked:!!locks[part.id],color:part.color||'',
         outline,box:inspected.bounds,z:part.z,depth:part.depth};
     });
     return {revision:asset.draft.revision,parts};
@@ -693,27 +695,113 @@
     const x=extent(parts.map(p=>p.box.x),parts.map(p=>p.box.x+p.box.width));
     const y=extent(parts.map(p=>p.box.y),parts.map(p=>p.box.y+p.box.height));
     const z=extent(parts.map(p=>p.z-p.depth/2),parts.map(p=>p.z+p.depth/2));
-    const scale=.87*Math.min(size.width/Math.max(1,x.span,z.span),size.height/Math.max(1,y.span,z.span));
+    const scale=.82*Math.min(size.width/Math.max(1,x.span,z.span),size.height/Math.max(1,y.span,z.span));
     const sheet=makeCanvas(size.width,size.height),ctx=sheet.getContext('2d');
+    const inferred=view!=='front';
+    const features=window.WuyingOrthoSheet?.extractViewFeatures?window.WuyingOrthoSheet.extractViewFeatures(parts):null;
+    const indexById=new Map(parts.map((p,idx)=>[p.id,idx+1]));
     ctx.fillStyle='#fff';ctx.fillRect(0,0,sheet.width,sheet.height);
+    // 左上角视图类型与推测面标识
+    ctx.save();
+    ctx.font='600 13px sans-serif';
+    ctx.fillStyle='#4b5563';
+    ctx.fillText(view==='front'?'正视图 · 确认轮廓':view==='left'?'左视图 · 深度推测面':'俯视图 · 深度推测面',16,24);
+    if(inferred){
+      ctx.fillStyle='#fff7ed';ctx.strokeStyle='#f59e0b';ctx.lineWidth=1;
+      const bw=136,bh=22,bx=sheet.width-bw-14,by=10;
+      ctx.fillRect(bx,by,bw,bh);ctx.strokeRect(bx,by,bw,bh);
+      ctx.fillStyle='#b45309';ctx.font='600 11px sans-serif';
+      ctx.fillText('推测面 · 按厚度投影',bx+14,by+15);
+    }
+    ctx.restore();
     const horizontal=view==='left'?z:x,vertical=view==='top'?z:y;
-    ctx.translate(sheet.width/2,sheet.height/2);ctx.scale(scale,scale);
+    ctx.save();
+    ctx.translate(sheet.width/2,sheet.height/2+8);ctx.scale(scale,scale);
     ctx.translate(-horizontal.center,-vertical.center);
-    ctx.lineWidth=1.5/scale;ctx.lineJoin='round';ctx.strokeStyle='#303239';ctx.fillStyle='#f2f2f2';
+    const inv=1/Math.max(scale,1e-4);
     const order=p=>view==='front'?p.z+p.depth/2:view==='left'?-p.box.x:-p.box.y;
     for(const part of [...parts].sort((a,b)=>order(a)-order(b))){
+      ctx.save();
+      ctx.lineWidth=(part.locked?2.1:1.5)*inv;ctx.lineJoin='round';
+      ctx.strokeStyle=part.locked?'#2f4fd8':inferred?'#4b5568':'#303239';
+      ctx.fillStyle=part.color&&/^#[0-9a-fA-F]{6}$/.test(part.color)?part.color:part.locked?'#eef2ff':inferred?'#edf1f8':'#f2f2f2';
+      if(inferred&&!part.locked&&ctx.setLineDash) ctx.setLineDash([5*inv,3*inv]);
       ctx.beginPath();
+      let rx=0,ry=0,rw=0,rh=0;
       if(view==='front'){
         const nodes=part.outline.nodes;ctx.moveTo(nodes[0].point.x,nodes[0].point.y);
         nodes.forEach((a,i)=>{const b=nodes[(i+1)%nodes.length];
           ctx.bezierCurveTo(a.out.x,a.out.y,b.in.x,b.in.y,b.point.x,b.point.y);});
+        rx=part.box.x;ry=part.box.y;rw=part.box.width;rh=part.box.height;
       }else if(view==='left'){
-        ctx.rect(part.z-part.depth/2,part.box.y,part.depth,part.box.height);
+        rx=part.z-part.depth/2;ry=part.box.y;rw=part.depth;rh=part.box.height;
+        ctx.rect(rx,ry,rw,rh);
       }else{
-        ctx.rect(part.box.x,part.z-part.depth/2,part.box.width,part.depth);
+        rx=part.box.x;ry=part.z-part.depth/2;rw=part.box.width;rh=part.depth;
+        ctx.rect(rx,ry,rw,rh);
       }
-      ctx.closePath();ctx.fill();ctx.stroke();
+      ctx.closePath();
+      ctx.globalAlpha=inferred?0.62:0.88;
+      ctx.fill();
+      ctx.globalAlpha=1;
+      ctx.stroke();
+      // 推测面斜纹线 + 侧视台阶轮廓线
+      if(inferred&&ctx.clip){
+        ctx.save();ctx.clip();
+        if(ctx.setLineDash) ctx.setLineDash([]);
+        ctx.strokeStyle=part.locked?'rgba(47,79,216,0.22)':'rgba(100,116,139,0.25)';
+        ctx.lineWidth=1*inv;
+        const step=9*inv;
+        ctx.beginPath();
+        for(let d=-rh;d<rw+rh;d+=step){ctx.moveTo(rx+d,ry);ctx.lineTo(rx+d-rh,ry+rh);}
+        ctx.stroke();
+        const profile=view==='left'?features?.profiles?.get(part.id):null;
+        if(profile){
+          if(ctx.setLineDash) ctx.setLineDash([3.5*inv,2.5*inv]);
+          ctx.strokeStyle='#475569';ctx.beginPath();ctx.moveTo(rx,profile.stepY);ctx.lineTo(rx+rw,profile.stepY);ctx.stroke();
+        }
+        ctx.restore();
+      }
+      // 部件编号标点
+      const idx=indexById.get(part.id);
+      if(idx&&ctx.fillText){
+        const cx=rx+rw/2,cy=ry+rh/2,r=8*inv;
+        if(ctx.setLineDash) ctx.setLineDash([]);
+        ctx.fillStyle=part.locked?'#2f4fd8':'#3b4254';
+        ctx.globalAlpha=0.82;ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.fill();
+        ctx.globalAlpha=1;ctx.fillStyle='#ffffff';
+        ctx.font=`700 ${10*inv}px sans-serif`;ctx.textAlign='center';ctx.textBaseline='middle';
+        ctx.fillText(String(idx),cx,cy);
+      }
+      ctx.restore();
     }
+    // 轴心、开口、底座基准投影叠加
+    if(features){
+      ctx.save();
+      if(features.bases.length&&(view==='front'||view==='left')){
+        if(ctx.setLineDash) ctx.setLineDash([4*inv,3*inv]);
+        ctx.strokeStyle='#1f8a5b';ctx.lineWidth=1.4*inv;
+        const x0=(view==='left'?z.center-z.span/2:x.center-x.span/2)-10*inv;
+        const x1=(view==='left'?z.center+z.span/2:x.center+x.span/2)+10*inv;
+        ctx.beginPath();ctx.moveTo(x0,features.baseLineY);ctx.lineTo(x1,features.baseLineY);ctx.stroke();
+      }
+      for(const ax of features.axes){
+        const px=view==='left'?ax.cz:ax.cx,py=view==='top'?ax.cz:ax.cy,cr=7*inv;
+        if(ctx.setLineDash) ctx.setLineDash([]);
+        ctx.strokeStyle='#d97706';ctx.lineWidth=1.3*inv;
+        ctx.beginPath();ctx.moveTo(px-cr,py);ctx.lineTo(px+cr,py);ctx.moveTo(px,py-cr);ctx.lineTo(px,py+cr);ctx.stroke();
+      }
+      for(const op of features.openings){
+        if(view==='front'||view==='left'){
+          const ox=view==='left'?op.zMin:op.x0,ow=view==='left'?Math.max(4,op.zMax-op.zMin):(op.x1-op.x0);
+          if(ctx.setLineDash) ctx.setLineDash([3*inv,2.5*inv]);
+          ctx.fillStyle='rgba(245,158,11,0.12)';ctx.strokeStyle='#d97706';ctx.lineWidth=1.1*inv;
+          ctx.fillRect(ox,op.y0,ow,op.height);ctx.strokeRect(ox,op.y0,ow,op.height);
+        }
+      }
+      ctx.restore();
+    }
+    ctx.restore();
     return toPng(sheet);
   }
 
@@ -1021,18 +1109,58 @@
   }
 
   // 云端编辑模型输出比例只能取近似档位，按源图尺寸居中裁切回去，保证图层对齐。
-  async function fitTo(blob, width, height) {
+  async function compositeWithMaskBlob(originalBlob, generatedBlob, maskBlob, width, height) {
+    if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') return generatedBlob;
+    const [origBmp, genBmp, maskBmp] = await Promise.all([
+      createImageBitmap(originalBlob),
+      createImageBitmap(generatedBlob),
+      createImageBitmap(maskBlob)
+    ]);
+    try {
+      const w = width || origBmp.width, h = height || origBmp.height;
+      const out = document.createElement('canvas');
+      out.width = w; out.height = h;
+      const octx = out.getContext('2d');
+      octx.drawImage(origBmp, 0, 0, w, h);
+      const layer = document.createElement('canvas');
+      layer.width = w; layer.height = h;
+      const lctx = layer.getContext('2d');
+      lctx.drawImage(genBmp, 0, 0, w, h);
+      const maskCanvas = document.createElement('canvas');
+      maskCanvas.width = w; maskCanvas.height = h;
+      const mctx = maskCanvas.getContext('2d');
+      mctx.drawImage(maskBmp, 0, 0, w, h);
+      const mData = mctx.getImageData(0, 0, w, h);
+      const lData = lctx.getImageData(0, 0, w, h);
+      for (let i = 0; i < w * h; i++) {
+        lData.data[i * 4 + 3] = mData.data[i * 4];
+      }
+      lctx.putImageData(lData, 0, 0);
+      octx.drawImage(layer, 0, 0);
+      return await new Promise((ok, fail) => out.toBlob(b => b ? ok(b) : fail(new Error('局部保护合成失败。')), 'image/png'));
+    } finally {
+      origBmp.close(); genBmp.close(); maskBmp.close();
+    }
+  }
+  async function applyFrontLocalProtection(resultBlob, options) {
+    if (!options?.frontLocalEdit || !options.editMask || !options.originalImage || options.live) {
+      return resultBlob;
+    }
+    return compositeWithMaskBlob(options.originalImage, resultBlob, options.editMask, options.size?.width, options.size?.height);
+  }
+  async function fitTo(blob, width, height, restoreFrame=false) {
     const bitmap = await createImageBitmap(blob);
     try {
       const scale = Math.max(width / bitmap.width, height / bitmap.height);
-      const w = bitmap.width * scale, h = bitmap.height * scale;
+      // Undo sampler alignment on both axes without trimming a fitted silhouette.
+      const w = restoreFrame?width:bitmap.width*scale, h = restoreFrame?height:bitmap.height*scale;
       const canvas = makeCanvas(width, height);
       canvas.getContext('2d').drawImage(bitmap, (width - w) / 2, (height - h) / 2, w, h);
       return await toPng(canvas);
     } finally { bitmap.close(); }
   }
 
-  async function profileRender({apiProfile,prompt,image,references,signal,size}) {
+  async function profileRender({apiProfile,prompt,image,references,signal,size,restoreFrame=false}) {
     const input=[image,...references.map(reference=>reference.blob)];
     const images=[];
     for(let blob of input){
@@ -1048,7 +1176,7 @@
       id:apiProfile.id,revision:apiProfile.revision,prompt:prompt.slice(0,4000),images
     },{image:true,signal});
     const {width,height}=size||await sizeOf(image);
-    return fitTo(result,width,height);
+    return fitTo(result,width,height,restoreFrame);
   }
 
   // 用户提示里的 @1–@n 对应 block 输入槽（最后一张是主图）；发给云端时主图排第一，
@@ -1107,6 +1235,8 @@
       if (!fallback || !window.WuyingComfy?.renderQwen) throw cloudError;
       const reason = String(cloudError?.message || '云端接口不可用').slice(0, 80);
       onStatus?.('云端出图失败（' + reason + '），已自动回落本机 Qwen 通道…');
+      const fittedView=!!options?.productCamera&&(options.fittedView===true||options.grip===true)&&!guideImage&&!options.live;
+      const frontLocal=!!options?.frontLocalEdit&&!guideImage&&!options?.live;
       const { blob } = await window.WuyingComfy.renderQwen({
         endpoint: fallback.endpoint,
         checkpoint: fallback.checkpoint,
@@ -1114,7 +1244,9 @@
         negative: qwenNegative,
         sourceImage,
         ...(guideImage ? { guideImage } : {}),
+        ...(options?.editMask && !options?.live ? { maskImage: options.editMask } : {}),
         resolution: qwenResolution(options?.resolution),
+        ...((fittedView || frontLocal) && size ? { fittedSize: size } : {}),
         steps: 16,
         seed: options?.seed,
         slot: (options?.slot || 'p10-fallback') + '-qwen',
@@ -1124,7 +1256,7 @@
       signal?.throwIfAborted();
       if (size) {
         const got = await sizeOf(blob);
-        if (got.width !== size.width || got.height !== size.height) return fitTo(blob, size.width, size.height);
+        if (got.width !== size.width || got.height !== size.height) return fitTo(blob, size.width, size.height, fittedView || frontLocal);
       }
       return blob;
     }
@@ -1133,7 +1265,7 @@
   async function generateCloud(options, editRegion) {
     const { kind, source, selection, signal, onStatus } = options;
     const references = options.references || [];
-    const prompt = cloudPrompt(kind, String(options.prompt || '').trim(), references, editRegion);
+    const prompt = options.productCamera ? options.prompt : cloudPrompt(kind, String(options.prompt || '').trim(), references, editRegion);
     const providerArgs = { apiProfile: options.apiProfile };
     if (editRegion) {
       onStatus?.('正在裁出选区并上传图片接口…');
@@ -1145,13 +1277,13 @@
       // 选区外像素由本地合成保证不变，云端只负责选区内的内容。
       return mask.composite(prepared, await fitTo(patch, width, height), { feather:14 });
     }
-    const qwenFallbackPrompt = kind === 'view'
+    const qwenFallbackPrompt = options.productCamera ? prompt : kind === 'view'
       ? buildQwenViewPrompt({ userPrompt: String(options.prompt || '').trim(), angle: options.viewAngle || null, hasStructureGuide: isPng(options.structureImage), isMold: !!options.isMold })
       : [String(options.prompt || '').trim(), qwenDirective].filter(Boolean).join(' ');
-    return deliverCloudWithQwenFallback({
+    const resultBlob = await deliverCloudWithQwenFallback({
       runCloud: () => {
         onStatus?.('正在请求图片接口…');
-        return profileRender({ ...providerArgs, prompt, image: source, references, signal, size: options.size });
+        return profileRender({ ...providerArgs, prompt, image: source, references, signal, size: options.size, restoreFrame: !!options.frontLocalEdit });
       },
       qwenPrompt: qwenFallbackPrompt,
       sourceImage: source,
@@ -1161,6 +1293,8 @@
       signal,
       onStatus
     });
+    signal?.throwIfAborted();
+    return applyFrontLocalProtection(resultBlob, options);
   }
 
   // 模块 5：情境渲染。底图是不含笔触的照片，草图单独作控形；只重绘选区，选区外逐像素保留照片。
@@ -1518,37 +1652,54 @@
   // 跑完后先显示这一帧再接着跑最新输入。帧按提交顺序出现，旧帧不会盖过新帧。
   function createLatestPreview({render,onState,debounce=650,keepRunning=false,interruptRunning=null,signature=null}) {
     let timer, active, queued, hasQueued=false, activeSig=null, lastDoneSig=null;
+    const perf={scheduledAt:0,startedAt:0,lastQueueMs:0,lastCompleteMs:0,completed:0,aborted:0,dropped:0};
+    const now=()=>typeof performance!=='undefined'?performance.now():Date.now();
     function cancel() {
       clearTimeout(timer);
       timer=null;
+      if(hasQueued) perf.dropped++;
       hasQueued=false;
       queued=undefined;
       activeSig=null;
       const old=active;
       active=null;
-      old?.abort();
+      if(old){perf.aborted++;old.abort();}
     }
     function resetSignature() {
       lastDoneSig=null;
       activeSig=null;
+    }
+    function settle(controller){
+      if(active!==controller)return false;
+      active=null;
+      activeSig=null;
+      // A queued interruptible frame superseded this result during debounce.
+      if(hasQueued&&timer){
+        perf.dropped++;
+        lastDoneSig=null;
+        clearTimeout(timer);timer=null;
+        next();
+        return false;
+      }
+      return true;
     }
     function start(input) {
       const controller=new AbortController();
       const sig=typeof signature==='function'?signature(input):null;
       active=controller;
       activeSig=sig;
+      perf.startedAt=now();
+      perf.lastQueueMs=perf.scheduledAt?Math.max(0,Math.round(perf.startedAt-perf.scheduledAt)):0;
       onState({status:'running'});
       Promise.resolve().then(()=>render(input,controller.signal)).then(result=>{
-        if(active!==controller)return;
-        active=null;
-        activeSig=null;
+        if(!settle(controller))return;
         if(sig!==null) lastDoneSig=sig;
-        onState({status:'done',result});
+        perf.lastCompleteMs=Math.max(0,Math.round(now()-perf.startedAt));
+        perf.completed++;
+        onState({status:'done',result,metrics:{queueMs:perf.lastQueueMs,completeMs:perf.lastCompleteMs}});
         next();
       },error=>{
-        if(active!==controller)return;
-        active=null;
-        activeSig=null;
+        if(!settle(controller))return;
         onState({status:'failed',error});
         next();
       });
@@ -1568,21 +1719,27 @@
       if(typeof signature==='function'){
         const sig=signature(input);
         if(sig!==null){
-          if(!hasQueued&&!timer&&active&&sig===activeSig) return;
+          if(active&&sig===activeSig){
+            // A → B → A before the debounce expires. Keep A and discard obsolete B.
+            clearTimeout(timer);timer=null;if(hasQueued)perf.dropped++;hasQueued=false;queued=undefined;
+            return;
+          }
           if(!active&&!timer&&sig===lastDoneSig) return;
         }
       }
       const shouldInterrupt = !keepRunning || (typeof interruptRunning === 'function' && !!interruptRunning(input));
       if(!keepRunning)cancel();
+      if(hasQueued) perf.dropped++;
       queued=input;
       hasQueued=true;
+      perf.scheduledAt=now();
       // 重模型（FLUX.2 Klein / Qwen）连续落笔时：防抖后自动中断过时在途帧，立刻启动最新笔触，避免苦等旧帧。
       if(active&&shouldInterrupt){
         if(!timer){
           timer=setTimeout(()=>{
             timer=null;
             if(!hasQueued)return;
-            if(active){const old=active;active=null;activeSig=null;old.abort();}
+            if(active){const old=active;active=null;activeSig=null;perf.aborted++;old.abort();}
             next();
           },debounce);
         }
@@ -1593,22 +1750,29 @@
       onState({status:'waiting'});
       timer=setTimeout(()=>{timer=null;next();},debounce);
     }
-    return {schedule,cancel,resetSignature,busy:()=>!!active};
+    return {schedule,cancel,resetSignature,busy:()=>!!active,stats:()=>({...perf})};
   }
 
   // 把还没落笔保存的笔触并进图层快照，实时预览可以边画边更新。
   function liveSnapshot(asset,pending){
-    const copy=structuredClone(asset);
-    copy.layers||=[];
+    // Preview snapshots never read project history, generated views or the mesh.
+    // Isolate drawing data only. Preserve a reference-only legacy asset.
+    const {id,width,height,transparent,layers=[],draft,flow}=asset;
+    // Point records only hold scalar coordinates and pressure. Copy them directly,
+    // keeping the mutable stroke arrays separate from the editor.
+    const copyStroke=s=>({...s,points:(s.points||[]).map(p=>({...p}))});
+    const copy={id,width,height,transparent,flow:{stage:flow?.stage||'sketch'},
+      draft:draft?.reference?{reference:structuredClone(draft.reference)}:undefined,
+      layers:(layers||[]).map(l=>l.strokes?{...l,strokes:l.strokes.map(copyStroke)}:{...l})};
     const stroke=pending?.stroke;
     if(!stroke||!Array.isArray(stroke.points)||stroke.points.length<2)return copy;
     const layer=copy.layers.find(item=>item.id===pending.layerId);
     if(layer?.kind==='ink'&&layer.visible!==false){
-      layer.strokes=[...(layer.strokes||[]),structuredClone(stroke)];
+      layer.strokes=[...(layer.strokes||[]),copyStroke(stroke)];
     }else if(!stroke.erase){
       const offset=copy.layers.findIndex(item=>item.id===pending.layerId);
       copy.layers.splice(offset<0?copy.layers.length:offset+1,0,
-        {id:'live-pending',name:'live',kind:'ink',visible:true,opacity:1,strokes:[structuredClone(stroke)]});
+        {id:'live-pending',name:'live',kind:'ink',visible:true,opacity:1,strokes:[copyStroke(stroke)]});
     }
     return copy;
   }
@@ -1648,10 +1812,105 @@
     }finally{base.close();}
   }
 
+  function finishLayer(ctx, rendered, mask) {
+    const {width,height}=ctx.canvas;
+    if(!mask) return rendered;
+    const layer=makeCanvas(width,height);
+    const material=layer.getContext('2d');
+    material.drawImage(rendered,0,0,width,height);
+    const image=material.getImageData(0,0,width,height);
+    const rgb=image.data;
+    // The projected clay already carries each visible part's palette hue, shading and seams.
+    const clay=ctx.getImageData(0,0,width,height).data;
+    // Compare luminance changes, not edge strength alone. Matched seams and
+    // broad highlights survive, while a displaced rail creates a sharp residual.
+    const residual=new Float32Array(mask.length);
+    for(let p=0;p<mask.length;p++){
+      const i=4*p;
+      residual[p]=.2126*(rgb[i]-clay[i])+.7152*(rgb[i+1]-clay[i+1])+.0722*(rgb[i+2]-clay[i+2]);
+    }
+    const reach=Math.max(1,Math.round(Math.min(width,height)/192));
+    for(let p=0;p<mask.length;p++){
+      const i=4*p;
+      if(!clay[i+3])continue;
+      // Equal luminance is neutral, even on dark paint. Bound the gain when
+      // a pale generated surface replaces a saturated projection.
+      const light=.2126*rgb[i]+.7152*rgb[i+1]+.0722*rgb[i+2];
+      const base=.2126*clay[i]+.7152*clay[i+1]+.0722*clay[i+2];
+      const delta=residual[p];
+      let mismatch=0;
+      const x=p%width;
+      if(x>=reach&&x+reach<width&&p>=reach*width&&p+reach*width<mask.length){
+        for(const step of [reach,-reach,width*reach,-width*reach]){
+          const q=p+step;
+          if(clay[4*q+3]>128)mismatch=Math.max(mismatch,Math.abs(delta-residual[q]));
+        }
+      }
+      // 生成图的分界有时偏离白模。对色相错位或明暗突变的像素平滑退回白模，
+      // 避免相邻深色边缘穿过浅色面板，或把背景高光贴到暗色壳体上。
+      const drift=Math.max(Math.abs((rgb[i]-rgb[i+1])-(clay[i]-clay[i+1])),
+        Math.abs((rgb[i+2]-rgb[i+1])-(clay[i+2]-clay[i+1])));
+      const confidence=1/(1+(drift/82)**4+(Math.abs(delta)/94)**4+(mismatch/49)**4);
+      if(!mask[p]){
+        // 部分指定配色时，限制高饱和色向邻件扩散，保留反光和低饱和环境色。
+        const spread=Math.max(rgb[i],rgb[i+1],rgb[i+2])-Math.min(rgb[i],rgb[i+1],rgb[i+2]);
+        for(let c=i;c<i+3;c++){
+          const neutral=light+(rgb[c]-light)*Math.min(1,24/Math.max(1,spread));
+          rgb[c]=clay[c]+(neutral-clay[c])*confidence;
+        }
+        continue;
+      }
+      const diffuse=1+Math.max(-.42,Math.min(.24,delta/Math.max(64,base)));
+      const reflection=Math.min(54,Math.max(0,delta))*Math.pow(light/255,6);
+      for(let c=i;c<i+3;c++) rgb[c]=clay[c]+(clay[c]*(diffuse-1)+reflection)*confidence;
+    }
+    material.putImageData(image,0,0);
+    return layer;
+  }
+
+  // 沿白模底缘投射短接触阴影，离地越远越淡。仅绘制在透明背景下方。
+  function contactShadow(ctx,clay){
+    if(!ctx.createLinearGradient||!('filter' in ctx))return;
+    const {width:w,height:h}=ctx.canvas;
+    const alpha=ctx.getImageData(0,0,w,h).data;
+    let bottom=h-1;
+    while(bottom>0){
+      let count=0;
+      for(let x=0;x<w;x++)if(alpha[4*(bottom*w+x)+3]>128)count++;
+      if(count>1)break;
+      bottom--;
+    }
+    if(!bottom||bottom>=h-2)return;
+    const band=Math.min(bottom,Math.ceil(h*.24));
+    const shadow=makeCanvas(w,band),s=shadow.getContext('2d');
+    s.drawImage(clay,0,bottom+1-band,w,band,0,0,w,band);
+    s.globalCompositeOperation='source-in';
+    const fade=s.createLinearGradient(0,0,0,band);
+    fade.addColorStop(0,'rgba(30,31,36,0)');
+    fade.addColorStop(.65,'rgba(30,31,36,.30)');
+    fade.addColorStop(1,'rgba(30,31,36,.48)');
+    s.fillStyle=fade;
+    s.fillRect(0,0,w,band);
+    ctx.save();
+    ctx.translate(0,bottom+1+Math.max(2,h*.004));
+    ctx.filter='blur('+Math.max(2,Math.round(h*.005))+'px)';
+    ctx.drawImage(shadow,0,-band);
+    ctx.globalAlpha=.56;
+    ctx.filter='blur('+Math.max(5,Math.round(h*.019))+'px)';
+    ctx.drawImage(shadow,w*.006,-band+h*.006);
+    ctx.restore();
+    shadow.width=shadow.height=0;
+  }
+
   async function renderApprovedMold(options) {
-    const {source,signal,onStatus}=options;
+    const {finishMask,maskSnapshot,...generation}=options;
+    const {source,signal,onStatus}=generation;
     const clay=await createImageBitmap(source);
     try {
+      if((maskSnapshot || finishMask) && (maskSnapshot?.width!==clay.width ||
+          maskSnapshot?.height!==clay.height || finishMask?.length!==clay.width*clay.height)){
+        throw new Error('配色蒙版与输入尺寸不符，请从已确认的白模重新发起精修。');
+      }
       const canvas=makeCanvas(clay.width,clay.height);
       const ctx=canvas.getContext('2d');
       const backdrop='#f2f1ef';
@@ -1660,19 +1919,22 @@
       ctx.drawImage(clay,0,0);
       onStatus?.('已锁定确认白模的轮廓与机位，正在渲染材质…');
       const useCloud=options.provider==='imageapi';
-      const output=await generate({...options,preserveMold:false,lockedClayPass:true,source:await toPng(canvas),
+      const output=await generate({...generation,preserveMold:false,lockedClayPass:true,source:await toPng(canvas),
         references:useCloud?options.references:[],size:{width:clay.width,height:clay.height}});
       signal?.throwIfAborted();
       const rendered=await createImageBitmap(output);
       try {
         ctx.clearRect(0,0,canvas.width,canvas.height);
         ctx.drawImage(clay,0,0);
+        const layer=finishLayer(ctx,rendered,finishMask);
         // 保留白模的透明覆盖范围与一部分原始明暗。模型只贡献部件范围内的材质与照明。
         ctx.globalCompositeOperation='source-atop';
         ctx.globalAlpha=.68;
-        ctx.drawImage(rendered,0,0,canvas.width,canvas.height);
+        ctx.drawImage(layer,0,0,canvas.width,canvas.height);
+        if(layer!==rendered) layer.width=layer.height=0;
         ctx.globalAlpha=1;
         ctx.globalCompositeOperation='destination-over';
+        contactShadow(ctx,clay);
         ctx.fillRect(0,0,canvas.width,canvas.height);
         signal?.throwIfAborted();
         return await toPng(canvas);
@@ -1749,7 +2011,7 @@
       : plan && !options.explore?.lineOnly && exploreStyle === 'clay'
         ? 'Sculpted matte warm-grey industrial design clay model in a clean light neutral studio, single centered product, crisp edges and clean panel seams, soft three-point softbox lighting, subtle ambient occlusion, soft contact shadow, no color, no scene.'
         : null;
-    const intent = plan && (kind === 'render' || kind === 'instant')
+    const intent = options.productCamera ? '' : plan && (kind === 'render' || kind === 'instant')
       ? options.explore.lineOnly ? 'Explore proportions, component shapes and silhouette. Keep a readable product category and show the idea in linework.' : 'Explore the form of the sketched product. Keep it readable as the same product category; define volume and value, not materials.'
       : intents[kind];
     // 造型探索把风格底词放在最前：CLIP 只有 77 token，开头的词权重最高，
@@ -1771,7 +2033,8 @@
     const finalPrompt = [prompt, exactAngleEn, lockedEn, structureLocked ? geometryLockPrompt : ''].filter(Boolean).join(' ');
 
     // FLUX.2 Klein 4B / 9B 通道：4 步蒸馏高速实时预览与出图（ReferenceLatent 锁草图轮廓，适配云端 32G 显存）。
-    // 实时造型探索优先低像素预算提速（候选 512px、极速 640px、默认探索 704px、细腻 896px），高清增强与正式出图保持 1024px / 6 步。
+    // 实时造型探索优先低像素预算提速（候选 512px、极速 640px、默认探索 704px、细腻 1024px），高清增强与正式出图保持 1024px / 6 步。
+    const fittedView=!!options.productCamera&&(options.fittedView===true||options.grip===true)&&!options.live&&!structureLocked;
     const flux2KleinModel = /^flux[-_ ]?2[-_ ]?klein/i.test(String(checkpoint || ''));
     if (flux2KleinModel && typeof comfy.renderFlux2Klein === 'function') {
       if (editRegion) throw new Error('选区重绘请换 SD1.5 模型；FLUX.2 Klein 支持高速整图实时渲染与改稿。');
@@ -1779,7 +2042,7 @@
       const targetLong = options.candidate
         ? 512
         : options.live
-          ? (options.liveTier === 'speed' ? 640 : options.liveTier === 'quality' ? (options.explore ? 896 : 960) : (options.explore ? 704 : 768))
+          ? (options.liveTier === 'speed' ? 512 : options.liveTier === 'quality' ? 896 : (options.explore ? 640 : 688))
           : 1024;
       const baseSize = options.size || await sizeOf(source).catch(() => ({ width: 1024, height: 768 }));
       const aspect = (baseSize.width || 1024) / Math.max(1, baseSize.height || 768);
@@ -1799,23 +2062,28 @@
       const { blob } = await comfy.renderFlux2Klein({
         ...shared,
         prompt: kleinPrompt,
+        fittedView,
+        anchorSketch:!!options.productCamera&&options.anchorSketch===true&&!options.live,
         sourceImage: source,
+        ...(options.guideImage ? { guideImage: options.guideImage } : {}),
+        ...(options.editMask && !options.live ? { maskImage: options.editMask } : {}),
         width: Math.max(256, w),
         height: Math.max(256, h),
-        steps: options.live ? 4 : 6,
+        steps: options.live ? (options.liveTier === 'speed' ? 3 : 4) : (options.frontLocalEdit ? 4 : 6),
         live: !!options.live,
         onPreview: options.onPreview,
         cancelPending: !!options.live
       });
       signal?.throwIfAborted();
+      let resultBlob = blob;
       const size = options.size;
       if (size && !options.live) {
-        const got = await sizeOf(blob);
+        const got = await sizeOf(resultBlob);
         if (got.width !== size.width || got.height !== size.height) {
-          return fitTo(blob, size.width, size.height);
+          resultBlob = await fitTo(resultBlob, size.width, size.height, fittedView || !!options.frontLocalEdit);
         }
       }
-      return blob;
+      return applyFrontLocalProtection(resultBlob, options);
     }
 
     // Qwen-Image-2.1 通道：整图、视角旋转与实时预览共用同一条链路。
@@ -1843,28 +2111,32 @@
           isMold: !!options.isMold
         })
         : '';
+      const frontLocalQwen = !!options.frontLocalEdit && !guideImage && !options.live;
       const { blob } = await comfy.renderQwen({
         ...shared,
-        prompt: options.qwenPrompt || qwenViewPrompt || [finalPrompt, (plan || options.live) ? '' : qwenDirective].filter(Boolean).join(' '),
+        prompt: options.qwenPrompt || qwenViewPrompt || [finalPrompt, (options.productCamera || plan || options.live || options.lockedClayPass) ? '' : qwenDirective].filter(Boolean).join(' '),
         negative: plan ? plan.negative : qwenNegative,
         sourceImage: reference,
         ...(guideImage ? { guideImage } : {}),
+        ...(options.editMask && !options.live ? { maskImage: options.editMask } : {}),
         resolution,
         steps: qwenSteps,
+        ...((fittedView || frontLocalQwen) && options.size ? { fittedSize: options.size } : {}),
         onPreview: options.onPreview,
         cancelPending: !!options.live
       });
       signal?.throwIfAborted();
+      let resultBlob = blob;
       const size = options.size;
       if (size) {
-        const got = await sizeOf(blob);
+        const got = await sizeOf(resultBlob);
         // 实时帧比例一致时直接返回原生 PNG，避免二次 canvas 缩放引入模糊和色带（P3）
         const sameAspect = Math.abs((got.width / got.height) - (size.width / size.height)) < .025;
         if (!(options.live && sameAspect) && (got.width !== size.width || got.height !== size.height)) {
-          return fitTo(blob, size.width, size.height);
+          resultBlob = await fitTo(resultBlob, size.width, size.height, fittedView || frontLocalQwen);
         }
       }
-      return blob;
+      return applyFrontLocalProtection(resultBlob, options);
     }
 
     if (structureLocked && options.provider === 'imageapi') {
@@ -1887,22 +2159,47 @@
       return output;
     }
 
+    if (options.frontLocalEdit && options.editMask && options.originalImage && !options.live && typeof comfy.renderRegion === 'function') {
+      onStatus?.('正在按局部保护蒙版局部重绘…');
+      const { blob } = await comfy.renderRegion({
+        ...shared,
+        prompt: translateDesignHint(finalPrompt),
+        sourceImage: source,
+        maskImage: options.editMask,
+        denoise: amount
+      });
+      signal?.throwIfAborted();
+      let resultBlob = blob;
+      const size = options.size;
+      if (size) {
+        const got = await sizeOf(resultBlob);
+        if (got.width !== size.width || got.height !== size.height) {
+          resultBlob = await fitTo(resultBlob, size.width, size.height, true);
+        }
+      }
+      return applyFrontLocalProtection(resultBlob, options);
+    }
+
     onStatus?.(structureLocked ? '正在按造型结构锁定视角…' : '正在准备源图…');
-    const sketch = !options.moldSheet&&!options.lockedClayPass&&(kind === 'render' || kind === 'instant' || structureLocked);
+    const sketch = !options.productCamera&&!options.moldSheet&&!options.lockedClayPass&&(kind === 'render' || kind === 'instant' || structureLocked);
     let controlnet = sketch ? String(options.controlnet || '').trim() : '';
     // 结构锁定或实时造型探索没配 ControlNet 时，自动挑一个 scribble/lineart，避免退化成无控形裸图生图
     const needAutoControl = structureLocked || !!(plan && sketch);
-    if (needAutoControl && !controlnet && !sharedControlnetCache) {
+    const controlKey = JSON.stringify([endpoint,checkpoint,structureLocked]);
+    if (needAutoControl && !controlnet && !sketchControls.has(controlKey)) {
       try {
         const base = String(endpoint || 'http://127.0.0.1:8188').trim().replace(/\/+$/, '');
         const data = typeof comfy.requestJson === 'function'
           ? await comfy.requestJson(base, '/object_info/ControlNetLoader', { signal })
           : await (await fetch(base + '/object_info/ControlNetLoader', { signal })).json();
         const names = data?.ControlNetLoader?.input?.required?.control_net_name?.[0] || [];
-        sharedControlnetCache = names.find(name => /scribble|lineart|line[_-]art/i.test(name)) || names[0] || '';
-      } catch { sharedControlnetCache = ''; }
+        const xl=/xl/i.test(checkpoint);
+        const candidates=names.filter(name=>typeof name==='string' && !(xl?/sd[_-]?15/i:/xl/i).test(name));
+        const selected=candidates.find(name=>/scribble/i.test(name))||candidates.find(name=>/line[_-]?art/i.test(name))||candidates.find(name=>/canny/i.test(name));
+        if(selected)sketchControls.set(controlKey,selected);
+      } catch { signal?.throwIfAborted(); }
     }
-    if (needAutoControl && !controlnet) controlnet = sharedControlnetCache;
+    if (needAutoControl && !controlnet) controlnet = sketchControls.get(controlKey)||'';
     // 结构锁定时：若选用 Depth ControlNet 且带深度图则喂深度图，否则喂三维结构投影线稿。
     const useDepthGuide = structureLocked && /depth/i.test(controlnet) && isPng(options.depthImage);
     const conditionSource = useDepthGuide ? options.depthImage : (structureLocked ? options.structureImage : source);
@@ -1922,7 +2219,7 @@
     let strength = amount;
     let endPercent;
     let controlStrength;
-    let denoiseOverride=options.lockedClayPass ? .20 : options.moldSheet ? .28 : undefined;
+    let denoiseOverride=(fittedView||options.lockedClayPass) ? .20 : options.moldSheet ? .28 : undefined;
     if (structureLocked) {
       // 视角生成必须贴合角度球投影结构：ControlNet 全程强控（strength ≥ .88，end_percent = 1）
       strength = Math.max(amount, .88);
@@ -1946,29 +2243,45 @@
       const [maximum, minimum] = preservation[kind];
       strength = maximum - (maximum - minimum) * (amount - .25) / .7;
     }
-    const sharedWithPrompt = structureLocked ? { ...shared, prompt: finalPrompt } : shared;
+    const studioSketch = sketch && !structureLocked && plan && !options.explore.lineOnly && exploreStyle === 'studio';
+    // 当主体未指定颜色，优先把用户指定的外壳色关联到主体。
+    const studioPrompt = studioSketch && [bindBodyColor(translateDesignHint(options.prompt)), 'isolated product photo on seamless pure white background, realistic materials, soft studio lighting, contact shadow', ...refPrompts, sketchTendencyDirective(options.explore?.tendency), plan?.directive].filter(Boolean).join('. ');
+    // 白底线稿仅约束结构，避免把白纸当作产品底色。
+    let palette;
+    if (studioSketch && !guide && /scribble/i.test(controlnet) && plan.id === 'balanced') {
+      if(options.hasInk&&!options.hasImage)palette=await colorRegions(image,studioPrompt,signal);
+      denoiseOverride = palette ? (/drivers/i.test(studioPrompt) ? .74 : .81) : undefined;
+      controlStrength = 1.12;
+      endPercent = .97;
+    }
+    const sharedWithPrompt = { ...shared, prompt:studioSketch ? studioPrompt : translateDesignHint(structureLocked ? finalPrompt : shared.prompt) };
     // 实时与最终分辨率跟随画布比例（等比缩放并 8 对齐），裁切坐标系不变。
+    const sdNegative = studioSketch ? 'sketch, line art, black outlines, diagram, text, letters, watermark, duplicate products, room, furniture, wall, blurry, deformed' : plan ? plan.negative : 'lowres, worst quality, low quality, jpeg artifacts, blurry, out of focus, watermark, unwanted text, duplicate objects, clutter, bad anatomy, deformed, oversaturated';
+    options.onRecipe?.({palette:!!palette,prompt:sharedWithPrompt.prompt,negative:sdNegative,controlnet,seed,checkpoint,endpoint,style:exploreStyle,tier,sketch:!!plan});
     const { blob } = await comfy.renderLive({ ...sharedWithPrompt, input:sketch ? 'sketch' : 'image',
-      quality:options.live?'live':options.preview?'preview':'final', sourceImage:image, colorGuideImage:guide, controlnet, strength,
+      quality:options.live?'live':options.preview?'preview':'final', sourceImage:image, colorGuideImage:palette||guide, controlnet, strength,
       ...(controlStrength !== undefined ? { controlStrength } : {}),
       ...(denoiseOverride !== undefined ? { denoiseOverride } : {}),
       ...(endPercent !== undefined ? { endPercent } : {}),
       latentWidth,latentHeight,finalWidth:frame.width,finalHeight:frame.height,tier,sketchPreview:nativeSketch,
+      ...(fittedView?{latentWidth:frame.width,latentHeight:frame.height,refinePreview:true}:{}),
       onPreview:options.onPreview,
-      negative:plan ? plan.negative
-        : 'lowres, worst quality, low quality, jpeg artifacts, blurry, out of focus, watermark, unwanted text, duplicate objects, clutter, bad anatomy, deformed, oversaturated'
+      negative:sdNegative
     });
     signal?.throwIfAborted();
     const mergedSize=nativeSketch && options.size;
-    const output = await cropResult(blob, bounds, mergedSize, margins, !!options.live);
+    const output = await cropResult(blob, bounds, mergedSize, studioSketch ? undefined : margins, !!options.live);
     signal?.throwIfAborted();
     // 选了非原始比例或分辨率时，把本机结果居中裁切到目标尺寸（实时预览跳过二次重编码，靠 CSS 等比铺满）。
+    let resultBlob = output;
     const size = options.size;
     if (size && !options.live) {
-      const got = await sizeOf(output);
-      if (got.width !== size.width || got.height !== size.height) return fitTo(output, size.width, size.height);
+      const got = await sizeOf(resultBlob);
+      if (got.width !== size.width || got.height !== size.height) {
+        resultBlob = await fitTo(resultBlob, size.width, size.height, fittedView || !!options.frontLocalEdit);
+      }
     }
-    return output;
+    return applyFrontLocalProtection(resultBlob, options);
   }
 
   // 草图影响力 → ControlNet 参数映射（方案 §7.3）：
@@ -2011,7 +2324,116 @@
     return { width: align8(rawW), height: align8(rawH) };
   }
 
-  const api = { generate, cloudPrompt, deliverCloudWithQwenFallback, detailBox, looksLikeSketch, imagePalette, createLatestPreview, liveSnapshot, themeDirective, influenceMapping, modelFrameFor,
+  const designDict = [
+    ['台灯','desk lamp'],['落地灯','floor lamp'],['吊灯','pendant lamp'],['灯具','lighting lamp'],['灯','lamp'],
+    ['家电','home appliance'],['文具','stationery'],['数码','consumer electronics'],['家具','furniture'],['厨具','kitchenware'],['出行','mobility vehicle'],
+    ['耳机','headphones'],['音箱','speaker'],['蓝牙音箱','bluetooth speaker'],['水杯','mug'],['保温杯','thermos bottle'],['杯子','cup'],
+    ['手表','wristwatch'],['闹钟','alarm clock'],['钟表','clock'],['椅子','chair'],['沙发','sofa'],['桌子','desk'],
+    ['咖啡机','coffee maker'],['水壶','electric kettle'],['吹风机','hair dryer'],['风扇','fan'],['加湿器','humidifier'],['净化器','air purifier'],
+    ['鼠标','computer mouse'],['键盘','keyboard'],['相机','camera'],['手机','smartphone'],['充电宝','power bank'],['手柄','game controller'],
+    ['花瓶','vase'],['笔筒','pen holder'],['笔','pen'],['书包','backpack'],['背包','backpack'],['鞋','sneaker'],
+    ['极简','minimalist'],['圆润','rounded'],['圆角','rounded corners'],['方正','boxy geometric'],['紧凑','compact'],
+    ['复古','retro'],['科技','futuristic'],['便携','portable'],['折叠','foldable'],['流线','streamlined'],['亲和','friendly'],
+    ['便携式','portable'],['红色','red'],['蓝色','blue'],['银色','silver'],['黑色','black'],['白色','white'],['橙色','orange'],['黄色','yellow'],['绿色','green'],['紫色','purple'],['粉色','pink'],['灰色','grey'],['金色','gold'],['透明','transparent'],['深蓝','navy blue'],['暖白','warm white'],['米白','ivory'],['浅灰','light grey'],['深灰','dark grey'],
+    ['金属','metal'],['铝合金','aluminium alloy'],['阳极氧化铝','anodized aluminium'],['铝','aluminium'],['不锈钢','stainless steel'],['塑料','plastic'],['皮革','leather'],['玻璃','glass'],['木纹','wood grain'],['实木','solid wood'],['橡胶','rubber'],['硅胶','silicone'],['陶瓷','ceramic'],['织物','woven fabric'],['布艺','fabric'],['磨砂','frosted'],['哑光','matte'],['高光','glossy'],['拉丝','brushed'],['镜面','mirror finish'],
+    ['圆形','round'],['圆柱形','cylindrical'],['圆柱','cylinder'],['圆锥形','conical'],['锥形','conical'],['梯形','trapezoidal'],['椭圆','oval'],['长方形','rectangular'],['正方形','square'],['垂直','vertical'],['现代','modern'],['北欧','Scandinavian'],['机身','body'],['外壳','enclosure'],['壳体','housing'],['音响','speaker'],['音箱单元','speaker driver'],['单元','driver'],['暖光','warm lighting'],['白色背景','white background'],['弧形','curved'],['方形','square'],['边框','frame'],['主体','body'],['材质','material'],['设计','design'],['表面','surface'],['蓝','blue'],['红','red'],['黑','black'],['白','white'],['灰','grey'],['绿','green'],['灯罩','lampshade'],['灯杆','stem'],['底座','base'],['支架','support'],['扬声器','speaker drivers'],['喇叭','speaker drivers'],['网罩','grille'],['按钮','button'],['旋钮','knob'],['把手','handle'],['屏幕','display'],['两个','two'],['一个','one'],['双','dual'],['左侧','left'],['右侧','right'],['顶部','top'],['底部','bottom'],['柔和','soft'],['棚拍光','studio lighting'],['自然光','natural lighting'],['白底','white background'],['纯白背景','pure white background'],['不要','without'],['无','without']
+  ].sort((a,b)=>b[0].length-a[0].length);
+  // 从左到右按最长词匹配，颜色紧邻对应部件，未识别的描述原样保留。
+  function translateDesignHint(raw){
+    const text=String(raw||'').trim();
+    if(!/[\u3400-\u9fff]/.test(text))return text;
+    const tokens=[];
+    let rest=text;
+    while(rest){
+      const match=designDict.find(([word])=>rest.startsWith(word));
+      if(match){tokens.push(match[1]);rest=rest.slice(match[0].length);continue;}
+      const part=rest.match(/^[A-Za-z0-9.#%+-]+|^./su)[0];
+      rest=rest.slice(part.length);
+      if(/[，。；、,;！]/.test(part))tokens.push(',');
+      else if(!/^[的和与及\s]$/.test(part))tokens.push(part);
+    }
+    return tokens.join(' ').replace(/\s+,/g,',').replace(/,+$/,'').trim()||text;
+  }
+  function bindBodyColor(text){
+    const color='(?:red|blue|black|white|silver|grey|green|orange|yellow|pink|purple|gold)';
+    const match=text.match(new RegExp('\\b('+color+') (?:enclosure|housing|body)\\b','i'));
+    const first=text.split(/[,.;]/)[0];
+    if(!match||!first||new RegExp('\\b'+color+'\\b','i').test(first))return text;
+    return match[1]+' '+text;
+  }
+  // 仅在白底线稿有闭合区域时，为明确指定的部件生成低频配色参考。
+  function regionPalette(data,w,h,prompt){
+    const colors={red:[198,38,44],blue:[35,119,204],black:[37,40,45],white:[235,235,235],silver:[170,174,180],grey:[128,130,133],orange:[234,122,42],yellow:[235,197,45],green:[48,142,91],purple:[126,70,171],pink:[229,141,166],gold:[194,153,75]};
+    const roles={};
+    for(const clause of prompt.toLowerCase().split(/[,.;]/)){
+      const color=clause.split(/\s+/).find(word=>Object.hasOwn(colors,word));
+      if(!color||/without|not |no /.test(clause))continue;
+      for(const role of ['enclosure','housing','body','drivers','base','stem','lampshade']){
+        if(clause.split(/\s+/).includes(role)&&!roles[role])roles[role]=colors[color];
+      }
+    }
+    if(!Object.keys(roles).length)return false;
+    const n=w*h,mask=new Uint8Array(n),labels=new Int32Array(n),queue=new Int32Array(n),regions=[];
+    for(let i=0;i<n;i++)if(data[4*i]<166){
+      mask[i]=1;
+      if(i>=w)mask[i-w]=1;
+      if(i<n-w)mask[i+w]=1;
+      if(i%w)mask[i-1]=1;
+      if(i%w!==w-1)mask[i+1]=1;
+    }
+    let id=0;
+    for(let i=0;i<n;i++){
+      if(mask[i]||labels[i])continue;
+      let head=0,count=0,l=w,t=h,r=0,b=0;
+      id++;
+      function add(j){if(!mask[j]&&!labels[j]){labels[j]=id;queue[count++]=j;}}
+      add(i);
+      while(head<count){
+        const j=queue[head++],x=j%w,y=Math.floor(j/w);
+        l=Math.min(l,x);r=Math.max(r,x);t=Math.min(t,y);b=Math.max(b,y);
+        if(x)add(j-1);if(x<w-1)add(j+1);if(y)add(j-w);if(y<h-1)add(j+w);
+      }
+      if(l&&t&&r<w-1&&b<h-1&&count>n*.0015)regions.push({id,l,r,t,b,count,ratio:(r-l+1)/(b-t+1)});
+    }
+    regions.sort((a,b)=>b.count-a.count);
+    const main=regions[0];
+    if(!main||main.count<n*.015)return false;
+    if(regions.length>128)return false;
+    const target=new Map();
+    const shell=roles.enclosure||roles.body||roles.housing;
+    if(shell)target.set(main.id,shell);
+    for(const o of regions){
+      if(roles.lampshade&&o===main&&o.ratio>1&&o.t<h*.5)target.set(o.id,roles.lampshade);
+      if(roles.base&&o.ratio>2.5&&o.b>h*.55)target.set(o.id,roles.base);
+      if(roles.stem&&o.ratio<.38)target.set(o.id,roles.stem);
+      if(roles.drivers&&o!==main&&o.ratio>.75&&o.ratio<1.35&&o.l>main.l&&o.r<main.r&&o.t>main.t&&o.b<main.b){
+        const inner=regions.some(p=>p.l>o.l&&p.r<o.r&&p.t>o.t&&p.b<o.b);
+        if(!inner)target.set(o.id,roles.drivers);
+        else target.set(o.id,roles.drivers.map(channel=>Math.round(channel*.7+70)));
+      }
+    }
+    if(!target.size)return false;
+    for(let i=0;i<n;i++){
+      const color=target.get(labels[i]);
+      if(color)for(let k=0;k<3;k++)data[4*i+k]=color[k];
+      else if(mask[i])data[4*i]=data[4*i+1]=data[4*i+2]=145;
+    }
+    return true;
+  }
+  async function colorRegions(image,prompt,signal){
+    const bitmap=await createImageBitmap(image);
+    try{
+      signal?.throwIfAborted();
+      const {width:w,height:h}=bitmap;
+      const canvas=makeCanvas(w,h),ctx=canvas.getContext('2d');
+      ctx.drawImage(bitmap,0,0);
+      const pixels=ctx.getImageData(0,0,w,h);
+      if(!regionPalette(pixels.data,w,h,prompt))return;
+      ctx.putImageData(pixels,0,0);
+      return await toPng(canvas);
+    }finally{bitmap.close();}
+  }
+  const api = { regionPalette,bindBodyColor,translateDesignHint, generate, cloudPrompt, deliverCloudWithQwenFallback, detailBox, looksLikeSketch, imagePalette, createLatestPreview, liveSnapshot, themeDirective, influenceMapping, modelFrameFor,
     extractImageContours, alignedInput,
     canonicalViewAngles, resolveViewAngle, cameraAnglePrompt, buildQwenViewPrompt, structureSketchBlob, orthoSnapshot, orthographicDrawing, qwenResolution, qwenDirective, qwenNegative,
     renderSceneBoard, renderKreaScene, sceneBoardDefaults,

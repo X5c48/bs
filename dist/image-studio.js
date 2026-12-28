@@ -99,8 +99,6 @@
     for(const input of document.querySelectorAll('#studioDirectionList input'))input.checked=wanted.includes(input.value);
   }
 
-  $('#studioClose').href = boardSelection();
-  $('#studioReturn').href = boardUrl;
   for(const [value,label] of Object.entries(compose.blendModes)) $('#studioBlendMode').add(new Option(label,value));
   $('#studioProject').textContent = project?.name || '';
 
@@ -269,20 +267,40 @@
     syncResults();
   }
 
+  let showAllResults=false;
+  $('#resultScope').onclick=()=>{showAllResults=!showAllResults;syncResults();};
+  async function promoteCandidate(jobId,candidate){
+    const outputId=candidate.id;
+    await pending;
+    if(doc.assets[outputId]) return;
+    doc=await store.change(current=>{flow.promoteOutput(current,jobId,outputId);});
+  }
   function syncResults() {
     const area = $('#studioResults');
-    // 精细渲染的源图是白模，产出也要留在这一页的结果区
+    // 兼容旧版以白模为源图的历史结果
     const allJobs=Object.values(doc?.jobs || {});
     const molds=new Set(allJobs.filter(job=>job.sourceId===assetId && job.prompt===MOLD_PROMPT)
       .flatMap(job=>(job.outputs||[]).map(out=>out.id)));
     const currentMold=doc?.assets?.[assetId]?.render?.mold?.assetId;
     if(currentMold) molds.add(currentMold);
-    const jobs = allJobs.filter(job =>
+    const sourceJobs = allJobs.filter(job =>
       (job.sourceId === assetId || molds.has(job.sourceId)) && job.kind!=='video' && !job.referenceOnly && job.outputs?.length
-    ).map(job=>({...job,outputs:job.outputs.filter(out=>!out.removedFromResults)})).filter(job=>job.outputs.length).sort((a,b) => (b.createdAt || 0) - (a.createdAt || 0));
-    const variants = Object.values(doc?.assets || {})
+    ).map(job=>({...job,outputs:job.outputs.filter(out=>!out.removedFromResults)})).filter(job=>job.outputs.length)
+      // 精细渲染成图置顶，其余按时间倒序；避免精修图被同批生成的三视图挤到下面
+      .sort((a,b) => (b.settings?.finalRender===true) - (a.settings?.finalRender===true) || (b.createdAt || 0) - (a.createdAt || 0));
+    const sourceVariants = Object.values(doc?.assets || {})
       .filter(item => item.variant?.of === assetId && !item.variant.removedFromResults)
       .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const sketchStage=document.body.dataset.module==='sketch';
+    const stageJobs=sourceJobs.filter(job=>sketchStage
+      ? !molds.has(job.sourceId)&&job.kind!=='view'&&job.prompt!==MOLD_PROMPT
+      : molds.has(job.sourceId)||job.kind==='view'||!flow.sketchKinds.includes(job.kind));
+    const filter=$('#resultScope');
+    filter.hidden=sourceJobs.length===stageJobs.length&&(sketchStage||!sourceVariants.length);
+    const all=showAllResults||!!pickedOutput()||filter.hidden;
+    filter.textContent=all?'当前阶段':'全部版本';
+    filter.disabled=!!pickedOutput();
+    const jobs=all?sourceJobs:stageJobs, variants=all||sketchStage?sourceVariants:[];
     area.replaceChildren();
     const jobCount = jobs.reduce((count,job) => count + job.outputs.length,0);
     $('#studioResultCount').textContent = jobCount + variants.length;
@@ -364,7 +382,8 @@
         ].filter(Boolean);
         if (metaParts.length) button.title = name + ' · ' + metaParts.join(' · ');
         if (output.blobId) button.append(thumb(output.blobId,''));
-        const badgeText = job.settings?.finalRender ? 'HD'
+        if (output.nearBlank) button.title = (button.title || name) + ' · 成图接近空白，建议换模型重跑';
+        const badgeText = output.nearBlank ? '近空白' : job.settings?.finalRender ? 'HD'
           : (output.width && output.height ? output.width + '×' + output.height : '');
         if (badgeText) button.append(element('em','candidate-badge',badgeText));
         button.append(element('span','',name));
@@ -382,18 +401,17 @@
           quickBar.append(curtainBtn);
         }
         const alreadyOnBoard=!!doc.assets[output.id];
-        const boardBtn=control('放到工作台 '+name,'link result-quick',async()=>{
+        const boardBtn=control('放到设计工作台 '+name,'link result-quick',async()=>{
           if (doc.assets[output.id]) return;
           boardBtn.disabled=true;
           try {
-            await pending;
-            doc=await store.change(current=>{ flow.promoteOutput(current,job.id,output.id); });
-            status($('#studioRunStatus'),'已放到工作台。返回工作台后可从这张图接下一轮操作。');
+            await promoteCandidate(job.id,output);
+            status($('#studioRunStatus'),'已放到设计工作台。返回设计工作台后可从这张图接下一轮操作。');
           } catch (error) {
             status($('#studioRunStatus'),error.message,true);
           } finally { syncResults(); }
         });
-        boardBtn.textContent=alreadyOnBoard?'已在台':'工作台';
+        boardBtn.textContent=alreadyOnBoard?'已加入':'加入工作台';
         boardBtn.disabled=alreadyOnBoard;
         const remove=control('删除 '+name,'link result-delete',()=>void removeOutput(job.id,output.id));
         remove.textContent='删除';
@@ -431,7 +449,7 @@
     const enlarged=['upscale','outpaint','studio'].includes(pickedKind)&&(toolOutput?.width!==asset()?.width||toolOutput?.height!==asset()?.height);
     $('#studioApplyResult').disabled=showInput||enlarged;
     $('#studioApplyResult').textContent=toolOutput?.transparent&&!enlarged?'应用透明图层':'添加到图层';
-    $('#studioApplyResult').title=enlarged?(pickedKind==='studio'?'呈现图尺寸与画布不同，请放到工作台，再在工作台上放大 2×':'放到工作台或导出可保留放大尺寸'):'';
+    $('#studioApplyResult').title=enlarged?(pickedKind==='studio'?'呈现图尺寸与画布不同，请放到设计工作台，再在设计工作台上放大 2×':'放到设计工作台或导出可保留放大尺寸'):'';
     if ($('#studioBannerApply')) {
       $('#studioBannerApply').disabled = showInput || enlarged;
       $('#studioBannerApply').textContent = toolOutput?.transparent && !enlarged ? '应用透明图层' : '采用到图层';
@@ -442,7 +460,7 @@
     }
     const onBoard = !!(pickedOutput() && doc.assets[pickedOutput().id]);
     $('#studioPromoteResult').disabled = showInput || onBoard;
-    $('#studioPromoteResult').textContent = onBoard ? '已在工作台' : '放到工作台';
+    $('#studioPromoteResult').textContent = onBoard ? '已在设计工作台' : '放到设计工作台';
     $('#studioRerun').disabled = !!running || !doc?.jobs?.[picked?.jobId]?.inputBlobId;
     $('#studioCandidate3d').disabled = showInput || !pickedOutput()?.blobId;
     void syncCurtainOverlay();
@@ -455,7 +473,7 @@
     getDoc: () => doc,
     getPicked: () => picked
   });
-  const openCompare = jobId => compareController.open(jobId);
+  const openCompare = (jobId,outputId) => compareController.open(jobId,outputId);
   const renderCompare = () => compareController.render();
   const compareChoice = () => compareController.choice();
 
@@ -579,8 +597,8 @@
       form:'拖动圆点或调整横轴与纵轴。离中心越远，变化越明显。',
       view:viewCount?'':'也可直接描述目标角度，例如右前方 30°。',
       cutout:'本机 ComfyUI · 需要 BiRefNet · 生成透明 PNG',
-      outpaint:'本机 ComfyUI · 仅生成新增区域，原图区域保留。扩图结果可作为新图放到工作台。',
-      upscale:'本机 ComfyUI · 长边最多 4096 像素，放到工作台或导出可保留尺寸。'
+      outpaint:'本机 ComfyUI · 仅生成新增区域，原图区域保留。扩图结果可作为新图放到设计工作台。',
+      upscale:'本机 ComfyUI · 长边最多 4096 像素，放到设计工作台或导出可保留尺寸。'
     };
     const billing=(isForm||isColor||isView||isExplore)&&settings.provider==='imageapi'?(viewCount||directionCount||quantity.value)+' 张，按次计费':'';
     const hint=$('#studioRunHint');
@@ -594,7 +612,7 @@
     if (toLineartBtn) toLineartBtn.disabled = !!running||lineartBusy;
     const multiviewBtn = $('#studioSketchMultiview');
     if (multiviewBtn) multiviewBtn.disabled = !!running||lineartBusy||moldRunning;
-    $('#studioHint').textContent = selectionValid() ? '选区已就绪' : toolHints[tool];
+    $('#studioHint').textContent = selectionValid() ? '选区已就绪' : document.body.dataset.module==='render'?'产品呈现':toolHints[tool];
     $('#studioStrengthValue').textContent = $('#studioStrength').value + '%';
     syncQuickDock();
     syncViewMode();
@@ -604,7 +622,7 @@
     const dock = $('#studioQuickDock');
     if (!dock) return;
     const isRender = document.body.dataset.module === 'render';
-    const hideDock = liveEnabled || !!pickedOutput() || orthoSheetOpen;
+    const hideDock = liveEnabled || !!pickedOutput() || orthoSheetOpen || (isRender && !$('#studioMoreTools').open);
     dock.hidden = hideDock;
     const selectTools = $('#quickSelectTools');
     if (selectTools) selectTools.hidden = !isRender;
@@ -615,9 +633,7 @@
     if (clearQuick) clearQuick.hidden = !selectionValid();
     const qp = $('#quickPrompt');
     if (qp && document.activeElement !== qp) {
-      const srcVal = isRender && !$('#studioMoreTools')?.open && $('#finalPrompt')?.value
-        ? $('#finalPrompt').value
-        : $('#studioPrompt').value;
+      const srcVal = $('#studioPrompt').value;
       if (qp.value !== srcVal) qp.value = srcVal;
     }
     const qStrengthField = $('#quickStrengthField'), qStrength = $('#quickStrength'), qStrengthVal = $('#quickStrengthValue');
@@ -639,9 +655,8 @@
     }
     const qRun = $('#quickGenerate');
     if (qRun) {
-      const useFinal = isRender && !$('#studioMoreTools')?.open && !!$('#finalRun');
-      qRun.textContent = running ? '生成中…' : (useFinal ? '精细渲染' : '生成');
-      qRun.disabled = useFinal ? $('#finalRun').disabled : $('#studioGenerate').disabled;
+      qRun.textContent=running?'生成中…':$('#studioGenerateLabel').textContent;
+      qRun.disabled=$('#studioGenerate').disabled;
     }
   }
 
@@ -651,12 +666,32 @@
     const mode = stage.dataset.live;
     const stacked = mode === 'split' && getComputedStyle(stage).gridTemplateColumns.trim().split(/\s+/).length === 1;
     const columns = mode === 'split' && !stacked ? 2 : 1, rows = stacked ? 2 : 1;
-    const inset = mode ? 24 : Math.min(48,stage.clientWidth * .1);
     const bar = $('#studioLiveBar');
-    const top = mode && bar && !bar.hidden ? bar.offsetHeight + 10 : 0, caption = mode === 'split' ? 24 : 0;
-    const width = Math.max(1,(stage.clientWidth - inset - (columns - 1) * 12) / columns);
-    const height = Math.max(1,(stage.clientHeight - inset - top - (rows - 1) * 10) / rows - caption);
-    const scale = Math.min(width / current.width,height / current.height);
+    const dock = $('#studioQuickDock');
+    const banner = $('#studioPreviewBanner');
+    if (mode) {
+      stage.style.paddingTop = '';
+      stage.style.paddingBottom = '';
+      const inset = 24;
+      const top = bar && !bar.hidden ? bar.offsetHeight + 10 : 0, caption = mode === 'split' ? 24 : 0;
+      const width = Math.max(1,(stage.clientWidth - inset - (columns - 1) * 12) / columns);
+      const height = Math.max(1,(stage.clientHeight - inset - top - (rows - 1) * 10) / rows - caption);
+      const scale = Math.min(width / current.width,height / current.height);
+      const w = Math.floor(current.width * scale) + 'px', h = Math.floor(current.height * scale) + 'px';
+      $('#studioCanvasBox').style.width = w;
+      $('#studioCanvasBox').style.height = h;
+      $('#studioLiveFrame').style.width = w;
+      $('#studioLiveFrame').style.height = h;
+      return;
+    }
+    const safeTop = banner && !banner.hidden ? banner.offsetHeight + 18 : 10;
+    const safeBottom = dock && !dock.hidden ? dock.offsetHeight + 20 : 10;
+    const insetX = Math.max(10, Math.min(20, stage.clientWidth * 0.018));
+    stage.style.paddingTop = safeTop + 'px';
+    stage.style.paddingBottom = safeBottom + 'px';
+    const width = Math.max(1, stage.clientWidth - insetX * 2);
+    const height = Math.max(1, stage.clientHeight - safeTop - safeBottom);
+    const scale = Math.min(width / current.width, height / current.height);
     const w = Math.floor(current.width * scale) + 'px', h = Math.floor(current.height * scale) + 'px';
     $('#studioCanvasBox').style.width = w;
     $('#studioCanvasBox').style.height = h;
@@ -751,9 +786,15 @@
       }
       ctx.restore();
     }
-    drawBrushCursor(ctx, width, height, scale);
+    if (document.body.dataset.module !== 'render') drawBrushCursor(ctx, width, height, scale);
   }
 
+  function displayedAsset(current){
+    const render=document.body.dataset.module==='render'&&current.render;
+    const display=[render?.final,render?.mold].find(item=>item&&doc.assets[item.assetId]&&
+      !Object.values(doc.jobs).some(job=>job.outputs?.some(out=>out.id===item.assetId&&out.removedFromResults)));
+    return display?doc.assets[display.assetId]:current;
+  }
   async function renderCanvas() {
     const current = asset();
     if (!current) return;
@@ -767,7 +808,12 @@
       if (candidate) {
         const showingSourceBase = showInput || candidateCurtain;
         transparent=showingSourceBase?transparent:!!candidate.transparent;
-        const blobId = showingSourceBase ? doc.jobs[picked.jobId].inputBlobId : candidate.blobId;
+        let blobId = showingSourceBase ? doc.jobs[picked.jobId].inputBlobId : candidate.blobId;
+        if (candidateCurtain && !showInput && document.body.dataset.module === 'render') {
+          const origRefId = current.draft?.reference?.blobId
+            || (current.layers || []).find(l => l.visible !== false && l.kind === 'image' && !l.lineart && !l.underlay && l.blobId)?.blobId;
+          if (origRefId) blobId = origRefId;
+        }
         const blob = await store.getBlob(blobId);
         if (!blob) throw new Error('未找到候选的图像。');
         const bitmap = await createImageBitmap(blob);
@@ -778,13 +824,13 @@
         ctx.drawImage(bitmap,(frame.width - width) / 2,(frame.height - height) / 2,width,height);
         bitmap.close();
       } else {
-        const render=document.body.dataset.module==='render' && current.render;
-        const display=[render?.final,render?.mold].find(item=>item && doc.assets[item.assetId] &&
-          !Object.values(doc.jobs).some(job=>job.outputs?.some(out=>out.id===item.assetId && out.removedFromResults)));
         const includeDraft = document.body.dataset.module !== 'sketch';
-        await compose.draw(display?doc.assets[display.assetId]:current,store,frame,{includeDraft});
+        await compose.draw(displayedAsset(current),store,frame,{includeDraft});
       }
       if (token !== displayToken) return;
+      if(document.body.dataset.module==='render'){
+        $('#studioHint').textContent=candidateCurtain?'对比中 · 导出右侧候选':showInput&&candidate?'生成源图':candidate?.name||displayedAsset(current).name;
+      }
       $('#studioCanvasBox').dataset.transparent=String(transparent);
       if (canvas.width !== frame.width || canvas.height !== frame.height) {
         canvas.width = overlay.width = frame.width;
@@ -803,11 +849,10 @@
   function refresh() {
     const current = asset();
     if (!current) {
-      loadError(new Error('这张图已经从工作台移除。'));
+      loadError(new Error('这张图已经从设计工作台移除。'));
       return;
     }
     $('#studioAsset').textContent = current.name;
-    document.title = current.name + (project?.name ? ' · ' + project.name : '') + ' · 物映';
     $('#studioDimensions').textContent = current.width + ' × ' + current.height;
     explore = readExplore();
     syncLayers();
@@ -821,7 +866,7 @@
 
   // 实时辅助：并排视图、拉帘对比视图或画布叠加视图。
   // 画布始终显示草图本身，实时结果只在旁边、拉帘右侧或叠加层出现，不会覆盖正在画的笔触。
-  let liveEnabled=false, liveBlob=null, liveUrl='', liveView='split', liveSeed=0, liveStarted=0, liveFrameAt=0, liveMoveAt=0, liveMovePoint=null, livePromptTimer;
+  let liveEnabled=false, liveBlob=null, liveUrl='', liveView='split', liveSeed=null, liveStarted=0, liveFrameAt=0, liveMoveAt=0, liveMovePoint=null, livePromptTimer;
   let liveTier='balanced', livePaused=false, hdBusy=null, liveFrames=[], liveViewIndex=0, historyButtons=[];
   let candidateCurtain=false, curtainSplit=50, curtainCandidateUrl='', curtainCandidateBlobId='', curtainDragging=false;
   let contourGuideEnabled=false, contourOverlayUrl='', contourOverlayKey='', contourPreviewBlob=null, contourPreviewUrl='', contourPreviewKey='', contourReqToken=0;
@@ -958,28 +1003,18 @@
   }
   function liveInputSignature(snapshot){
     const model=flow.modelPrefs();
-    const layersSig=(snapshot?.layers||[]).map(l=>{
-      if(l.visible===false) return 'H';
-      if(l.kind==='image') return 'I:'+l.blobId+':'+(l.opacity??1)+':'+(l.blendMode||'');
-      const strokes=l.strokes||[];
-      let totalPts=0;
-      for(const s of strokes) totalPts+=s?.points?.length||0;
-      const last=strokes.at(-1);
-      const pts=last?.points||[];
-      const ptCode=p=>p?Math.round((p.x||0)*500)+','+Math.round((p.y||0)*500):'';
-      const tail=pts.length
-        ? [pts.length,ptCode(pts[0]),ptCode(pts[pts.length>>1]),ptCode(pts.at(-1)),last.erase?1:0,last.color||'',Math.round(Number(last.size)||0)].join(':')
-        : '0';
-      return 'K:'+strokes.length+':'+totalPts+':'+tail+':'+(l.opacity??1)+':'+(l.blendMode||'');
-    }).join('|');
+    const layersSig=stageBook.layersSig(snapshot?.layers);
     const brief=flowBrief();
+    const inRender=document.body.dataset.module==='render';
+    const moldBlobId=inRender?(renderState().mold?.blobId||''):'';
     return [
-      layersSig,
+      snapshot?.width,snapshot?.height,snapshot?.transparent,snapshot?.draft?.reference?.blobId,layersSig,
+      inRender?'render':'sketch', moldBlobId,
       explore.tier, explore.style, JSON.stringify(explore.tendency),
       liveTier, liveSeed, contourGuideEnabled?1:0,
-      model.checkpoint||'', model.controlnet||'',
+      model.endpoint||'', model.checkpoint||'', model.controlnet||'',
       $('#studioLiveStrength').value,
-      ($('#studioLivePrompt')?.value || $('#studioPrompt').value || '').trim(),
+      ($('#studioLivePrompt')?.value || (inRender ? $('#finalPrompt')?.value : '') || $('#studioPrompt').value || '').trim(),
       brief.category||'', brief.text||'',
       asset()?.theme?.text||'', asset()?.theme?.custom||''
     ].join('§');
@@ -1010,7 +1045,7 @@
       host.hidden = false;
       return;
     }
-    if (beforeTag) beforeTag.textContent = '源图';
+    if (beforeTag) beforeTag.textContent = document.body.dataset.module === 'render' ? '产品原图' : '源图';
     if (afterTag) afterTag.textContent = cand.name || '渲染结果';
     if (curtainCandidateBlobId !== cand.blobId || !curtainCandidateUrl) {
       const blob = await store.getBlob(cand.blobId).catch(() => null);
@@ -1023,8 +1058,16 @@
     host.hidden = false;
   }
   function syncLiveLayout() {
+    $('#sketchGuide').hidden=liveEnabled||!sketchStage();
     const on=liveEnabled&&!pickedOutput();
     stage.dataset.live=on?liveView:'';
+    const rToggle=$('#renderLiveToggle');
+    if(rToggle){
+      rToggle.setAttribute('aria-pressed',String(on));
+      rToggle.textContent=on?'关闭实时':'实时预览';
+    }
+    const rAssist=$('#renderLiveAssist');
+    if(rAssist) rAssist.hidden=!on||document.body.dataset.module!=='render';
     $('#studioLivePane').hidden=!on||liveView!=='split';
     $('#studioLiveBar').hidden=!on;
     $('#studioLiveBlendField').hidden=liveView!=='blend';
@@ -1035,7 +1078,8 @@
     $('#studioLive3d').disabled=!liveBlob;
     $('#studioLiveTrace').disabled=!liveBlob;
     if($('#studioLiveToRefine')) $('#studioLiveToRefine').disabled=!liveBlob;
-    $('#studioLiveHD').disabled=!liveBlob||!!hdBusy;
+    $('#studioLiveHD').disabled=!liveBlob||!!hdBusy||liveStatus==='running'||liveStatus==='waiting';
+    $('#liveInfo').disabled=!!hdBusy;
     syncThemeButton();
     renderTendencyGroups();
     syncExploreUI();
@@ -1043,6 +1087,7 @@
     void syncCurtainOverlay();
     fitCanvas();
   }
+  const frameRecipes=new WeakMap();
   function showFrame(index) {
     const frame=liveFrames[index];
     if(!frame)return;
@@ -1196,7 +1241,7 @@
     const operation = pending.then(async () => {
       doc = await store.change(document => {
         const current = document.assets[assetId];
-        if (!current) throw new Error('这张图已经从工作台移除。');
+        if (!current) throw new Error('这张图已经从设计工作台移除。');
         const tier = window.WuyingWorkspaceRender.exploreTier(explore.tier).id;
         const styleMode = window.WuyingWorkspaceRender.normalizeExploreStyle(explore.style);
         const tendency = window.WuyingWorkspaceRender.tendencySelection(explore.tendency);
@@ -1319,8 +1364,9 @@
         const qwenPrompt = isQwen && base.qwenContext
           ? window.WuyingWorkspaceRender.buildQwenLivePrompt({ ...base.qwenContext, extra: angle.zh })
           : undefined;
+        let recipe;
         const blob = await window.WuyingWorkspaceRender.generate({
-          ...base.options,
+          ...base.options,onRecipe:value=>{recipe=value;},
           prompt: isFlux2Klein ? base.options.prompt : [base.options.prompt, angle.en].filter(Boolean).join(' '),
           ...(isFlux2Klein ? { candidateExtra: angle.en } : {}),
           ...(qwenPrompt ? { qwenPrompt } : {}),
@@ -1335,6 +1381,7 @@
         if (token !== candidateToken) return;
         frame.busy = false;
         frame.blob = blob;
+        if(recipe)frameRecipes.set(blob,{...recipe,signature:base.inputSignature});
         frame.url = URL.createObjectURL(blob);
       } catch (error) {
         if (token !== candidateToken) return;
@@ -1381,7 +1428,7 @@
     else saved(doneLabel, 'saved');
   }
   window.addEventListener('beforeunload', event => {
-    if (!hasActiveWork()) return;
+    if (finalLeaveApproved || (!hasActiveWork() && !finalController && $('#studioSaved').dataset.state!=='error')) return;
     event.preventDefault();
     event.returnValue = '';
   });
@@ -1472,28 +1519,47 @@
       return qwenCheckpoint.test(cp)||flux2KleinCheckpoint.test(cp);
     },
     render:async(current,signal)=>{
-      const model=flow.modelPrefs();
+      const model=flow.resolveLiveModelPrefs?await flow.resolveLiveModelPrefs(flow.modelPrefs(),signal):flow.modelPrefs();
+      signal?.throwIfAborted();
+      const inputSignature=liveInputSignature(current);
       const renderApi=window.WuyingWorkspaceRender;
       const exploreSel=exploreOption();
       const isQwen=qwenCheckpoint.test(model.checkpoint||'');
       const isFlux2Klein=flux2KleinCheckpoint.test(model.checkpoint||'');
       const { category, text } = flowBrief();
       const briefText = [category, text].filter(Boolean).join(' · ');
-      const inlinePrompt = String($('#studioLivePrompt')?.value || $('#studioPrompt').value || '').trim();
+      const inRenderStage=document.body.dataset.module==='render';
+      const inlinePrompt = String($('#studioLivePrompt')?.value || (inRenderStage ? $('#finalPrompt')?.value : '') || $('#studioPrompt').value || '').trim();
       const rawTheme = [String(asset()?.theme?.text || '').trim(), inlinePrompt].filter(Boolean).join('，');
       const liveStatusCb = msg => {
         if (signal.aborted || typeof msg !== 'string' || !msg.trim()) return;
-        if (liveEnabled && !livePaused) $('#studioLiveState').textContent = msg;
+        if (liveEnabled && !livePaused) $('#studioLiveState').textContent = (model.route==='cloud'?'云端 · ':'') + msg;
       };
       const liveProgressCb = (step, total) => {
         if (signal.aborted || !liveEnabled || livePaused) return;
         setLiveStepProgress(step, total);
       };
-      const liveMaxDim = liveTier === 'speed' ? 640 : liveTier === 'quality' ? 960 : 768;
-      // 上传图片且开启「轮廓线条引导」：直接使用缓存的稳定轮廓线条并与隔离手绘图层合成，跳过冗余整画布编码降延迟
+      const lossless=liveTier==='quality';
+      const liveMaxDim=isQwen?renderApi.qwenLiveConfig(liveTier).resolution:
+        liveTier==='speed'?512:lossless?896:640;
+      // 产品呈现阶段开启实时辅助预览时，直接使用当前 3D 白模机位图作为源图，支持写提示词实时看材质与光影。
       let source=null, contourExtracted=false;
       const imgLayers=visibleImageLayersOf(current);
-      if(exploreSel&&contourGuideEnabled&&imgLayers.length){
+      if(inRenderStage&&renderState().mold?.blobId){
+        const mb=await store.getBlob(renderState().mold.blobId).catch(()=>null);
+        signal.throwIfAborted();
+        if(mb&&typeof createImageBitmap==='function'&&typeof OffscreenCanvas==='function'){
+          const bmp=await createImageBitmap(mb);
+          const s=Math.min(1,liveMaxDim/Math.max(1,bmp.width,bmp.height));
+          const rw=Math.max(64,Math.round(bmp.width*s)),rh=Math.max(64,Math.round(bmp.height*s));
+          const c=new OffscreenCanvas(rw,rh),cx=c.getContext('2d');
+          cx.fillStyle='#e8e9ec';cx.fillRect(0,0,rw,rh);cx.drawImage(bmp,0,0,rw,rh);bmp.close();
+          source=await c.convertToBlob({type:'image/png'});
+        }else if(mb){
+          source=mb;
+        }
+      }
+      if(!source&&exploreSel&&contourGuideEnabled&&imgLayers.length){
         const guide=await syncContourGuide(current);
         signal.throwIfAborted();
         if(guide?.previewBlob){
@@ -1502,25 +1568,28 @@
         }
       }
       // 先尝试几何合理化：成功时直接产出缩放到目标尺寸的 WebP，跳过一次无用的整画布合成与编码。
-      const rationalized = exploreSel && !contourExtracted
+      const preserveInk = !inRenderStage && exploreSel?.style === "studio" && !isQwen && !isFlux2Klein;
+      let rationalized = !inRenderStage && exploreSel && !contourExtracted
         ? await renderApi.rationalizeSource(current, {
             brief: briefText, theme: rawTheme, tier: exploreSel.tier, target: isQwen ? 'qwen' : 'sd',
-            fast: true, maxDim: liveMaxDim, signal
+            fast: !lossless, maxDim: liveMaxDim, signal
           })
         : null;
       signal.throwIfAborted();
+      // 影棚模式只规整可信的圆形部件，避免将梯形或折线拟合成椭圆。
+      if(preserveInk && (!rationalized?.shapes?.some(shape=>shape.kind==='circle') || rationalized.stats.ellipses)) rationalized=null;
       if(!source && !rationalized?.blob){
         source=compose.toFastBlob
-          ? await compose.toFastBlob(current,store,{maxDim:liveMaxDim})
+          ? await compose.toFastBlob(current,store,{maxDim:liveMaxDim,format:lossless&&!imgLayers.length?'png':undefined,quality:lossless?0.94:liveTier==='balanced'?0.90:0.84})
           : await compose.toPng(current,store);
       }
       signal.throwIfAborted();
       const hasImage = imgLayers.length > 0 && !contourExtracted;
       const hasInk = (current.layers || []).some(l => l.visible !== false && (l.opacity ?? 1) > 0 && l.kind === 'ink' && l.strokes?.length > 0);
       liveBadge = rationalized?.badge || (contourExtracted ? '稳定轮廓引导' : hasImage && hasInk ? '原图+手绘融合' : '');
-      const themeHint=translateDesignHint(rawTheme);
-      const userHintText = [themeHint, inlinePrompt && !themeHint ? inlinePrompt : ''].filter(Boolean).join(' ');
-      const prompt=exploreSel?[briefDirective(),rationalized?.summaryEn||'',userHintText?'Design detail: '+userHintText+'.':''].filter(Boolean).join(' '):[
+      const themeHint=translateDesignHint([inlinePrompt,asset()?.theme?.text].filter(Boolean).join('，'));
+      const userHintText = themeHint || inlinePrompt;
+      const prompt=exploreSel?[userHintText,briefDirective(),preserveInk?'':rationalized?.summaryEn||''].filter(Boolean).join(' '):[
         inlinePrompt||'Industrial design concept preview.',
         renderApi.themeDirective(asset()?.theme),
         briefDirective(),
@@ -1541,7 +1610,7 @@
           ? rationalized.blob
           : (qwenContext && !hasImage ? await renderApi.prepareQwenSketch(source, qwenContext.tier, signal) : source);
         signal.throwIfAborted();
-        lastLiveRequest={seed:liveSeed,source:preparedSource,qwenContext,options:{
+        lastLiveRequest={seed:liveSeed,source:preparedSource,qwenContext,inputSignature,options:{
           kind:'render',provider:'comfy',preview:true,live:true,liveTier,source:preparedSource,
           preRationalized:!!rationalized?.blob,hasImage,hasInk,
           endpoint:model.endpoint,checkpoint:model.checkpoint,controlnet:model.controlnet,
@@ -1586,7 +1655,7 @@
         prompt,
         ...(exploreSel?{explore:exploreSel}:{})
       };
-      lastLiveRequest={seed:liveSeed,source:sdSource,options};
+      lastLiveRequest={seed:liveSeed,source:sdSource,options,inputSignature};
       // P9 笔画附近局部稳定重绘：忠实/贴线高保真档且新增笔触面积 < 45% 时，只重绘脏区并保留未改动区域像素
       const sameStable = !!(lastStableLive?.blob
         && lastStableLive.seed === liveSeed
@@ -1595,7 +1664,7 @@
         && lastStableLive.checkpoint === model.checkpoint
         && lastStableLive.liveTier === liveTier);
       // P9 笔画附近局部稳定重绘：仅在 100% 忠实档且局部微调笔触面积 <= 25% 时启用，避免大面积绘制或推敲/贴线阶段因局部裁切破坏整图光影一致性
-      const localPlan = !isFlux2Klein && exploreSel && exploreSel.tier === 'strict' && sameStable && lastDrawnStroke && renderApi.planSketchLocalStability
+      const localPlan = !preserveInk && !isFlux2Klein && exploreSel && exploreSel.tier === 'strict' && sameStable && lastDrawnStroke && renderApi.planSketchLocalStability
         ? renderApi.planSketchLocalStability(lastStableLive.blob, lastDrawnStroke, { width: current.width, height: current.height }, { tier: exploreSel.tier, maxAreaRatio: .25 })
         : null;
       if (localPlan?.useLocal && renderApi.renderSketchLocalLive) {
@@ -1628,10 +1697,13 @@
           if (signal.aborted) throw err;
         }
       }
+      let recipe;
       const blob = await renderApi.generate({...options,
+        onRecipe:value=>{recipe=value;},
         onStatus: liveStatusCb,
         onProgress: liveProgressCb,
         onPreview: liveView==='split'?blob=>showSamplingFrame(blob,signal):undefined});
+      if(recipe)frameRecipes.set(blob,{...recipe,signature:inputSignature});
       lastDrawnStroke = null;
       lastStableLive = { blob, seed: liveSeed, tier: exploreSel?.tier || '', style: exploreSel?.style || '', checkpoint: model.checkpoint, liveTier };
       return blob;
@@ -1665,7 +1737,7 @@
     const operation = pending.then(async () => {
       doc = await store.change(document => {
         const current = document.assets[assetId];
-        if (!current) throw new Error('这张图已经从工作台移除。');
+        if (!current) throw new Error('这张图已经从设计工作台移除。');
         if (text || custom) current.theme = { text, custom };
         else delete current.theme;
         current.updatedAt = Date.now();
@@ -1726,27 +1798,7 @@
     const projBrief=window.WuyingProjects?.get(projectId)?.flowBrief||project?.flowBrief;
     return projBrief&&typeof projBrief==='object'?projBrief:{};
   }
-  const designDict = [
-    ['台灯','desk lamp'],['落地灯','floor lamp'],['吊灯','pendant lamp'],['灯具','lighting lamp'],['灯','lamp'],
-    ['家电','home appliance'],['文具','stationery'],['数码','consumer electronics'],['家具','furniture'],['厨具','kitchenware'],['出行','mobility vehicle'],
-    ['耳机','headphones'],['音箱','speaker'],['蓝牙音箱','bluetooth speaker'],['水杯','mug'],['保温杯','thermos bottle'],['杯子','cup'],
-    ['手表','wristwatch'],['闹钟','alarm clock'],['钟表','clock'],['椅子','chair'],['沙发','sofa'],['桌子','desk'],
-    ['咖啡机','coffee maker'],['水壶','electric kettle'],['吹风机','hair dryer'],['风扇','fan'],['加湿器','humidifier'],['净化器','air purifier'],
-    ['鼠标','computer mouse'],['键盘','keyboard'],['相机','camera'],['手机','smartphone'],['充电宝','power bank'],['手柄','game controller'],
-    ['花瓶','vase'],['笔筒','pen holder'],['笔','pen'],['书包','backpack'],['背包','backpack'],['鞋','sneaker'],
-    ['极简','minimalist'],['圆润','rounded'],['圆角','rounded corners'],['方正','boxy geometric'],['紧凑','compact'],
-    ['复古','retro'],['科技','futuristic'],['便携','portable'],['折叠','foldable'],['流线','streamlined'],['亲和','friendly']
-  ];
-  function translateDesignHint(raw) {
-    const text = String(raw || '').trim();
-    if (!text) return '';
-    const hits = [];
-    for (const [zh, en] of designDict) {
-      if (text.includes(zh) && !hits.includes(en)) hits.push(en);
-    }
-    const ascii = text.replace(/[^\x20-\x7e]+/g, ' ').trim();
-    return [...hits, ascii].filter(Boolean).join(', ') || text;
-  }
+  const translateDesignHint = window.WuyingWorkspaceRender.translateDesignHint;
   function briefDirectiveRaw(){
     const {category,text}=flowBrief();
     const parts=[];
@@ -1771,13 +1823,30 @@
     const preset=flow.viewPresets[mapped.view];
     return preset?'Target camera angle: '+preset.prompt+'. Camera azimuth '+Math.round(mapped.azimuth)+' degrees, elevation '+Math.round(mapped.elevation)+' degrees. Preserve subject proportions.':'';
   }
+  function guideText(id,step){
+    const box=$(id);
+    box.querySelector('strong').textContent=step[0];
+    box.querySelector('p').textContent=step[1];
+    const button=box.querySelector('button');
+    if(button)button.textContent=step[2];
+  }
+  function changedSketch(a){
+    const sig=a?.flow?.stages?.sketch?.snapshot?.layersSig;
+    return !!(a?.draft&&sig&&!a.draft.reference?.fromLive&&!stageBook.sigMatches(a.layers,sig));
+  }
+  $('#sketchGuide button').onclick=async event=>{
+    if(!liveHasContent(asset())&&!asset()?.draft?.parts?.length){$('#studioImportLayer').click();return}
+    const button=event.currentTarget;
+    button.disabled=true;
+    try{await toRefine(true)}finally{button.disabled=false}
+  };
   function syncFlowRail(){
     const stage=stageBook.normalizeStage(flowState().stage);
-    // 三视图不再是独立阶段，归到产品渲染下；轨道高亮与过期标记都落到「产品渲染」。
+    // 三视图不再是独立阶段，归到产品呈现下；轨道高亮与过期标记都落到「产品呈现」。
     const activeStage=stage==='ortho'?'render':stage;
     for(const step of document.querySelectorAll('#studioFlowRail .flow-step')){
       step.classList.toggle('is-active',step.dataset.stage===activeStage);
-      step.setAttribute('aria-current',step.dataset.stage===activeStage?'step':'false');
+      step.setAttribute('aria-current',step.dataset.stage===activeStage?'page':'false');
       // 过期标记：上游改过之后，该阶段的旧结果可能不再成立
       const stale=stageBook.staleOf(flowState(),step.dataset.stage)||(step.dataset.stage==='render'&&stageBook.staleOf(flowState(),'ortho'));
       step.classList.toggle('is-stale',stale);
@@ -1786,28 +1855,40 @@
     }
     const brief=flowBrief(), briefText=[brief.category,brief.text].filter(Boolean).join(' · ');
     const tag=$('#studioFlowBrief');
-    tag.textContent=briefText?'产品方向：'+briefText+'（点击修改）':'设置产品方向';
+    tag.textContent=briefText?'产品方向：'+briefText:'设置产品方向';
+    tag.title=briefText||'设置产品类别与方向';
     // 产品方向全程可见：草图阶段用来定方向，渲染阶段作为出图依据（精修会读同一份 brief）
     document.body.dataset.module=activeStage;
+    document.title=asset().name+' · '+project.name+' · '+(activeStage==='render'?'产品呈现':'草图探索')+' · 物映';
     $('#conceptPanel').hidden=activeStage!=='sketch';
-    $('#operationHeading').textContent=activeStage==='sketch'?'草图造型':'产品渲染';
+    $('#operationHeading').textContent=activeStage==='sketch'?'设计意图':'产品呈现';
     const moreSummary=$('#studioMoreSummary');
     if(moreSummary) moreSummary.textContent=activeStage==='sketch'?'更多工具 · 改图 / 扩图 / 方案发散':'更多工具 · 高品质呈现 / 情境渲染 / 放大';
-    if(activeStage==='render' && liveEnabled) setLive(false);
+    const liveEmpty=$('#studioLiveEmpty');
+    if(liveEmpty) liveEmpty.textContent=activeStage==='render'?'拖动机位或输入材质提示词，右侧实时生成效果图预览':'在左侧落笔绘制，右侧实时推演工业造型与光影';
+    if(activeStage==='render'&&liveEnabled){
+      const rToggle=$('#renderLiveToggle');
+      if(rToggle){rToggle.setAttribute('aria-pressed','true');rToggle.textContent='关闭实时';}
+    }
+    const rAssist=$('#renderLiveAssist');
+    if(rAssist) rAssist.hidden=!(liveEnabled&&!pickedOutput()&&activeStage==='render');
     const directionGroup=$('#directionGroup');
-    directionGroup.hidden=false;
+    directionGroup.hidden=activeStage==='render';
+    if($('#orthoAdvanced')) $('#orthoAdvanced').hidden=activeStage==='sketch';
+    $('#sketchGuide').hidden=stage!=='sketch'||liveEnabled;
+    if(stage==='sketch')guideText('#sketchGuide',stageBook.nextStep('sketch',{
+      art:liveHasContent(asset()),draft:!!asset().draft?.parts?.length,changed:changedSketch(asset())
+    }));
     $('#sketchQuick').hidden=stage!=='sketch';
     const finalPromptEl=$('#finalPrompt');
     if(finalPromptEl&&!finalPromptEl.value.trim()){
-      finalPromptEl.placeholder=briefText
-        ?'已关联产品方向「'+briefText+'」，可补充材质、配色与光照要求'
-        :'例如：哑光白陶瓷机身，拉丝铝环，柔和影棚光';
+      finalPromptEl.placeholder='描述材质、配色与光照，留空沿用草图主题';
     }
     if(stage==='ortho'||stage==='render') $('#studioKind').value='view';
     if(stage!=='sketch') $('#studioFidelityField').hidden=true;
     syncViewMode(stage);
   }
-  // 展示方式：三视图与自由视角共用「产品渲染」阶段，只切换预设角度与角度球。
+  // 展示方式：三视图与自由视角共用「产品呈现」阶段，只切换预设角度与角度球。
   function syncViewMode(stage=stageBook.normalizeStage(flowState().stage)){
     const ortho=stage==='ortho', free=!ortho, manualView=$('#studioKind').value==='view';
     for(const button of document.querySelectorAll('[data-view-mode]')){
@@ -1818,12 +1899,13 @@
     $('#orthoQuick').hidden=!ortho;
     // 渲染模块把「3D 角度 + 两步流程」固定在右侧顶部，只在渲染阶段出现，不干扰草图阶段
     const renderStage=stage==='render'||stage==='ortho';
+    $('#renderActions').hidden=!renderStage;
     $('#angleGroup').hidden=!renderStage;
     $('#renderFlow').hidden=!renderStage;
     if(!ortho&&orthoSheetOpen) setOrthoSheetOpen(false);
     $('#studioAngleBox').hidden=false;
     if(ortho&&!angles.read().length) angles.write(['front','left','top']);
-    if(renderStage){initAngleSphere();syncRenderSteps();}
+    if(renderStage){initAngleSphere();syncRenderSteps();scheduleClay();}
     if(ortho) syncOrthoPanel();
   }
   async function setFlowStage(stage){
@@ -1832,10 +1914,10 @@
     let enteredStale=false;
     doc=await store.change(current=>{
       const target=current.assets[assetId];
-      if(!target) throw new Error('这张图已经从工作台移除。');
+      if(!target) throw new Error('这张图已经从设计工作台移除。');
       const next={...(target.flow||{}),stage};
       next.stages={...(target.flow?.stages||{})};
-      // 在 capture 清除过期标记之前先记录是否带着过期标记进入（产品渲染含三视图 ortho）
+      // 在 capture 清除过期标记之前先记录是否带着过期标记进入（产品呈现含三视图 ortho）
       enteredStale=stageBook.staleOf(next,stage)||(stage==='render'&&stageBook.staleOf(next,'ortho'));
       // 冻结快照：进入三视图时冻结微调结构修订号；进入渲染时冻结三视图画布
       if(stage==='ortho'&&target.draft?.revision){
@@ -1854,10 +1936,11 @@
       sp.set('stage',stage);
       history.replaceState(null,'',location.pathname+'?'+sp.toString());
     }
+    showAllResults=false;
     picked=null;syncResults();void renderCanvas();
     if(enteredStale) status($('#studioRunStatus'),'上游已修改：这一阶段的旧结果可能过期，可重新生成，也可以先沿用旧结果。');
   }
-  // 把当前选中的实时造型图直接送入「精细微调」，并自动提取/优化轮廓线与平滑曲线。
+  // 把当前选中的实时造型图直接送入「造型推敲」，并自动提取/优化轮廓线与平滑曲线。
   async function liveToRefine(){
     if(!liveBlob||gesture||saving) return;
     const button=$('#studioLiveToRefine');
@@ -1865,12 +1948,12 @@
     try{
       await pending;
       const current=asset();
-      if(!current) throw new Error('这张图已经从工作台移除。');
+      if(!current) throw new Error('这张图已经从设计工作台移除。');
       const blob=liveBlob;
       const blobId=crypto.randomUUID();
       doc=await store.change(doc2=>{
         const target=doc2.assets[assetId];
-        if(!target) throw new Error('这张图已经从工作台移除。');
+        if(!target) throw new Error('这张图已经从设计工作台移除。');
         target.layers ||= [];
         // 把选中的实时造型图保存为独立顶层图像（替换旧的实时造型参考层），方便后续渲染阶段直接基于图或造型出图
         const existingIdx=target.layers.findIndex(l=>l.kind==='image'&&l.fromLive);
@@ -1898,7 +1981,7 @@
       if(button) button.disabled=!liveBlob;
     }
   }
-  // 查找最顶层可见的「一键转线稿」图层，进入精细微调时优先直接使用干净结构线稿（不混入底下原图灰影）
+  // 查找最顶层可见的「一键转线稿」图层，进入造型推敲时优先直接使用干净结构线稿（不混入底下原图灰影）
   function latestVisibleLineartLayer(current){
     const list=current?.layers||[];
     for(let i=list.length-1;i>=0;i--){
@@ -1918,10 +2001,10 @@
       const lineOnly={...current,layers:[{...found.layer,opacity:1,blendMode:'source-over'},...extraInk]};
       return {blob:await compose.toPng(lineOnly,store,{includeDraft:false}),fromLineart:true,sourceBlobId:found.layer.blobId};
     }
-    return {blob:await compose.toPng(current,store),fromLineart:false,sourceBlobId:''};
+    return {blob:await compose.toPng(current,store,{includeDraft:false}),fromLineart:false,sourceBlobId:''};
   }
-  // 草图造型 → 精细微调：优先把「一键转线稿」生成的干净结构线稿存为部件草稿底图，优化后续轮廓识别与部件拆分。
-  async function toRefine(){
+  // 草图探索 → 造型推敲：优先把「一键转线稿」生成的干净结构线稿存为部件草稿底图，优化后续轮廓识别与部件拆分。
+  async function toRefine(refresh=false){
     if(liveEnabled&&liveBlob){ await liveToRefine(); return; }
     running?.abort();
     const button=$('#studioFlowRail [data-stage="refine"]');
@@ -1929,16 +2012,26 @@
     try{
       await pending;
       const current=asset();
-      if(!current) throw new Error('这张图已经从工作台移除。');
+      if(!current) throw new Error('这张图已经从设计工作台移除。');
       const lineInfo=latestVisibleLineartLayer(current);
       const needsLineartSync=!!(current.draft&&lineInfo&&current.draft.reference?.sourceBlobId!==lineInfo.layer.blobId&&current.draft.reference?.blobId!==lineInfo.layer.blobId);
-      if(current.draft&&!needsLineartSync){ location.assign('shape-studio.html'+location.search); return; }
+      const missingReference=!current.draft?.reference?.blobId&&!current.draft?.parts?.length;
+      const needsArtwork=liveHasContent(current)&&(missingReference||
+        (refresh||stageBook.staleOf(current.flow,'refine'))&&changedSketch(current));
+      if(current.draft&&!needsLineartSync&&!needsArtwork){
+        const params=new URLSearchParams(location.search);
+        if(!current.draft.parts.length&&current.draft.reference) params.set('autovectorize','1');
+        location.assign('shape-studio.html?'+params.toString());
+        return;
+      }
       if(!liveHasContent(current)) throw new Error('画布还是空的，先画一个造型再进入微调。');
+      const revision=current.draft?.revision,signature=stageBook.layersSig(current.layers);
       const built=await buildRefineReferenceBlob(current);
       const blobId=crypto.randomUUID();
       doc=await store.change(doc2=>{
         const target=doc2.assets[assetId];
-        if(!target) throw new Error('这张图已经从工作台移除。');
+        if(!target) throw new Error('这张图已经从设计工作台移除。');
+        if(target.draft?.revision!==revision||stageBook.layersSig(target.layers)!==signature)throw Error("方案已在其他页面更新，请刷新后再分件。");
         const refObj={
           blobId,assetId,
           label:target.name+(built.fromLineart?' · 结构线稿':''),
@@ -1952,18 +2045,24 @@
         const next={...(target.flow||{}),stage:'refine'};
         // 冻结快照：把此刻的画布合成图与图层摘要存档，之后草图再改动就会触发过期标记
         stageBook.capture(next,'sketch',{blobId,layersSig:stageBook.layersSig(target.layers)});
+        if(next.stages.refine)next.stages.refine={...next.stages.refine,stale:false};
+        const front=target.design?.views?.front;
+        if(front){
+          delete front.renderBase;
+          front.revision=target.design.revision=target.draft.revision;
+        }
         target.flow=next;
         target.updatedAt=Date.now();
       },[{id:blobId,blob:built.blob}]);
       const params=new URLSearchParams(location.search);
-      if(built.fromLineart) params.set('autovectorize','1');
+      if(!asset().draft.parts.length) params.set('autovectorize','1');
       location.assign('shape-studio.html?'+params.toString());
     }catch(error){
       status($('#studioRunStatus'),error.message,true);
     }finally{ button.disabled=false; }
   }
   // 一键转线稿：
-  // 1) 画布包含导入图片时，优先使用高精度确定性结构提线即时转为干净白底纯黑结构线稿（零形变、免等待），并同步供精细微调拆件；
+  // 1) 画布包含导入图片时，优先使用高精度确定性结构提线即时转为干净白底纯黑结构线稿（零形变、免等待），并同步供造型推敲拆件；
   // 2) 纯手绘草图时走 ComfyUI「整理线稿」；两种路径均保留原图层并自动降暗参考。
   async function toLineart(){
     const button=$('#studioToLineart');
@@ -2006,11 +2105,12 @@
       const lineartId=crypto.randomUUID();
       const wrote=await changeLayers(all=>{
         const next=stageBook.applyLineartLayers(all,{id:lineartId,blobId:lineartBlobId,name:'结构线稿'});
+        for(let i=0;i<all.length;i++)next[i].beforeLineartOpacity=all[i].beforeLineartOpacity??all[i].opacity??1;
         all.splice(0,all.length,...next);
         activeLayerId=lineartId;
       },extraBlobs);
       if(!wrote) throw new Error('线稿图层保存失败，请重试。');
-      // 同步更新已存在微调草稿的参考底图，确保切到「精细微调」时直接基于这份干净结构线稿拆分部件
+      // 同步更新已存在微调草稿的参考底图，确保切到「造型推敲」时直接基于这份干净结构线稿拆分部件
       if(asset()?.draft){
         doc=await store.change(doc2=>{
           const target=doc2.assets[assetId];
@@ -2024,7 +2124,7 @@
         });
       }
       exitPreview();
-      status($('#studioRunStatus'),'已自动转化为干净结构线稿，点击顶部「精细微调」即可按此线稿精准识别轮廓并拆分部件。');
+      status($('#studioRunStatus'),'已自动转化为干净结构线稿，点击顶部「造型推敲」即可按此线稿精准识别轮廓并拆分部件。');
     }catch(error){
       status($('#studioRunStatus'),'转线稿失败：'+error.message,true);
     }finally{
@@ -2153,6 +2253,7 @@
       running=undefined;
       multiviewRunning=null;
       refresh();
+      syncSavedStatus();
     }
   }
   // 产品方向浮层
@@ -2170,7 +2271,7 @@
     await pending;
     doc=await store.change(current=>{
       const target=current.assets[assetId];
-      if(!target) throw new Error('这张图已经从工作台移除。');
+      if(!target) throw new Error('这张图已经从设计工作台移除。');
       const next={...(target.flow||{})};
       if(category||text) next.brief={category,text}; else delete next.brief;
       target.flow=next;
@@ -2189,19 +2290,22 @@
     if(briefPop.hidden||briefPop.contains(event.target)||event.target.closest?.('#studioFlowBrief'))return;
     closeBrief();
   });
+  $('#themeToggle').addEventListener('click',({currentTarget})=>{
+    currentTarget.setAttribute('aria-expanded',String(currentTarget.getAttribute('aria-expanded')!=='true'));
+  });
   $('#studioFlowBrief').addEventListener('click',()=>briefPop.hidden?openBrief():closeBrief());
   $('#flowBriefSave').addEventListener('click',()=>void saveBrief());
   $('#flowBriefClear').addEventListener('click',()=>{$('#flowBriefCategory').value='';$('#flowBriefText').value='';});
   for(const step of document.querySelectorAll('#studioFlowRail .flow-step[data-stage]')){
     step.addEventListener('click',()=>{
       const stage=step.dataset.stage;
-      // 前进条件：产品渲染需要画面里有内容（可见图层或微调好的部件造型），不满足时报原因不切换
+      // 前进条件：产品呈现需要画面里有内容（可见图层或微调好的部件造型），不满足时报原因不切换
       if(stage==='render'&&!liveHasContent(asset())&&!asset()?.draft?.parts?.length){
-        status($('#studioRunStatus'),'还没有可渲染的画面：先在前面的阶段生成图，或回到草图画一个造型。',true);
+        status($('#studioRunStatus'),'还没有可渲染的画面：请在草图探索中绘制或导入图片。',true);
         return;
       }
       if(stage==='refine'&&asset()?.draft&&stageBook.staleOf(flowState(),'refine')){
-        status($('#studioRunStatus'),'上游草图已修改：旧部件草稿基于修改前的画面，可在微调页继续沿用，或重新进入生成新草稿。');
+        status($('#studioRunStatus'),'上游草图已修改：将同步底图并保留可编辑部件，请核对轮廓。');
       }
       if(stage==='refine') void toRefine();
       else void setFlowStage(stage);
@@ -2212,7 +2316,7 @@
     button.addEventListener('click',()=>{
       const mode=button.dataset.viewMode;
       if(mode==='free'&&!liveHasContent(asset())&&!asset()?.draft?.parts?.length){
-        status($('#studioRunStatus'),'还没有可展示的画面：先在前面的阶段生成图，或回到草图画一个造型。',true);
+        status($('#studioRunStatus'),'还没有可展示的画面：请在草图探索中绘制或导入图片。',true);
         return;
       }
       void setFlowStage(mode==='ortho'?'ortho':'render');
@@ -2221,10 +2325,9 @@
   $('#studioToLineart').addEventListener('click',()=>void toLineart());
   $('#studioSketchMultiview')?.addEventListener('click',()=>void runSketchMultiview());
   $('#sketchMultiviewCancel')?.addEventListener('click',()=>running?.abort());
-  // 产品展示区自带生成入口，避免用户切到三视图后还要滚回上面的主按钮。
-  $('#studioAngleGenerate').addEventListener('click',()=>void runMold());
   // ── P4 标准三视图：对齐校验、四格图纸预览与 SVG/PNG 导出 ────────
   let orthoSheetOpen=false;
+  let orthoSelectedPartId='';
   function currentOrthoSnapshot(){
     const current=asset();
     if(!current?.draft?.parts?.length||!window.WuyingWorkspaceRender?.orthoSnapshot) return null;
@@ -2237,7 +2340,8 @@
       brief:[brief.category,brief.text].filter(Boolean).join(' · '),
       sideView:$('#orthoSideSelect')?.value==='right'?'right':'left',
       dimensions:$('#orthoShowDims')?.checked!==false,
-      guides:true
+      guides:true,
+      selectedPartId:orthoSelectedPartId||''
     };
   }
   function syncOrthoPanel(){
@@ -2248,6 +2352,7 @@
     for(const id of ['#orthoPreviewToggle','#orthoExportSvg','#orthoExportPng']){
       const el=$(id); if(el) el.disabled=!hasStruct;
     }
+    if(orthoSelectedPartId&&(!snap||!snap.parts.some(p=>p.id===orthoSelectedPartId))) orthoSelectedPartId='';
     if(!report) return;
     if(!hasStruct){
       report.hidden=true;
@@ -2255,26 +2360,62 @@
       return;
     }
     const info=api.analyzeSnapshot(snap,{sideView:$('#orthoSideSelect')?.value||'left'});
+    const feat=api.extractViewFeatures?api.extractViewFeatures(info.parts):null;
     const {x,y,z}=info.bounds;
     report.hidden=false;
     report.dataset.ok=String(info.alignment.ok);
     report.innerHTML=
       `<strong>${info.alignment.ok?'✔ 三视图对齐通过':'⚠ 尺寸偏差告警'}（最大 ${(info.alignment.maxDiff*100).toFixed(1)}%）</strong>`+
       `<span>共享包围盒：W ${Math.round(x.span)} × H ${Math.round(y.span)} × D ${Math.round(z.span)} px</span>`+
-      `<span class="ortho-lock-note">锁定继承：${info.lockedCount} / ${info.parts.length} 个部件（靛蓝实线）</span>`;
+      `<span class="ortho-lock-note">锁定继承：${info.lockedCount} / ${info.parts.length} 个部件（靛蓝实线）· 侧/俯视标示深度推测面</span>`+
+      (feat?`<span>结构投影：轴心 ${feat.axes.length} · 开口 ${feat.openings.length} · 底座 ${feat.bases.length}（四格图纸可点部件联动）</span>`:'');
     if(orthoSheetOpen) renderOrthoSheetView();
   }
   function renderOrthoSheetView(){
     const api=window.WuyingOrthoSheet, host=$('#orthoSheetCanvas');
     const snap=currentOrthoSnapshot();
     if(!api||!host||!snap) return;
+    if(orthoSelectedPartId&&!snap.parts.some(p=>p.id===orthoSelectedPartId)) orthoSelectedPartId='';
     host.innerHTML=api.buildOrthoSvg(snap,{...orthoOptions(),width:1600,height:1200});
     const titleEl=$('#orthoSheetTitle');
     if(titleEl) titleEl.textContent=orthoOptions().title;
+    const strip=$('#orthoPartStrip');
+    if(strip){
+      const allBtn=document.createElement('button');
+      allBtn.type='button';allBtn.className='ortho-part-chip';
+      allBtn.textContent='全部部件 ('+snap.parts.length+')';
+      allBtn.setAttribute('aria-pressed',String(!orthoSelectedPartId));
+      allBtn.onclick=()=>{orthoSelectedPartId='';renderOrthoSheetView();};
+      const chips=snap.parts.map((part,idx)=>{
+        const btn=document.createElement('button');
+        btn.type='button';btn.className='ortho-part-chip';
+        btn.dataset.partId=part.id;
+        btn.textContent=(idx+1)+'. '+(part.name||part.id)+(part.locked?' 🔒':'');
+        btn.setAttribute('aria-pressed',String(orthoSelectedPartId===part.id));
+        btn.onclick=()=>{orthoSelectedPartId=orthoSelectedPartId===part.id?'':part.id;renderOrthoSheetView();};
+        return btn;
+      });
+      strip.replaceChildren(allBtn,...chips);
+    }
+    const readout=$('#orthoSelectedReadout');
+    if(readout){
+      const sel=snap.parts.find(p=>p.id===orthoSelectedPartId);
+      readout.textContent=sel
+        ?`联动选中：${sel.name||sel.id}（W ${Math.round(sel.box.width)} × H ${Math.round(sel.box.height)} × 厚 ${Math.round(sel.depth)} px · 侧/俯视为深度推测面）`
+        :'侧视/俯视为深度推测面（斜纹虚框）· 点击任意视图部件可跨视图联动选中';
+    }
   }
+  $('#orthoSheetCanvas')?.addEventListener('click',event=>{
+    const hit=event.target?.closest?.('[data-part-id]');
+    if(!hit) return;
+    const pid=hit.dataset.partId||'';
+    orthoSelectedPartId=orthoSelectedPartId===pid?'':pid;
+    renderOrthoSheetView();
+  });
   function setOrthoSheetOpen(on){
     orthoSheetOpen=!!on&&!!currentOrthoSnapshot();
     if(orthoSheetOpen&&liveEnabled) setLive(false);
+    if(orthoSheetOpen) renderOrthoSheetView();
     const sheet=$('#studioOrthoSheet');
     if(sheet) sheet.hidden=!orthoSheetOpen;
     $('#studioCanvasBox').hidden=orthoSheetOpen;
@@ -2283,8 +2424,7 @@
       btn.setAttribute('aria-pressed',String(orthoSheetOpen));
       btn.textContent=orthoSheetOpen?'收起四格图纸':'预览四格图纸';
     }
-    if(orthoSheetOpen) renderOrthoSheetView();
-    else fitCanvas();
+    if(!orthoSheetOpen) fitCanvas();
   }
   function triggerFileDownload(blob,filename){
     const url=URL.createObjectURL(blob);
@@ -2299,7 +2439,7 @@
   $('#orthoSheetClose')?.addEventListener('click',()=>setOrthoSheetOpen(false));
   $('#orthoExportSvg')?.addEventListener('click',()=>{
     const api=window.WuyingOrthoSheet, snap=currentOrthoSnapshot();
-    if(!api||!snap){ $('#orthoStatus').textContent='先在「精细微调」确认部件结构，再导出矢量图纸。'; return; }
+    if(!api||!snap){ $('#orthoStatus').textContent='先在「造型推敲」确认部件结构，再导出矢量图纸。'; return; }
     const svg=api.buildOrthoSvg(snap,{...orthoOptions(),width:1600,height:1200});
     const name=(asset()?.name||'wuying').replace(/[\\/:*?"<>|]+/g,'_')+'-三视图.svg';
     triggerFileDownload(new Blob([svg],{type:'image/svg+xml;charset=utf-8'}),name);
@@ -2307,7 +2447,7 @@
   });
   $('#orthoExportPng')?.addEventListener('click',async()=>{
     const api=window.WuyingOrthoSheet, snap=currentOrthoSnapshot();
-    if(!api||!snap){ $('#orthoStatus').textContent='先在「精细微调」确认部件结构，再导出 PNG 图纸。'; return; }
+    if(!api||!snap){ $('#orthoStatus').textContent='先在「造型推敲」确认部件结构，再导出 PNG 图纸。'; return; }
     try{
       $('#orthoStatus').textContent='正在导出 2400×1800 高清 PNG 图纸…';
       const blob=await api.exportOrthoPng(snap,{...orthoOptions(),width:2400,height:1800});
@@ -2328,6 +2468,7 @@
   });
   // ── 角度球（阶段 5）──────────────────────────────────────────
   let angleSphere=null;
+  const clayViews=[['clayFront',0,0],['clayHero',328,18],['clayOpposite',32,18],['clayLeft',270,0],['clayRight',90,0],['clayTop',0,85]];
   function syncAngleLabel(){
     if(!angleSphere) return;
     const {azimuth,elevation}=angleSphere.read();
@@ -2337,22 +2478,104 @@
       : (Math.round(azimuth)>180?Math.round(azimuth)-360:Math.round(azimuth));
     const el=Math.round(elevation);
     const pitchTag=el>6?'俯拍':el<-6?'仰拍':'平视';
+    for(const [id,az,angle] of clayViews)$('#'+id).setAttribute('aria-pressed',String(azimuth===az&&el===angle));
+    const risk=$('#cameraRisk');
+    risk.hidden=!asset()?.draft?.parts?.length||(Math.abs(sAz)<65&&Math.abs(el)<60);
+    risk.textContent=risk.hidden?'':'原图未展示的表面由 AI 推断。请对照白模检查朝向、遮挡和连接位置。';
     $('#studioAngleLabel').textContent=flow.viewPresets[mapped.view].label+' · 水平 '+(sAz>0?'+'+sAz:sAz)+'° / 俯仰 '+(el>0?'+'+el:el)+'°（'+pitchTag+'）';
+  }
+  let mesh3dMem={blobId:'',buf:null};
+  async function loadAssetMesh3d(id){
+    if(!id)return null;
+    if(mesh3dMem.blobId===id&&mesh3dMem.buf)return mesh3dMem;
+    const blob=await store.getBlob(id).catch(()=>null);
+    if(!blob)return null;
+    mesh3dMem={blobId:id,buf:await blob.arrayBuffer()};
+    return mesh3dMem;
+  }
+  function selectedClayEngine(){
+    return $('#clayEngineSelect')?.value||'auto';
+  }
+  function selectedAssembly(){
+    const input=$('#frameAssembly');
+    return input.checked?input.value:'studio';
+  }
+  function matchesAssembly(mold){
+    if(mold?.clay?.requestedEngine&&mold.clay.requestedEngine!==selectedClayEngine())return false;
+    return (mold?.clay?.assembly||'studio')===selectedAssembly();
+  }
+  function assemblyProfiles(){
+    const draft=asset()?.draft;
+    return window.WuyingAssembly.previewParts(draft?.parts||[],draft?.productBase?.parts);
   }
   function initAngleSphere(){
     if(angleSphere||!window.WuyingAngleSphere) return;
-    angleSphere=window.WuyingAngleSphere.create({size:220,getParts:()=>window.WuyingShapeModel.normalizeParts(asset()?.draft?.parts||[]),onChange:({azimuth,elevation})=>{
+    const savedEngine=renderState().mold?.clay?.requestedEngine;
+    if(savedEngine&&['auto','sculta','hunyuan3d'].includes(savedEngine))$('#clayEngineSelect').value=savedEngine;
+    const list=assemblyProfiles();
+    const canGrip=!!window.WuyingAssembly?.grip(list);
+    const canFrame=!canGrip&&!!window.WuyingAssembly?.frame(list);
+    const mode=$('#frameMode'),choice=$('#frameAssembly');
+    mode.hidden=!canFrame&&!canGrip;
+    choice.value=canGrip?'grip':'frame';
+    if(canGrip){
+      mode.querySelector('span').textContent='保留指环通孔与后侧曲线';
+      mode.title='沿用造型推敲中的指环曲面。取消勾选可检查原始分件。';
+    }
+    choice.checked=canGrip?renderState().gripAssembly!==false:
+      canFrame&&(!renderState().mold||renderState().mold.clay?.assembly==='frame');
+    angleSphere=window.WuyingAngleSphere.create({size:220,getParts:()=>{
+      return window.WuyingShapeModel.normalizeParts(assemblyProfiles());
+    },renderSubject:(parts,size,az,el)=>{
+      const assembly=selectedAssembly();
+      if(assembly==='grip'||assembly==='frame')return ()=>window.WuyingClay.render(parts,size,size,az,el,undefined,undefined,undefined,assembly,true);
+      const activeMold=renderState().mold;
+      const mesh=asset()?.draft?.mesh3d;
+      const sketchSig=window.WuyingAssembly?.sketchSignature?.(asset());
+      const draftMeshId=sketchSig&&mesh?.sourceSig!==sketchSig?null:mesh?.blobId;
+      const meshId=(activeMold?.clay?.engine==='hunyuan3d'&&activeMold.geometry===geometrySignature(asset())&&
+        activeMold.clay.meshBlobId===draftMeshId&&activeMold.clay.meshBlobId)
+        ||(!activeMold&&draftMeshId);
+      if(meshId&&selectedClayEngine()!=='sculta'&&selectedAssembly()!=='frame'&&window.WuyingClay?.renderGlb){
+        return async()=>{
+          const m=await loadAssetMesh3d(meshId);
+          if(m){
+            const res=await window.WuyingClay.renderGlb(m.buf,m.blobId,size,size,az,el);
+            return res?.blob?{...res,bitmap:await createImageBitmap(res.blob)}:res;
+          }
+          return window.WuyingClay.render(parts,size,size,az,el,undefined,undefined,undefined,assembly,true);
+        };
+      }
+      if(parts.length&&window.WuyingClay?.render&&selectedAssembly()==='studio')
+        return ()=>window.WuyingClay.render(parts,size,size,az,el,undefined,undefined,undefined,'studio',true);
+    },onChange:({azimuth,elevation})=>{
+      status($('#flowStatus'),'');
       syncAngleLabel();
       syncRenderSteps();
       const mapped=window.WuyingAngleSphere.mapToView(azimuth,elevation);
       $('#studioKind').value='view';
       angles.write([mapped.view]);
       syncOperation();
-      if($('#studioAngleAuto').checked){
+      if(asset()?.draft?.parts?.length){scheduleClay();}
+      else if($('#studioAngleAuto').checked){
         void runMold();
       }else scheduleLive();
     }});
-    const savedCamera=renderState().mold?.angles || renderState().camera;
+    $('#frameAssembly').onchange=()=>{
+      const a=angleSphere.read();angleSphere.set(a.azimuth,a.elevation);clayKey='';syncRenderSteps();scheduleClay()};
+    if($('#clayEngineSelect')) $('#clayEngineSelect').onchange=()=>{
+      const a=angleSphere.read();angleSphere.set(a.azimuth,a.elevation);clayKey='';syncRenderSteps();void runMold();
+    };
+    $('#clayViews').hidden=!asset()?.draft?.parts?.length;
+    for(const [id,az,el] of clayViews){
+      $('#'+id).onclick=()=>{
+        if($('#'+id).getAttribute('aria-pressed')==='true')return;
+        status($('#flowStatus'),'');
+        angleSphere.set(az,el);syncAngleLabel();syncRenderSteps();clayKey='';scheduleClay();
+      };
+    }
+    const hasRefArt=!!(asset()?.draft?.reference?.blobId||asset()?.layers?.some(l=>l.visible!==false&&l.kind==='image'&&l.blobId));
+    const savedCamera=renderState().camera || renderState().mold?.angles || (list?.length?(hasRefArt?{azimuth:0,elevation:0}:{azimuth:328,elevation:18}):null);
     if(savedCamera) angleSphere.set(savedCamera.azimuth,savedCamera.elevation);
     $('#studioAngleSphere').append(angleSphere.root);
     syncAngleLabel();
@@ -2360,24 +2583,90 @@
 
   // ── 两步渲染：① 白模定形与定机位 → 确认 → ② 精细渲染（带产品方向）──
   const MOLD_PROMPT='Ultra-sharp sculpted matte light-grey industrial clay model of the exact product, identical silhouette, structural accuracy, crisp chamfered edges, clean panel parting seams and proportions, balanced three-point softbox studio lighting with subtle crevice ambient occlusion, seamless neutral light-grey studio sweep, natural grounded contact shadow, razor-sharp focus, no color, no texture noise, no branding, no extra parts';
+  let clayTimer,clayKey='',clayReady=false;
+  function scheduleClay(){
+    clearTimeout(clayTimer);
+    clayTimer=setTimeout(async()=>{
+      if(!clayReady||!asset()?.draft?.parts?.length||flowState().stage!=='render'||!angleSphere||finalInAnotherPage||finalController)return;
+      if(moldRunning){scheduleClay();return}
+      const m=renderState().mold,a=angleSphere.read(),sig=geometrySignature(asset());
+      if(m?.projected&&matchesAssembly(m)&&m.geometry===sig&&Math.abs(m.angles?.azimuth-a.azimuth)<.01&&Math.abs(m.angles?.elevation-a.elevation)<.01&&(m.clay||m.confirmedAt))return;
+      const key=JSON.stringify([assetId,sig,a.azimuth,a.elevation,selectedAssembly(),selectedClayEngine()]);
+      if(key===clayKey)return;
+      clayKey=key;
+      await runMold();
+    },380);
+  }
   let moldRunning=false;
+  let finalController, finalLeaveApproved=false, finalInAnotherPage=false, finalStatusTimer;
+  // Keep unsent finish edits local to this tab and this design.
+  function finishDraft(field,value){
+    if(!stageViewKey())return null;
+    const key='wuying:finish:'+stageViewKey()+':'+field;
+    try{
+      if(value===undefined)return sessionStorage.getItem(key);
+      sessionStorage.setItem(key,value);
+    }catch{return null}
+  }
   function renderState(){return doc?.assets?.[assetId]?.render||{};}
   function geometrySignature(source){
     return JSON.stringify([source.draft?.revision||0,stageBook.layersSig(source.layers)]);
+  }
+  function withFinalRenderLock(action) {
+    if (!navigator.locks) return action(true);
+    return navigator.locks.request('wuying-final-render:' + projectId + ':' + assetId,
+      { ifAvailable: true }, lock => action(!!lock));
+  }
+  function reportFinalAttempt(attempt) {
+    if (finalInAnotherPage) status($('#flowStatus'),'同一方案正在另一个页面精细渲染。');
+    else if (attempt?.status === 'done') {
+      const m=renderState().mold;
+      const showingResult=!!picked||!!(renderState().final?.blobId&&m?.confirmedAt);
+      status($('#flowStatus'),showingResult?'效果图已生成，可在画布顶部切换对比或返回编辑。':'');
+    }
+    else if (attempt?.status === 'interrupted') status($('#flowStatus'),'上次精细渲染已中断，精修描述已保留。');
+    else if (attempt?.status === 'failed') status($('#flowStatus'),'上次精细渲染失败：'+attempt.error,true);
+  }
+  async function restoreFinalAttempt(fillPrompt = false) {
+    if (finalController || (!renderState().finalAttempt && !finalInAnotherPage)) return;
+    clearTimeout(finalStatusTimer);
+    await withFinalRenderLock(async available => {
+      doc = await store.read();
+      let attempt = renderState().finalAttempt;
+      finalInAnotherPage = !available;
+      if (available && attempt?.status === 'running') {
+        doc = await store.change(current => {
+          const target=current.assets[assetId];
+          if(target) flow.settleFinalRender(current,assetId,attempt.id,geometrySignature(target),{
+            status:'interrupted',error:'渲染页面已离开。'
+          });
+        });
+        attempt = renderState().finalAttempt;
+      }
+      if (attempt && finishDraft('prompt')===null && (fillPrompt || !$('#finalPrompt').value)) $('#finalPrompt').value=attempt.description;
+      syncMaterialChips();
+      syncRenderSteps();
+      syncResults();
+      reportFinalAttempt(attempt);
+      if (!available) finalStatusTimer=setTimeout(checkFinalAttempt,2000);
+    });
+  }
+  function checkFinalAttempt() {
+    void restoreFinalAttempt().catch(error=>status($('#flowStatus'),error.message,true));
   }
   $('#moldConfirm').addEventListener('click',async()=>{
     const id=renderState().mold?.assetId;
     try {
       doc=await store.change(current=>{
         const source=current.assets[assetId],mold=source?.render?.mold;
-        if(!mold||mold.assetId!==id||mold.geometry!=null&&mold.geometry!==geometrySignature(source))
+        if(!mold||mold.assetId!==id||!matchesAssembly(mold)||mold.geometry!=null&&mold.geometry!==geometrySignature(source))
           throw new Error('造型或白模已更新，请重新检查。');
         mold.geometry=geometrySignature(source);
         mold.material=$('#moldMaterial').value.trim();
         mold.confirmedAt=Date.now();
       });
       syncRenderSteps();
-      status($('#flowStatus'),'已确认白模与机位，可以开始精细渲染。');
+      status($('#flowStatus'),'');
     } catch(error){status($('#flowStatus'),error.message,true);}
   });
   let moldPreviewKey='', moldPreviewUrl='', moldPreviewToken=0;
@@ -2391,39 +2680,75 @@
   function viewLabel(view){return flow.viewPresets?.[view]?.label||view||'当前视角';}
   function syncRenderSteps(){
     const mold=renderState().mold;
-    const moldStep=$('#stepMold'),finalStep=$('#stepFinal');
-    if(!moldStep) return;
     const camera=angleSphere?.read();
     const moved=camera&&mold?.angles&&(Math.abs(camera.azimuth-mold.angles.azimuth)>.01||Math.abs(camera.elevation-mold.angles.elevation)>.01);
-    moldStep.dataset.state=mold?'done':'ready';
-    finalStep.dataset.state=mold?'ready':'locked';
-    const stale=moved || mold?.geometry!=null && mold.geometry!==geometrySignature(asset());
+    const stale=moved || (!!mold&&!matchesAssembly(mold)) || mold?.geometry!=null && mold.geometry!==geometrySignature(asset());
     const needsProjection=mold&&asset()?.draft?.parts?.length&&!mold.projected;
     const runFinalBtn=$('#runFinal');
-    runFinalBtn.disabled=!mold?.confirmedAt||stale||needsProjection||moldRunning;
+    const canRender=!!mold&&!stale&&!needsProjection&&!moldRunning&&!finalInAnotherPage;
+    runFinalBtn.disabled=!canRender;
+    const attempt=renderState().finalAttempt;
+    const retry=$('#retryFinal');
+    retry.hidden=!attempt?.request?.productCamera||!['interrupted','failed'].includes(attempt.status)||attempt.moldId!==mold?.assetId;
+    retry.disabled=runFinalBtn.disabled;
     runFinalBtn.title=!mold
-      ? '请先点击「生成白模」确认形态与机位'
-      : stale ? '造型或机位已变化，请先重做白模'
-      : needsProjection ? '请重做白模以启用部件结构锁定'
-      : !mold.confirmedAt ? '请先点击下方「确认白模与机位」解锁精细渲染'
+      ? '白模生成后即可出图'
+      : stale ? '机位更新中，请稍候'
+      : needsProjection ? '正在同步结构白模'
       : moldRunning ? '正在生成中，请稍候'
-      : '结合已确认白模与三视图进行精细渲染';
-    $('#moldConfirm').disabled=!mold||stale||needsProjection||moldRunning||!!mold.confirmedAt;
-    $('#moldConfirm').textContent=stale||needsProjection?'请重做白模':mold?.confirmedAt?'已确认':'确认白模与机位';
+      : '按当前 3D 机位与原产品材质生成写实效果图';
+    $('#moldConfirm').disabled=!canRender||!!mold?.confirmedAt;
+    $('#moldPreview').dataset.confirmed=String(!!mold?.confirmedAt&&!stale&&!needsProjection);
+    const local=asset()?.draft?.parts?.length;
+    $('#clayViews').hidden=!local;
+    $('#clayEngineSelect').disabled=moldRunning||!!finalController||finalInAnotherPage;
+    const hasArt=asset()?.draft?.reference?.blobId||asset()?.layers?.some(l=>l.visible!==false&&(l.blobId||l.strokes?.length));
+    $('#productSourceHint').textContent=hasArt?'白模仅用于确认机位。效果图使用原始产品图和修改后的造型。':'当前方案没有原图，效果图将使用二维部件轮廓和已确认的机位。';
+    $('#angleAutoLabel').style.display=local?'none':'';
+    const badge=$('#clayEngine');
+    badge.textContent=!local?'':moldRunning?'生成中…':stale?'自动更新中':mold?.clay?.engine==='hunyuan3d'?'Hunyuan3D-2 · 真实 3D 白模':mold?.clay?.parametric?'参数曲面 · 精细白模':mold?.clay?.engine==='sculta'?'Sculta · 精细白模':mold?.clay?'基础白模':mold?'白模已保存':'自动生成';
+    badge.title=mold?.clay?.engine==='sculta'?'曲面部件 '+mold.clay.rounded+' · 衔接 '+mold.clay.joins:'复杂结构或引擎不可用时保留基础体块';
+    $('#frameAssembly').disabled=moldRunning||finalInAnotherPage;
+    $('#runMold').disabled=moldRunning||finalInAnotherPage;
     $('#runMold').textContent=mold?'重做白模':'生成白模';
+    $('#runMold').classList.toggle('primary',!mold);
+    $('#moldConfirm').hidden=true;
+    runFinalBtn.hidden=!mold||!!stale||!!needsProjection;
+    guideText('#cameraGuide',moldRunning
+      ? {title:'正在生成…',body:'请稍候，完成后自动展示在画布上。'}
+      : !mold
+        ? {title:'准备白模',body:'正在生成 3D 白模以预览机位。'}
+        : {title:'选好机位，直接生成效果图',body:'拖动角度球或点下方机位预设，满意后一键出图。'});
+    $('#moldConfirm').disabled||=finalInAnotherPage;
+    $('#moldConfirm').title='请先点击「确认白模与机位」，再点「精细渲染」';
     $('#moldPreview').hidden=!mold;
     if(!mold){clearMoldPreview();return;}
     const material=$('#moldMaterial');
     if(material.dataset.mold!==mold.assetId || mold.confirmedAt){
       material.dataset.mold=mold.assetId;
-      material.value=mold.material||'';
+      material.value=(mold.confirmedAt?null:finishDraft('material:'+mold.assetId))??mold.material??'';
     }
     material.disabled=!!mold.confirmedAt;
+    const options=$('#moldOptions');
+    options.hidden=!!mold.confirmedAt&&!mold.material;
+    if(options.dataset.mold!==mold.assetId){
+      // 沿用了上一版材质时保持展开，让用户看到描述还在、只需重新确认
+      options.open=!mold.confirmedAt&&!!material.value;
+      options.dataset.mold=mold.assetId;
+    }
+    options.querySelector('summary').textContent=mold.confirmedAt?'已确认的材质要求':'补充材质要求（可选）';
     const angles=mold.angles;
     const moldMetaText=angles&&window.WuyingAngleSphere?.formatReadout
       ? '白模 · '+window.WuyingAngleSphere.formatReadout(angles.azimuth,angles.elevation)
       : '白模 · '+viewLabel(mold.view)+(angles?' · 水平 '+Math.round(angles.azimuth)+'° 俯仰 '+Math.round(angles.elevation)+'°':'');
-    $('#moldMeta').textContent=moldMetaText;
+    $('#moldMeta').textContent=stale||needsProjection?moldMetaText+' · 请重做白模':mold.confirmedAt?'已确认机位':'';
+    if(mold.projected&&!stale){
+      const assembly=mold.clay?.assembly==='frame'?window.WuyingAssembly?.frame(assemblyProfiles()):null;
+      const summary=renderPalette($('#finalPrompt').value.trim()||$('#studioThemeBrief').value.trim(),material.value)
+        .filter((_,i)=>!assembly||assembly.some(p=>p.source===i))
+        .map(item=>item.name+' '+(item.color||'未指定')+' '+item.material).join('；');
+      $('#moldMeta').textContent+=' 色板：'+summary;
+    }
     const moldAsset=doc.assets[mold.assetId];
     const nextKey=String(mold.assetId||'')+':'+String((!mold.projected&&moldAsset?.updatedAt)||mold.blobId||'');
     if(nextKey&&nextKey===moldPreviewKey) return;
@@ -2452,14 +2777,19 @@
     const geometry=geometrySignature(asset());
     moldRunning=true;
     syncSavedStatus();
-    $('#runMold').disabled=true;
+    syncRenderSteps();
     $('#flowStatus').dataset.error='false';
-    const moldTimer=startProgressTimer($('#flowStatus'),'正在生成白模…','预计 1–2 分钟');
+    const moldTimer=startProgressTimer($('#flowStatus'),'正在生成机位预览…',asset()?.draft?.parts?.length?'本地计算':'预计 1–2 分钟');
     try{
+      const requestedEngine=selectedClayEngine(),previous=renderState().mold;
+      // Keep automatic camera changes on the same geometry as the first view.
+      const reuse=requestedEngine==='auto'&&previous?.geometry===geometry&&matchesAssembly(previous);
+      const clayEngine=reuse&&previous.clay?.engine==='sculta'?'sculta':requestedEngine;
       const moldBrief=briefDirective();
       const moldPrompt=[moldBrief,MOLD_PROMPT].filter(Boolean).join(' ');
       const job=await flow.run(store,{
         kind:'view',sourceId:assetId,views:[view],isMold:true,
+        ...(asset()?.draft?.parts?.length?{resolution:'2k',studioClay:true,assembly:selectedAssembly(),clayEngine}:{}),
         viewAngles:{[view]:{azimuth:sphere.azimuth,elevation:sphere.elevation}},
         prompt:moldPrompt,fidelity:'shaded',quantity:1,strength:.9,
         provider:'comfy',
@@ -2467,54 +2797,39 @@
       },{onStatus:message=>moldTimer.update(typeof message==='string'?message:message?.message||'生成白模…')});
       const output=job?.outputs?.[0];
       if(!output?.blobId) throw new Error('白模没有产出，请检查模型连接。');
+      // 重做白模只让确认状态失效，材质描述沿用（优先输入框里的草稿，其次上一版已确认的材质），不让用户重填
+      const materialDraft=$('#moldMaterial').value.trim();
       await store.change(current=>{
-        // 白模要成为精修的源图，先按工作台规则上板成独立资产
+        // 保留机位预览，最终渲染单独读取产品原稿
         flow.promoteOutput(current,job.id,output.id);
         const target=current.assets[assetId];
-        if(!target) return;
+        if(!target||geometrySignature(target)!==geometry)return;
+        const keptMaterial=$('#moldMaterial').dataset.mold===target.render?.mold?.assetId?materialDraft:(target.render?.mold?.material||'');
         target.render={...(target.render||{}),
-          mold:{assetId:output.id,blobId:output.blobId,view,geometry,projected:job.settings?.projectedMold===true,
-            angles:{azimuth:sphere.azimuth,elevation:sphere.elevation},at:Date.now()},
+          ...($('#frameAssembly').value==='grip'?{gripAssembly:job.settings?.clay?.assembly==='grip'}:{}),
+          camera:{azimuth:sphere.azimuth,elevation:sphere.elevation},
+          mold:{assetId:output.id,blobId:output.blobId,view,geometry,projected:job.settings?.projectedMold===true,clay:job.settings?.clay?{...job.settings.clay,requestedEngine}:undefined,
+            angles:{azimuth:sphere.azimuth,elevation:sphere.elevation},at:Date.now(),...(keptMaterial?{material:keptMaterial}:{})},
           final:null};
       });
       doc=await store.read();
+      if(asset()?.draft?.mesh3d?.blobId&&angleSphere){const a=angleSphere.read();angleSphere.set(a.azimuth,a.elevation);}
       picked=null;syncRenderSteps();syncResults();void renderCanvas();
+      if(liveEnabled&&document.body.dataset.module==='render') scheduleLive();
       moldTimer.stop();
-      status($('#flowStatus'),'白模已就绪。请先点击「确认白模与机位」，再点「精细渲染」。');
+      status($('#flowStatus'),'');
     }catch(error){
       moldTimer.stop();
       status($('#flowStatus'),error.name==='AbortError'?'已取消。':error.message,true);
     }finally{
       moldTimer.stop();
       moldRunning=false;$('#runMold').disabled=false;syncRenderSteps();syncSavedStatus();
-    }
-  }
-  async function finalViews(onStatus){
-    const order=['front','left','top'],found=new Map();
-    const source=asset(),revision=source.draft?.revision;
-    const jobs=Object.values(doc.jobs).filter(j=>j.sourceId===assetId&&j.kind==='view'&&!j.referenceOnly&&j.draftRevision===revision&&j.prompt!==MOLD_PROMPT&&(!source.draft?.parts?.length||j.ortho))
-      .sort((a,b)=>b.createdAt-a.createdAt);
-    function collect(job){
-      for(const out of job.outputs||[]){
-        if(!order.includes(out.view)||!out.blobId||out.removedFromResults||found.has(out.view)) continue;
-        const angle=job.settings?.viewAngles?.[out.view];
-        const preset=window.WuyingWorkspaceRender.resolveViewAngle(out.view);
-        if(angle&&(Math.abs(angle.elevation-preset.elevation)>1||Math.abs(((angle.azimuth-preset.azimuth+540)%360)-180)>1)) continue;
-        found.set(out.view,{id:out.id,role:'ortho-'+out.view,outputJobId:job.id});
+      // 若建网期间用户切换了机位，立即补一次白模更新，防止按钮长期停在禁用态
+      const curA=angleSphere?.read(),mA=renderState().mold?.angles;
+      if(curA&&mA&&(Math.abs(curA.azimuth-mA.azimuth)>.01||Math.abs(curA.elevation-mA.elevation)>.01)){
+        clayKey='';scheduleClay();
       }
     }
-    jobs.forEach(collect);
-    const missing=order.filter(view=>!found.has(view));
-    if(missing.length){
-      if(onStatus) onStatus('正在补齐精细渲染所需的三视图…');
-      else status($('#flowStatus'),'正在补齐精细渲染所需的三视图…');
-      const job=await flow.run(store,{...settings,provider:'comfy',kind:'view',sourceId:assetId,views:missing,quantity:1,orthographic:true,
-        prompt:'Orthographic product reference, preserve geometry and proportions.'},
-        onStatus?{onStatus:message=>onStatus('补齐三视图：'+(typeof message==='string'?message:message?.message||'生成中…'))}:undefined);
-      collect(job);
-    }
-    if(found.size!==3) throw new Error('三视图未齐全，请重新生成后再精细渲染。');
-    return order.map(view=>found.get(view));
   }
   function setRenderBarProgress(pct) {
     const wrap = $('#renderProgressWrap'), bar = $('#renderProgressBar');
@@ -2533,77 +2848,160 @@
     const step = Number(m[1]), total = Number(m[2]);
     return total > 0 ? (step / total) * 100 : null;
   }
-  async function runFinal(){
-    if(moldRunning) return;
-    const mold=renderState().mold;
-    if(!mold?.confirmedAt||mold.geometry!==geometrySignature(asset())){status($('#flowStatus'),'先生成并确认白模，再精细渲染。',true);return;}
-    if(asset()?.draft?.parts?.length&&!mold.projected){status($('#flowStatus'),'请重做白模以启用部件结构锁定。',true);return;}
-    if(settings.provider!=='imageapi'&&!settings.checkpoint){
-      status($('#flowStatus'),'请在模型设置中选择本机 ComfyUI 基础模型。',true);showModel();return;
-    }
-    if(liveEnabled) setLive(false);
+  function renderPalette(description,material){
+    return window.WuyingBlockRender.partPalette(asset(),[description,material,flowBrief().text].filter(Boolean).join('；'));
+  }
+  function finalRequest(mold, description, resolvedApiProfileId = '') {
     const brief=flowBrief();
     const directionText=[brief.category,brief.text].filter(Boolean).join('；');
-    const description=$('#finalPrompt').value.trim()||$('#studioThemeBrief').value.trim();
     const freezeText = window.WuyingBlockRender?.lockedMaterialDirective ? window.WuyingBlockRender.lockedMaterialDirective(asset(), { lang: 'en' }) : '';
-    const camera=mold.angles
-      ? (window.WuyingAngleSphere?.describeCameraAngle
-        ? window.WuyingAngleSphere.describeCameraAngle(mold.angles.azimuth,mold.angles.elevation,{lang:'en'})+' Keep the exact same camera projection, facing direction and perspective as the approved clay model in image 1.'
-        : 'Use the confirmed camera: '+mold.view+', azimuth '+mold.angles.azimuth+' degrees, elevation '+mold.angles.elevation+' degrees. Keep the same projection as the clay image.')
-      : '';
-    const qualityGuard='Ultra-sharp commercial industrial product photography, razor-sharp edges, accurate panel seams and micro-details, physically realistic materials, clean three-point softbox lighting, complete visual consistency with the approved clay model';
-    const prompt=[description,mold.material,freezeText,camera,directionText?'product direction: '+directionText:'',qualityGuard].filter(Boolean)
-      .join('. ')||'photorealistic product render of the confirmed clay model, studio lighting, clean background';
-    moldRunning=true;
-    syncSavedStatus();
-    $('#runFinal').disabled=true;
-    setRenderBarProgress(10);
-    const useApilio = settings.provider === 'imageapi';
-    const channelLabel = useApilio ? '正在准备云端精细渲染…' : '正在运行本机高清精细渲染…';
-    const finalTimer=startProgressTimer($('#flowStatus'),channelLabel,'预计 30–90 秒');
-    try{
-      const references=await finalViews(msg=>{
-        finalTimer.update(msg);
-        setRenderBarProgress(28);
-      });
-      setRenderBarProgress(42);
-      const runPayload = {
-        references,kind:'render',sourceId:mold.assetId,prompt,fidelity:'realistic',quantity:1,strength:.55,finalRender:true,
-        preserveMold:mold.projected===true,
-        ...(useApilio
-          ? { delivery:'apilio', apiProfileId:settings.apiProfileId }
+    const camera=window.WuyingWorkspaceRender.cameraAnglePrompt(mold.angles,{lang:'en'});
+    const changes=window.WuyingProductInput.describe(asset(),mold.angles);
+    const grip=mold.clay?.assembly==='grip';
+    const orientation=window.WuyingProductInput.cameraDirective(asset(),mold.angles);
+    const fitted=grip||window.WuyingProductInput.usesProductGeometry(asset());
+    const qualityGuard='Photograph this product design from the requested camera. Keep its identity, edited proportions, original colors unless explicitly changed, component relationships, open gaps and fine details. Render realistic materials under studio softboxes with contact shadows, a neutral seamless background and clean unmarked surfaces, free of lettering, numbers and logos unless present on the original.';
+    const finishes=mold.projected?renderPalette(description,mold.material):[];
+    const bindings=finishes.filter(item=>item.material||item.color&&item.color!==asset().draft.parts.find(p=>p.id===item.id)?.sampledColor).map(item=>[item.name,item.color,item.material].filter(Boolean).join(' '));
+    // The same design keeps its noise field across finish and camera changes.
+    let finishSeed=2166136261;
+    for(const ch of JSON.stringify([projectId,assetId])){
+      finishSeed=Math.imul(finishSeed^ch.charCodeAt(0),16777619)>>>0;
+    }
+    const prompt=[orientation,fitted?'':camera,changes,bindings.length?'Part finishes: '+bindings.join('; '):'',description,mold.material,freezeText,directionText?'product direction: '+directionText:'',qualityGuard].filter(Boolean)
+      .join('. ');
+    // 产品精细渲染优先统一走图像 API（apilio）；未配置任何图像 API 时才回退本机 ComfyUI。
+    const apiProfileId=resolvedApiProfileId||(settings.provider==='imageapi'?settings.apiProfileId:'');
+    const useApi=!!apiProfileId;
+    return {
+      kind:'render',sourceId:assetId,prompt,fidelity:'realistic',quantity:1,strength:.55,finalRender:true,
+      productCamera:{azimuth:mold.angles.azimuth,elevation:mold.angles.elevation},
+      productRevision:asset().draft?.revision, resolution:'1k',
+      ...(mold.projected&&!useApi?{seed:finishSeed}:{}),
+      finishes,
+      ...(useApi
+          ? { delivery:'apilio', apiProfileId }
           : { provider:'comfy', endpoint:settings.endpoint, checkpoint:settings.checkpoint, controlnet:settings.controlnet })
-      };
-      const job=await flow.run(store,runPayload,{onStatus:message=>{
+    };
+  }
+  async function submitFinalRender(attempt, signal) {
+    const {id,request,rerunOf}=attempt;
+    const channel=request.delivery==='apilio'?'正在准备云端精细渲染…':'正在运行本机高清精细渲染…';
+    const timer=startProgressTimer($('#flowStatus'),channel,'预计 30–90 秒');
+    setRenderBarProgress(10);
+    let problem;
+    try {
+      doc=await store.change(current=>{
+        const target=current.assets[assetId];
+        if(target?.render?.mold?.assetId!==attempt.moldId||geometrySignature(target)!==attempt.geometry)
+          throw new Error('造型或白模已更新，请重新确认。');
+        target.render.finalAttempt=attempt;
+      });
+      signal.throwIfAborted();
+      timer.update('正在合成产品原图与造型修改…');
+      setRenderBarProgress(28);
+      await flow.run(store,{...request,rerunOf},{jobId:id,signal,onStatus:message=>{
         const text = typeof message==='string'?message:message?.message||'精细渲染中…';
-        finalTimer.update(text);
+        timer.update(text);
         const stepPct = parseStatusStepPct(text);
         if (stepPct != null) setRenderBarProgress(42 + stepPct * 0.54);
       }});
-      const output=job?.outputs?.[0];
-      if(!output?.blobId) throw new Error('精细渲染没有产出，请检查模型连接。');
-      setRenderBarProgress(100);
-      await store.change(current=>{
-        flow.promoteOutput(current,job.id,output.id);
-        const target=current.assets[assetId];
-        if(!target||target.render?.mold?.assetId!==mold.assetId||geometrySignature(target)!==mold.geometry) throw new Error('生成期间白模或结构已变化，请重新确认。');
-        target.render={...(target.render||{}),final:{assetId:output.id,blobId:output.blobId,at:Date.now()}};
-      });
-      doc=await store.read();
-      picked=null;syncResults();void renderCanvas();
-      finalTimer.stop();
-      status($('#flowStatus'),'精细渲染图已生成，结果在下方「展示结果」，可点击拉帘对比细节。');
-    }catch(error){
-      finalTimer.stop();
-      status($('#flowStatus'),error.name==='AbortError'?'已取消。':error.message,true);
-    }finally{
-      finalTimer.stop();
+    } catch(error) {
+      problem={status:signal.aborted?'interrupted':'failed',error:signal.aborted?'渲染已中断。':error.message};
+      if (renderState().finalAttempt?.id!==id) throw error;
+    } finally {
+      timer.stop();
       setRenderBarProgress(0);
-      moldRunning=false;$('#runFinal').disabled=!renderState().mold;syncRenderSteps();syncSavedStatus();
+    }
+    doc=await store.change(current=>{
+        const target=current.assets[assetId];
+        if(target) flow.settleFinalRender(current,assetId,id,geometrySignature(target),problem);
+    });
+    // 成功后直接把精修成图放到主画布；失败或中断仍回到白模
+    const finalOutput=!problem?doc?.jobs?.[id]?.outputs?.find(out=>out.blobId&&!out.removedFromResults):null;
+    picked=finalOutput?{jobId:id,outputId:finalOutput.id}:null;
+    if(finalOutput) showInput=false;
+    syncResults();
+    void renderCanvas();
+    reportFinalAttempt(renderState().finalAttempt);
+    if(finalOutput?.nearBlank) status($('#flowStatus'),'本次成图接近空白。请检查产品原图，补充部件配色或更换模型后点「精细渲染」。',true);
+  }
+  async function runFinal(retry = false) {
+    if(moldRunning || finalController) return;
+    const controller=new AbortController();
+    finalController=controller;
+    moldRunning=true;
+    syncRenderSteps();
+    syncSavedStatus();
+    try {
+      await withFinalRenderLock(async available => {
+        finalInAnotherPage=!available;
+        if (!available) {
+          reportFinalAttempt();
+          finalStatusTimer=setTimeout(checkFinalAttempt,2000);
+          return;
+        }
+        doc=await store.read();
+        let {mold,finalAttempt:previous}=renderState();
+        const selectedCamera=angleSphere?.read();
+        if(!mold||!mold.angles||mold.geometry!==geometrySignature(asset())||
+          selectedCamera&&(Math.abs(selectedCamera.azimuth-mold.angles.azimuth)>.01||Math.abs(selectedCamera.elevation-mold.angles.elevation)>.01))
+          throw new Error('机位白模尚未就绪，请稍候再试。');
+        if(asset().draft?.parts?.length&&!mold.projected)
+          throw new Error('请先在高级选项中重做白模以启用部件结构锁定。');
+        if(!mold.confirmedAt){
+          const mat=$('#moldMaterial')?.value?.trim()||'';
+          await store.change(current=>{
+            const m=current.assets[assetId]?.render?.mold;
+            if(m){m.confirmedAt=Date.now();m.material=mat;}
+          });
+          doc=await store.read();
+          mold=renderState().mold;
+        }
+        if(retry&&(!previous?.request?.productCamera||!['interrupted','failed'].includes(previous.status)
+          ||previous.moldId!==mold.assetId||previous.geometry!==mold.geometry))
+          throw new Error('白模或造型已变化，请确认后重新提交。');
+        let resolvedApiProfileId='';
+        if(!retry){
+          if(window.WuyingPlatformApi?.getApilioProfile){
+            const prof=await window.WuyingPlatformApi.getApilioProfile(settings.apiProfileId,{signal:controller.signal}).catch(()=>null);
+            if(prof?.id) resolvedApiProfileId=prof.id;
+          }
+          if(!resolvedApiProfileId&&settings.provider==='imageapi'&&settings.apiProfileId){
+            resolvedApiProfileId=settings.apiProfileId;
+          }
+          if(!resolvedApiProfileId&&!settings.checkpoint){
+            showModel();
+            throw new Error('请先在设置中配置图像 API（产品精细渲染默认走 API），或选择本机模型。');
+          }
+        }
+        if(liveEnabled) setLive(false);
+        const description=retry?previous.description:$('#finalPrompt').value.trim()||$('#studioThemeBrief').value.trim();
+        const rerunOf=retry?(doc.jobs[previous.id]?.inputBlobId?previous.id:previous.rerunOf):undefined;
+        if(retry) $('#finalPrompt').value=description;
+        await submitFinalRender({
+          id:crypto.randomUUID(),status:'running',description,moldId:mold.assetId,geometry:mold.geometry,
+          request:retry?previous.request:finalRequest(mold,description,resolvedApiProfileId),...(rerunOf?{rerunOf}:{})
+        },controller.signal);
+      });
+    } catch(error) {
+      status($('#flowStatus'),error.message,true);
+    } finally {
+      finalController=null;
+      moldRunning=false;
+      syncRenderSteps();
+      syncSavedStatus();
     }
   }
   $('#runMold')?.addEventListener('click',()=>void runMold());
   $('#runFinal')?.addEventListener('click',()=>void runFinal());
+  $('#retryFinal')?.addEventListener('click',()=>void runFinal(true));
+  function syncMaterialChips(){
+    const text=$('#finalPrompt').value;
+    for(const chip of document.querySelectorAll('#renderMaterialChips [data-cmf]')){
+      chip.setAttribute('aria-pressed',String(text.includes(chip.dataset.cmf)));
+    }
+  }
   $('#renderMaterialChips')?.addEventListener('click',event=>{
     const chip=event.target.closest('[data-cmf]');
     if(!chip) return;
@@ -2617,16 +3015,10 @@
       box.value=cur?(cur+'，'+phrase):phrase;
       chip.setAttribute('aria-pressed','true');
     }
-    const moldMat=$('#moldMaterial');
-    if(moldMat&&!moldMat.disabled&&!moldMat.value.trim()) moldMat.value=chip.textContent.trim();
+    box.dispatchEvent(new Event('input',{bubbles:true}));
   });
-  $('#moldReset')?.addEventListener('click',()=>{
-    void store.change(current=>{const target=current.assets[assetId];if(target?.render) target.render={...target.render,mold:null,final:null};})
-      .then(async()=>{doc=await store.read();syncRenderSteps();status($('#flowStatus'),'白模已清除，可以重新生成。');});
-  });
-
   function liveHasContent(current) {
-    return current?.layers?.some(layer=>layer.visible!==false&&(layer.blobId||layer.strokes?.length));
+    return current?.layers?.some(layer=>layer.visible!==false&&(layer.opacity??1)>0&&(layer.blobId||layer.strokes?.length));
   }
   function scheduleLive(pendingStroke) {
     const current=asset();
@@ -2651,61 +3043,82 @@
       scheduleLive();
     }
   }
-  // 高清增强：沿用当前草图、提示词、主题、种子与强度。SD 走 final 档二次采样到 1280×1024；
+  // SD 按选中帧细化，保留原图的提示词和种子。
   // Qwen 走本通道 1024 原生分辨率（输出跟随草图长宽比）。
   function enhanceLive() {
     if(hdBusy||!liveBlob||gesture||saving||!liveEnabled)return;
     const current=asset();
     if(!current||!liveHasContent(current))return;
-    const model=flow.modelPrefs();
-    const qwen=qwenCheckpoint.test(model.checkpoint||'');
     const controller=new AbortController();
+    const hdInput=liveInputSignature(current);
     hdBusy=controller;
     live.cancel();
     cancelCandidates();
     showLive({status:'hd'});
     (async()=>{
-      const exploreSel=exploreOption();
-      let source=null;
-      const imgLayers=visibleImageLayersOf(current);
-      if(exploreSel&&contourGuideEnabled&&imgLayers.length){
-        const guide=await syncContourGuide(current);
-        controller.signal.throwIfAborted();
-        if(guide?.previewBlob) source=await composeContourWithInk(current,guide.previewBlob);
+      const model=flow.resolveLiveModelPrefs?await flow.resolveLiveModelPrefs(flow.modelPrefs(),controller.signal):flow.modelPrefs();
+      const qwen=qwenCheckpoint.test(model.checkpoint||'');
+      const selected=liveBlob;
+      const recipe=frameRecipes.get(selected);
+      if(recipe && (recipe.endpoint!==model.endpoint || recipe.checkpoint!==model.checkpoint))throw new Error('模型已切换，请先生成新的实时预览。');
+      if(recipe?.signature && liveViewIndex===0 && recipe.signature!==liveInputSignature(current)){
+        throw new Error('草图或描述已改变，请先等待最新预览。');
       }
-      if(!source) source=await compose.toPng(current,store);
-      controller.signal.throwIfAborted();
-      const inlineHdPrompt=String($('#studioLivePrompt')?.value||$('#studioPrompt').value||'').trim();
-      const prompt=exploreSel?briefDirective():[
-        inlineHdPrompt||'Industrial design concept preview.',
-        window.WuyingWorkspaceRender.themeDirective(asset()?.theme)
-      ].filter(Boolean).join(' ');
-      const renderApi=window.WuyingWorkspaceRender;
-      const { category, text } = flowBrief();
-      const qwenBrief=[category,text].filter(Boolean).join(' · ');
-      const qwenTheme=[String(asset()?.theme?.text||'').trim(),inlineHdPrompt].filter(Boolean).join('，');
-      const rationalized=exploreSel
-        ? await renderApi.rationalizeSource(current,{brief:qwenBrief,theme:qwenTheme,tier:exploreSel.tier,target:qwen?'qwen':'sd',signal:controller.signal})
-        : null;
-      const hdHasImage = imgLayers.length > 0 && !(exploreSel && contourGuideEnabled);
-      const hdHasInk = (current.layers || []).some(l => l.visible !== false && (l.opacity ?? 1) > 0 && l.kind === 'ink' && l.strokes?.length > 0);
-      const qwenPrompt=exploreSel
-        ? renderApi.buildQwenLivePrompt({ tier:exploreSel.tier, style:exploreSel.style, tendency:exploreSel.tendency, brief:qwenBrief, theme:qwenTheme, rationalizeSummary:rationalized?.summaryZh||'', hasImage:hdHasImage, hasInk:hdHasInk })
-        : [prompt, renderApi.qwenDirective].filter(Boolean).join(' ');
-      const qwenSource=rationalized?.blob || (qwen&&exploreSel&&!hdHasImage ? await renderApi.prepareQwenSketch(source,exploreSel.tier,controller.signal) : source);
-      const hdProgress=(step,total)=>setLiveStepProgress(step,total);
-      const blob=qwen
-        ? (await window.WuyingComfy.renderQwen({
-            endpoint:model.endpoint,checkpoint:model.checkpoint,prompt:qwenPrompt,sourceImage:qwenSource,seed:liveSeed,
-            resolution:1024,steps:12,slot:'qwen-live-hd-'+assetId.slice(0,36),signal:controller.signal,cancelPending:true,onProgress:hdProgress
-          })).blob
-        : await window.WuyingWorkspaceRender.generate({
-          kind:'render',provider:'comfy',source,signal:controller.signal,endpoint:model.endpoint,checkpoint:model.checkpoint,
-          controlnet:model.controlnet,strength:Number($('#studioLiveStrength').value)/100,seed:liveSeed,slot:'live-hd-'+assetId.slice(0,36),
-          liveTier,size:{width:current.width,height:current.height},onProgress:hdProgress,
-          hasImage:hdHasImage,hasInk:hdHasInk,...(exploreSel?{explore:exploreSel}:{}),
-          prompt
-        });
+      const refine=async()=>{
+        if(recipe?.sketch){
+          const frame=window.WuyingWorkspaceRender.modelFrameFor(current);
+          const {blob}=await window.WuyingComfy.renderLive({
+            endpoint:model.endpoint,checkpoint:recipe.checkpoint,prompt:recipe.prompt,negative:recipe.negative,
+            seed:recipe.seed,sourceImage:selected,input:'image',quality:'final',refinePreview:true,
+            latentWidth:frame.width,latentHeight:frame.height,denoiseOverride:.21,
+            slot:'live-hd-'+assetId.slice(0,36),signal:controller.signal,onProgress:setLiveStepProgress
+          });
+          frameRecipes.set(blob,{...recipe,hd:true});
+          return blob;
+        }
+        const exploreSel=exploreOption();
+        let source=null;
+        const imgLayers=visibleImageLayersOf(current);
+        if(exploreSel&&contourGuideEnabled&&imgLayers.length){
+          const guide=await syncContourGuide(current);
+          controller.signal.throwIfAborted();
+          if(guide?.previewBlob) source=await composeContourWithInk(current,guide.previewBlob);
+        }
+        if(!source) source=await compose.toPng(current,store);
+        controller.signal.throwIfAborted();
+        const inlineHdPrompt=String($('#studioLivePrompt')?.value||$('#studioPrompt').value||'').trim();
+        const prompt=exploreSel?[translateDesignHint([inlineHdPrompt,asset()?.theme?.text].filter(Boolean).join('，')),briefDirective()].filter(Boolean).join(' '):[
+          inlineHdPrompt||'Industrial design concept preview.',
+          window.WuyingWorkspaceRender.themeDirective(asset()?.theme)
+        ].filter(Boolean).join(' ');
+        const renderApi=window.WuyingWorkspaceRender;
+        const { category, text } = flowBrief();
+        const qwenBrief=[category,text].filter(Boolean).join(' · ');
+        const qwenTheme=[String(asset()?.theme?.text||'').trim(),inlineHdPrompt].filter(Boolean).join('，');
+        const rationalized=exploreSel&&qwen
+          ? await renderApi.rationalizeSource(current,{brief:qwenBrief,theme:qwenTheme,tier:exploreSel.tier,target:qwen?'qwen':'sd',signal:controller.signal})
+          : null;
+        const hdHasImage = imgLayers.length > 0 && !(exploreSel && contourGuideEnabled);
+        const hdHasInk = (current.layers || []).some(l => l.visible !== false && (l.opacity ?? 1) > 0 && l.kind === 'ink' && l.strokes?.length > 0);
+        const qwenPrompt=exploreSel
+          ? renderApi.buildQwenLivePrompt({ tier:exploreSel.tier, style:exploreSel.style, tendency:exploreSel.tendency, brief:qwenBrief, theme:qwenTheme, rationalizeSummary:rationalized?.summaryZh||'', hasImage:hdHasImage, hasInk:hdHasInk })
+          : [prompt, renderApi.qwenDirective].filter(Boolean).join(' ');
+        const qwenSource=rationalized?.blob || (qwen&&exploreSel&&!hdHasImage ? await renderApi.prepareQwenSketch(source,exploreSel.tier,controller.signal) : source);
+        const hdProgress=(step,total)=>setLiveStepProgress(step,total);
+        return qwen
+          ? (await window.WuyingComfy.renderQwen({
+              endpoint:model.endpoint,checkpoint:model.checkpoint,prompt:qwenPrompt,sourceImage:qwenSource,seed:liveSeed,
+              resolution:1024,steps:12,slot:'qwen-live-hd-'+assetId.slice(0,36),signal:controller.signal,cancelPending:true,onProgress:hdProgress
+            })).blob
+          : await window.WuyingWorkspaceRender.generate({
+            kind:'render',provider:'comfy',source,signal:controller.signal,endpoint:model.endpoint,checkpoint:model.checkpoint,
+            controlnet:model.controlnet,strength:Number($('#studioLiveStrength').value)/100,seed:liveSeed,slot:'live-hd-'+assetId.slice(0,36),
+            liveTier,size:{width:current.width,height:current.height},onProgress:hdProgress,
+            hasImage:hdHasImage,hasInk:hdHasInk,...(exploreSel?{explore:exploreSel}:{}),
+            prompt
+          });
+      };
+      const blob=await refine();
       if(hdBusy!==controller)return;
       pushLiveFrame(blob);
       $('#studioLiveTime').textContent='';
@@ -2719,7 +3132,7 @@
       showLive({status:'failed',error});
       if(!controller.signal.aborted)status($('#studioRunStatus'),'高清增强失败：'+error.message,true);
     }).finally(()=>{
-      if(hdBusy===controller){hdBusy=null;syncLiveLayout();}
+      if(hdBusy===controller){hdBusy=null;syncLiveLayout();if(hdInput!==liveInputSignature(asset()))scheduleLive();}
     });
   }
   function setLive(enabled) {
@@ -2734,7 +3147,7 @@
     $('#studioLivePause').textContent='暂停';
     $('#studioLive').setAttribute('aria-pressed',String(enabled));
     $('#studioLive').textContent=enabled?'实时造型探索：开':'实时造型探索';
-    if(enabled&&!liveSeed)liveSeed=newSeed();
+    if(enabled&&liveSeed===null)liveSeed=newSeed();
     if(!enabled)clearLiveFrames();
     live.resetSignature?.();
     showLive({status:'idle'});
@@ -2775,7 +3188,7 @@
       let before, after, wrote = false;
       doc = await store.change(document => {
         const current = document.assets[assetId];
-        if (!current) throw new Error('这张图已经从工作台移除。');
+        if (!current) throw new Error('这张图已经从设计工作台移除。');
         current.layers ||= [];
         before = track ? clone(current.layers) : null;
         if (update(current.layers,current) === false) return;
@@ -2922,9 +3335,8 @@
   }
 
   function strokeMove(event) {
-    const samples = gesture && gesture.pointer === event.pointerId && typeof event.getCoalescedEvents === 'function'
-      ? (event.getCoalescedEvents().length ? event.getCoalescedEvents() : [event])
-      : [event];
+    const batch = gesture?.pointer === event.pointerId && event.getCoalescedEvents?.();
+    const samples = batch?.length ? batch : [event];
     hoverPoint = pointAt(samples[samples.length - 1]);
     if (!gesture || gesture.pointer !== event.pointerId) {
       scheduleOverlayDraw();
@@ -2998,7 +3410,14 @@
   function endPointer(event, cancelled) {
     if (!gesture || gesture.pointer !== event.pointerId) return;
     if (overlayRaf) { cancelAnimationFrame(overlayRaf); overlayRaf = 0; }
-    if (!cancelled) strokeMove(event);
+    if (!cancelled && gesture.mode === 'ink') {
+      const points = gesture.stroke.points;
+      const end = pointAt(event), last = points.at(-1);
+      if (!end.p && last?.p) end.p = last.p;
+      if (event.shiftKey && gesture.startPoint) gesture.stroke.points = [gesture.startPoint, end];
+      else if (points.length >= 12000 || (last && Math.hypot(last.x-end.x,last.y-end.y)<.0001)) points[points.length-1] = end;
+      else points.push(end);
+    } else if (!cancelled) strokeMove(event);
     const finished = gesture;
     gesture = null;
     liveMovePoint = null;
@@ -3065,7 +3484,7 @@
     syncProvider();
     try{
       profiles=await window.WuyingPlatformApi.fillSelect(select,settings.apiProfileId,{signal:controller.signal});
-      status($('#studioConnectionStatus'),select.value?'请选择要用的图片接口。':'在后台管理添加支持图片编辑的接口。');
+      status($('#studioConnectionStatus'),select.value?'请选择要用的图片接口。':'在设置添加支持图片编辑的接口。');
     }catch(error){
       if(!controller.signal.aborted) status($('#studioConnectionStatus'),error.message,true);
     }finally{
@@ -3133,7 +3552,7 @@
       if (connecting !== controller) return;
       settings.checkpoints = found.checkpoints;
       settings.controlnets = found.controlnets;
-      options($('#studioCheckpoint'),found.checkpoints,settings.checkpoint);
+      options($('#studioCheckpoint'),found.checkpoints,flow.preferredCheckpoint(found.checkpoints,settings.checkpoint,endpoint));
       options($('#studioControlnet'),found.controlnets,settings.controlnet,true);
       status($('#studioConnectionStatus'),found.checkpoints.length ? '已连接，选择要使用的模型。' : '服务在线，未发现基础模型。',!found.checkpoints.length);
     } catch (error) {
@@ -3189,7 +3608,7 @@
   function rerunRequest(job) {
     const prior = job.settings || {};
     return {
-      rerunOf:job.id,sourceId:assetId,provider:settings.provider,apiProfileId:settings.apiProfileId,
+      rerunOf:job.id,fromProductStudio:true,sourceId:assetId,provider:settings.provider,apiProfileId:settings.apiProfileId,
       endpoint:settings.endpoint,checkpoint:settings.checkpoint,controlnet:settings.controlnet,
       ...(prior.influence !== undefined ? {influence:prior.influence} : {}),
       strength:prior.strength,quantity:prior.quantity
@@ -3275,6 +3694,7 @@
       running = undefined;
       runningInfo = undefined;
       refresh();
+      syncSavedStatus();
     }
   }
 
@@ -3336,18 +3756,33 @@
     try {
       await pending;
       const candidate = pickedOutput();
-      const blobId = showInput ? doc?.jobs?.[picked?.jobId]?.inputBlobId : candidate?.blobId;
-      const blob = blobId ? await store.getBlob(blobId) : await compose.toPng(asset(),store);
+      const display=displayedAsset(asset());
+      const source=!!candidate&&showInput;
+      const blobId = source ? doc?.jobs?.[picked?.jobId]?.inputBlobId : candidate?.blobId;
+      let blob = blobId ? await store.getBlob(blobId) : await compose.toPng(display,store,{includeDraft:document.body.dataset.module!=='sketch'});
       if (!blob) throw new Error('无法读取要导出的图像。');
-      const rawName = (candidate?.name || asset().name || '').trim().replace(/[<>:"/\\|?*]/g,'-');
-      const looksHash = /^[0-9a-f_-]{16,}$/i.test(rawName);
-      const filename = (!rawName || looksHash)
-        ? ((project?.name || '物映') + '-' + (asset()?.name && !/^[0-9a-f_-]{16,}$/i.test(asset().name) ? asset().name : '导出')).replace(/[<>:"/\\|?*]/g,'-')
+      if (blob.type !== 'image/png') {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+          canvas.getContext('2d').drawImage(bitmap,0,0);
+          blob = await new Promise(resolve => canvas.toBlob(resolve,'image/png'));
+          if (!blob) throw new Error('PNG 编码失败，请缩小画布后重试。');
+        } finally { bitmap.close(); }
+      }
+      const rawName = (source?asset().name+'-源图':candidate?.name || display.name || '').trim().replace(/[<>:"/\\|?*]/g,'-');
+      const looksGeneric = !rawName || /^[0-9a-f_-]{16,}$/i.test(rawName) || /^(提示渲染|快速渲染|平面色块|高清精修|生成视角)\s*\d*$/i.test(rawName);
+      const angleTag = renderState().mold?.view ? viewLabel(renderState().mold.view) : '';
+      const safeAsset = asset()?.name && !/^[0-9a-f_-]{16,}$/i.test(asset().name) ? asset().name : '';
+      const filename = looksGeneric
+        ? [project?.name || '物映', angleTag || safeAsset || '导出'].filter(Boolean).join('-').replace(/[<>:"/\\|?*]/g,'-')
         : rawName;
       const href = URL.createObjectURL(blob);
       const download = document.createElement('a');
       download.href = href;
-      download.download = filename + (blob.type === 'image/jpeg' ? '.jpg' : blob.type === 'image/webp' ? '.webp' : '.png');
+      download.download = filename.replace(/\.(png|jpe?g|webp)$/i,'') + '.png';
       download.click();
       setTimeout(() => URL.revokeObjectURL(href),1000);
     } catch (error) {
@@ -3383,7 +3818,7 @@
 
   function keyboard(event) {
     if (event.defaultPrevented || event.target?.closest?.('input,textarea,select,dialog,[contenteditable]')) return;
-    if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    if (event.code === 'KeyF' && event.shiftKey && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey) {
       event.preventDefault();
       setFocusCanvas();
       return;
@@ -3421,7 +3856,7 @@
   }
 
   async function init() {
-    if (!project) { loadError(new Error('从工作台打开一张图像。')); return; }
+    if (!project) { loadError(new Error('从设计工作台打开一张图像。')); return; }
     try {
       if (!compose || !flow || !regions || !window.WuyingWorkspace) throw new Error('工作室资源暂时无法加载。');
       store = window.WuyingWorkspace.open(projectId);
@@ -3432,13 +3867,12 @@
           .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))[0];
         if (latest) {
           assetId = latest.id;
-          $('#studioClose').href = boardSelection();
           const sp = new URLSearchParams(location.search);
           sp.set('asset', assetId);
           history.replaceState(null, '', location.pathname + '?' + sp.toString());
         }
       }
-      if (!assetId || !asset()) throw new Error('找不到这张图，请从工作台重新打开。');
+      if (!assetId || !asset()) throw new Error('找不到这张图，请从设计工作台重新打开。');
       // P1 数据模型迁移：带旧部件草稿的方案，打开时一次性生成 design 结构（保留 draft 回退）
       if (designModel.needsMigration(asset())) {
         doc = await store.change(current => {
@@ -3448,8 +3882,13 @@
       }
       settings = await flow.modelPrefs() || {};
       $('#studioShell').hidden = false;
-      // 阶段轨道：支持 ?stage= 直达（精细微调返回三视图等），并持久化到 asset.flow.stage。
-      const requestedStage=new URLSearchParams(location.search).get('stage');
+      // 阶段轨道：支持 ?stage= 直达（造型推敲返回三视图等），并持久化到 asset.flow.stage。
+      const route=new URLSearchParams(location.search);
+      const requestedStage=new Map([['explore','sketch'],['present','render']]).get(route.get('stage')) || route.get('stage') || 'sketch';
+      $('#studioClose').href=boardSelection();
+      $('#studioReturn').href=boardUrl;
+      WuyingNav.assets(()=>doc,store);
+
       if(requestedStage==='refine' && (asset().draft || liveHasContent(asset()))){await toRefine();return;}
       if(flowStages.includes(requestedStage)&&flowState().stage!==requestedStage){
         await setFlowStage(requestedStage);
@@ -3467,14 +3906,33 @@
       saved('已保存','saved');
       syncLiveModelSelect();
       refresh();
+      const draftPrompt=finishDraft('prompt');
+      if(draftPrompt!==null){$('#finalPrompt').value=draftPrompt;syncMaterialChips();syncRenderSteps()}
+      await restoreFinalAttempt(true).catch(error=>status($('#flowStatus'),error.message,true));
+      clayReady=true;scheduleClay();
+      const jobId=route.get('compare');
+      if(jobId && doc.jobs[jobId]?.sourceId===assetId){
+        const url=new URL(location.href);
+        url.searchParams.delete('compare');
+        url.searchParams.delete('compareOutput');
+        history.replaceState(null,'',url);
+        openCompare(jobId,route.get('compareOutput'));
+      }
     } catch (error) { loadError(error); }
   }
 
-  $('#studioClose').addEventListener('click',async event => {
+  for(const exit of document.querySelectorAll('#studioClose')) exit.addEventListener('click',async event => {
+    if(finalController&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){
+      if(!window.confirm('精细渲染正在进行。离开会中断渲染，返回后可按原输入重试。要离开当前页面吗？')){
+        event.preventDefault();
+        return;
+      }
+      finalLeaveApproved=true;
+    }
     if (!saving) return;
     event.preventDefault();
     await pending;
-    location.assign(boardSelection());
+    if($('#studioSaved').dataset.state!=='error') location.assign(exit.href);
   });
   $('#studioAddLayer').addEventListener('click',() => void addInk());
   $('#studioScenePhoto').addEventListener('click',() => $('#studioSceneFile').click());
@@ -3563,9 +4021,6 @@
   $('#quickPrompt')?.addEventListener('input', () => {
     const val = $('#quickPrompt').value;
     $('#studioPrompt').value = val;
-    if (document.body.dataset.module === 'render' && !$('#studioMoreTools')?.open && $('#finalPrompt')) {
-      $('#finalPrompt').value = val;
-    }
   });
   $('#quickPrompt')?.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.isComposing) {
@@ -3574,9 +4029,14 @@
     }
   });
   $('#finalPrompt')?.addEventListener('input', () => {
-    if ($('#quickPrompt') && document.activeElement !== $('#quickPrompt')) {
-      $('#quickPrompt').value = $('#finalPrompt').value;
-    }
+    finishDraft('prompt',$('#finalPrompt').value);
+    syncMaterialChips();
+    syncRenderSteps();
+  });
+  $('#moldMaterial').addEventListener('input',event=>{
+    const input=event.currentTarget;
+    if(input.dataset.mold)finishDraft('material:'+input.dataset.mold,input.value);
+    syncRenderSteps();
   });
   $('#quickStrength')?.addEventListener('input', () => {
     const main = $('#studioStrength');
@@ -3589,11 +4049,14 @@
     main.value = $('#quickStyle').value;
     main.dispatchEvent(new Event('change', { bubbles: true }));
   });
+  $('#studioMoreTools').addEventListener('toggle',syncQuickDock);
   $('#quickGenerate')?.addEventListener('click', () => {
-    const isRender = document.body.dataset.module === 'render';
-    if (isRender && !$('#studioMoreTools')?.open && $('#finalRun') && !$('#finalRun').disabled) {
-      $('#finalRun').click();
-      return;
+    if(document.body.dataset.module==='render'&&!$('#studioMoreTools').open)return;
+    const qp=$('#quickPrompt')?.value?.trim()||'';
+    const tb=$('#studioThemeBrief');
+    if(qp&&tb&&!tb.value.trim()){
+      tb.value=qp;
+      tb.dispatchEvent(new Event('change',{bubbles:true}));
     }
     if (!$('#studioGenerate').disabled) void generate();
   });
@@ -3639,6 +4102,26 @@
     $('#studioLiveStrengthValue').textContent=event.target.value+'%';
   });
   $('#studioLiveStrength').addEventListener('change',()=>scheduleLive());
+  $('#liveInfo').addEventListener('click',()=>{
+    const frame=frameRecipes.get(liveBlob);
+    const model=flow.modelPrefs();
+    $('#recipeModel').textContent=(frame?.hd?'高清增强 · ':frame?'实时预览 · ':'当前设置 · ')+(frame?.checkpoint||model.checkpoint||'未选择模型');
+    $('#recipeControl').textContent=frame
+      ? (frame.hd?'使用选中图像细化，原图轮廓引导':'轮廓引导')+' · '+(frame.controlnet||'未启用')+(frame.palette?' · 已按闭合区域引导配色':'')
+      : '已配置轮廓引导 · '+(model.controlnet||'自动选择');
+    $('#recipeText').value=frame?.prompt||'当前没有可查看的 SD 出图记录';
+    $('#recipeNote').textContent=!frame?'输入种子后可重试当前画布。':/[\u3400-\u9fff]/.test(frame.prompt)
+      ? '部分词语保留了中文，当前模型可能无法准确理解，可补充英文。'
+      : '相同模型、画布、描述与种子有助于复现结果。';
+    $('#recipeSeed').value=frame?.seed??liveSeed;
+    $('#liveRecipe').showModal();
+  });
+  $('#liveRecipe form').addEventListener('submit',event=>{
+    if(event.submitter?.value!=='apply')return;
+    liveSeed=Number($('#recipeSeed').value);
+    live.resetSignature?.();
+    setLivePaused(false);
+  });
   $('#studioLiveSeed').addEventListener('click',()=>{liveSeed=newSeed();live.resetSignature?.();scheduleLive();});
   $('#studioLiveContour')?.addEventListener('click',()=>{
     contourGuideEnabled=!contourGuideEnabled;
@@ -3646,6 +4129,46 @@
     if(contourOverlay) contourOverlay.hidden=!contourGuideEnabled||!contourOverlayUrl;
     live.resetSignature?.();
     if(liveEnabled) scheduleLive();
+  });
+  $('#renderLiveToggle')?.addEventListener('click',()=>{
+    $('#studioLive')?.click();
+  });
+  $('#openSceneBoard')?.addEventListener('click',()=>{
+    const target='shape-studio.html?project='+encodeURIComponent(project.id)+'&asset='+encodeURIComponent(assetId)+'&scene=1';
+    location.href=target;
+  });
+  let pickedLiveScene='', pickedLiveLight='';
+  const applyLiveAssistChip=()=>{
+    const cleaned=($('#finalPrompt')?.value||'')
+      .replace(/(?:^|[，,]\s*)(纯净浅灰影棚摄影|温润胡桃木桌面环境|极简浅灰建筑墙面环境|户外自然草地阳光环境|柔和棚拍漫反射主光|清澈自然日光|温馨室内夜景氛围光|柔和自然窗边侧光)/g,'')
+      .replace(/^[，,\s]+|[，,\s]+$/g,'');
+    const parts=[cleaned,pickedLiveScene,pickedLiveLight].filter(Boolean);
+    const next=parts.join('，');
+    if($('#finalPrompt')) $('#finalPrompt').value=next;
+    if($('#studioLivePrompt')) $('#studioLivePrompt').value=next;
+    if(liveEnabled){ clearTimeout(livePromptTimer); livePromptTimer=setTimeout(()=>scheduleLive(),250); }
+  };
+  for(const btn of document.querySelectorAll('#renderSceneChips [data-live-scene]')){
+    btn.addEventListener('click',()=>{
+      pickedLiveScene=pickedLiveScene===btn.dataset.liveScene?'':btn.dataset.liveScene;
+      for(const b of document.querySelectorAll('#renderSceneChips [data-live-scene]')) b.setAttribute('aria-pressed',String(b.dataset.liveScene===pickedLiveScene));
+      applyLiveAssistChip();
+    });
+  }
+  for(const btn of document.querySelectorAll('#renderLightChips [data-live-light]')){
+    btn.addEventListener('click',()=>{
+      pickedLiveLight=pickedLiveLight===btn.dataset.liveLight?'':btn.dataset.liveLight;
+      for(const b of document.querySelectorAll('#renderLightChips [data-live-light]')) b.setAttribute('aria-pressed',String(b.dataset.liveLight===pickedLiveLight));
+      applyLiveAssistChip();
+    });
+  }
+  $('#finalPrompt')?.addEventListener('input',()=>{
+    if(liveEnabled){
+      const lp=$('#studioLivePrompt');
+      if(lp) lp.value=$('#finalPrompt').value;
+      clearTimeout(livePromptTimer);
+      livePromptTimer=setTimeout(()=>scheduleLive(),450);
+    }
   });
   for(const button of document.querySelectorAll('[data-explore-tier]'))button.addEventListener('click',()=>{
     if(explore.tier===button.dataset.exploreTier)return;
@@ -3688,6 +4211,7 @@
     status($('#studioRunStatus'),'已把这一帧作为半透明底图放回画布，可以直接在上面描下一稿。');
   });
   for(const button of document.querySelectorAll('[data-live-tier]'))button.addEventListener('click',()=>{
+    if(liveTier===button.dataset.liveTier)return;
     liveTier=button.dataset.liveTier;
     for(const item of document.querySelectorAll('[data-live-tier]'))item.setAttribute('aria-pressed',String(item===button));
     scheduleLive();
@@ -3833,9 +4357,8 @@
     const button = $('#studioPromoteResult');
     button.disabled = true;
     try {
-      await pending;
-      doc = await store.change(current => { flow.promoteOutput(current,picked.jobId,candidate.id); });
-      status($('#studioRunStatus'),'已放到工作台。返回工作台后可从这张图接下一轮操作。');
+      await promoteCandidate(picked.jobId,candidate);
+      status($('#studioRunStatus'),'已放到设计工作台。返回设计工作台后可从这张图接下一轮操作。');
     } catch (error) {
       status($('#studioRunStatus'),error.message,true);
     } finally { syncResults(); }
@@ -3862,13 +4385,11 @@
     const button = $('#studioComparePromote');
     button.disabled = true;
     try {
-      await pending;
-      const jobId = compareState.jobId;
-      doc = await store.change(current => { flow.promoteOutput(current,jobId,chosen.id); });
+      await promoteCandidate(compareController.state.jobId,chosen);
       renderCompare();
-      status($('#studioCompareStatus'),'已放到工作台。');
+      status($('#studioCompareStatus'),'已放到设计工作台。');
     } catch (error) {
-      status($('#studioCompareStatus'),'放到工作台失败：' + error.message,true);
+      status($('#studioCompareStatus'),'放到设计工作台失败：' + error.message,true);
       renderCompare();
     } finally { syncResults(); }
   });
@@ -3925,11 +4446,13 @@
     clearTimeout(livePromptTimer);
     candidateToken+=1;
     clearTimeout(candidateTimer);
+    clearTimeout(finalStatusTimer);
     candidateTimer=0;
     live.cancel();
     candidateAbort?.abort();
     candidateAbort=null;
     hdBusy?.abort();
+    finalController?.abort();
     running?.abort();
     const key = stageViewKey();
     if (key) {

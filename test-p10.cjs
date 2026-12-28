@@ -137,3 +137,20 @@ test('P10: 用户主动取消 AbortError 不触发本机回落', async () => {
   );
   assert.equal(calls.some(c => c.kind === 'qwen'), false);
 });
+
+test('指环成图在本机和接口失败回落时沿用机位输入，普通产品不改变采样',async()=>{
+  const {render,calls,png}=makeRenderHarness();
+  const source=png('camera'),size={width:1024,height:757};
+  const opts={kind:'render',source,size,prompt:'satin',productCamera:{azimuth:328,elevation:18},grip:true,
+    endpoint:'http://127.0.0.1:8188',checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors',seed:1};
+  await render.generate(opts);
+  await render.generate({...opts,provider:'imageapi',apiProfile:{id:'test',revision:1},fallbackCheckpoint:opts.checkpoint});
+  await render.generate({...opts,grip:false});
+  assert.deepEqual(calls.filter(c=>c.kind==='qwen').map(c=>c.fittedSize),[size,size,undefined]);
+  await render.generate({...opts,checkpoint:'v1-5-pruned-emaonly-fp16.safetensors'});
+  const sd=calls.find(c=>c.kind==='live');
+  assert.equal(sd.refinePreview,true);
+  assert.equal(sd.denoiseOverride,.20);
+  assert.equal(sd.latentWidth,sd.finalWidth);
+  assert.equal(sd.latentHeight,sd.finalHeight);
+});

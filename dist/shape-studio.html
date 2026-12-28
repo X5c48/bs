@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#1a1a1c">
-  <title>部件推敲 · 物映</title>
+  <title>造型推敲 · 物映</title>
   <link rel="icon" href="assets/icon.svg">
   <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="shape-studio.css">
+  <script defer src="project-nav.js"></script>
   <script src="project-store.js" defer></script>
   <script src="workspace-store.js" defer></script><script src="workspace-account.js" defer></script>
   <script src="media-cache.js" defer></script>
@@ -24,58 +25,87 @@
   <script src="block-render.js" defer></script>
   <script src="scene-board.js" defer></script>
   <script src="shape-scene-controller.js" defer></script>
+  <script src="clay-assembly.js" defer></script>
+  <script src="product-input.js" defer></script>
+  <script src="sculta-clay.js" defer></script>
   <script src="shape-peek.js" defer></script>
+  <script src="ortho-sheet.js" defer></script>
   <script src="platform-api.js" defer></script>
   <script src="vectorize.js" defer></script>
   <script src="compute-client.js" defer></script>
   <script src="shape-studio.js" defer></script>
+  <link rel="stylesheet" href="project-nav.css">
 </head>
 <body>
   <header class="shape-header">
-    <a class="shape-button" id="shapeBack" href="files.html">← 工作台</a>
-    <div class="shape-title"><span id="shapeProject"></span><h1 id="shapeTitle">部件推敲</h1></div>
-    <button type="button" class="shape-button focus-toggle" id="shapeFocusToggle" aria-pressed="false" title="折叠两侧面板进入纯净画布（快捷键 Tab）">纯净画布</button>
-    <a class="shape-button" id="file1Review" href="/workbench.html?project=552d4a26-87ad-4321-a6a0-fb992153ca0f" hidden>测试文档副本</a><a class="shape-button" id="shapeImage" href="files.html" hidden>图像编辑室</a>
+    <div class="wy-identity">
+    <a class="shape-button" id="shapeBack" href="files.html">← 设计工作台</a>
+    <div class="shape-title"><span id="shapeProject"></span><h1 id="shapeTitle">造型推敲</h1></div>
+    </div>
+    <nav class="flow-rail shape-rail" id="shapeFlowRail" aria-label="编辑模式" hidden>
+    <a class="flow-step" id="railSketch" href="#"><b>草图探索</b></a>
+    <span class="flow-step is-active" data-stage="refine" aria-current="page"><b>造型推敲</b></span>
+    <a class="flow-step" id="railRender" href="#"><b>产品呈现</b></a>
+  </nav>
+    <div class="header-actions"><span id="navSaved" role="status">载入中</span>
+    <button type="button" class="shape-button focus-toggle" id="shapeFocusToggle" aria-pressed="false" title="折叠两侧面板进入纯净画布（快捷键 Shift+F）" aria-keyshortcuts="Shift+F">纯净画布</button>
+    <button type="button" class="wy-assets" aria-haspopup="dialog" disabled>项目资产</button>
+    <a class="shape-button" id="file1Review" href="/workbench.html?project=552d4a26-87ad-4321-a6a0-fb992153ca0f" hidden>测试文档副本</a><a class="wy-settings" href="admin.html" hidden>设置</a></div>
   </header>
   <p id="shapeStatus" class="shape-status" role="status" aria-live="polite"></p>
-  <nav class="flow-rail shape-rail" id="shapeFlowRail" aria-label="造型流程阶段" hidden>
-    <a class="flow-step" id="railSketch" href="#"><b>草图造型</b><small>返回图像编辑</small></a>
-    <span class="flow-arrow" aria-hidden="true">→</span>
-    <span class="flow-step is-active" data-stage="refine"><b>精细微调</b><small>节点线条 · 锁定</small></span>
-    <span class="flow-arrow" aria-hidden="true">→</span>
-    <a class="flow-step" id="railRender" href="#"><b>产品渲染</b><small>三视图 · 自由视角</small></a>
-  </nav>
+
   <main id="shapeShell" class="shape-shell" hidden>
     <aside class="shape-parts" aria-labelledby="partListTitle">
-      <header class="shape-section-head"><h2 id="partListTitle">部件</h2><span id="partCount"></span></header>
-      <div class="shape-tools" role="group" aria-label="创建部件">
-        <button type="button" id="tracePart" aria-pressed="false">描轮廓</button>
-        <button type="button" id="addRectangle">矩形</button>
-        <button type="button" id="addEllipse">椭圆</button>
+      <div class="shape-parts-top">
+        <header class="shape-section-head"><h2 id="partListTitle">部件</h2><span id="partCount"></span></header>
+        <div class="shape-tools" role="group" aria-label="创建部件">
+          <button type="button" id="tracePart" aria-pressed="false">描轮廓</button>
+          <button type="button" id="addRectangle">矩形</button>
+          <button type="button" id="addEllipse">椭圆</button>
+        </div>
       </div>
-      <button type="button" id="removePart" class="shape-danger">删除选中部件</button>
       <ul id="shapeParts"></ul>
+      <div class="shape-parts-footer">
+        <button type="button" id="removePart" class="shape-danger">删除选中部件</button>
+      </div>
     </aside>
     <section class="shape-workspace" aria-label="部件草稿画布">
       <div class="shape-stage-tools">
         <span id="shapeDimensions"></span>
-        <button type="button" id="undoDraft" title="撤回 (Ctrl+Z)" disabled>撤回</button>
-        <button type="button" id="redoDraft" title="重做 (Ctrl+Y)" disabled>重做</button>
-        <button type="button" id="marqueeTool" aria-pressed="false" title="在画布上拖出选框批量选中部件（也可直接在空白处拖动框选）">框选</button>
-        <button type="button" id="selectAllParts" title="全选所有部件 (Ctrl+A)">全选</button>
-        <button type="button" id="splitPart" aria-pressed="false" title="在选中的未锁定部件上画一条线，将其一分为二">切分部件</button>
-        <button type="button" id="mergeParts" title="将 2 个及以上选中的未锁定部件合并为一个部件" disabled>合并部件</button>
-        <label id="triToggleWrap" hidden><input id="triToggle" type="checkbox"> 三视图</label>
-        <label id="referenceToggle" hidden><input id="showReference" type="checkbox" checked> 底图</label>
+        <div class="stage-tool-group">
+          <button type="button" id="undoDraft" title="撤回 (Ctrl+Z)" disabled>撤回</button>
+          <button type="button" id="redoDraft" title="重做 (Ctrl+Y)" disabled>重做</button>
+        </div>
+        <div class="stage-tool-group">
+          <button type="button" id="marqueeTool" aria-pressed="false" title="在画布上拖出选框批量选中部件（也可直接在空白处拖动框选）">框选</button>
+          <button type="button" id="selectAllParts" title="全选所有部件 (Ctrl+A)">全选</button>
+        </div>
+        <div class="stage-tool-group">
+          <label id="triToggleWrap" hidden><input id="triToggle" type="checkbox"> 三视图</label>
+          <label id="referenceToggle" hidden><input id="showReference" type="checkbox" checked> 底图</label>
+        </div>
         <button type="button" id="loadExample" hidden>载入台灯示例</button>
-        <select id="splitGranularity" hidden aria-label="轮廓拆分粒度" title="调整轮廓线分件灵敏度：粗分聚焦大部件，精细保留车窗/细节">
-          <option value="coarse">粗分部件</option>
-          <option value="standard" selected>标准拆分</option>
-          <option value="fine">精细拆分</option>
-        </select>
-        <button type="button" id="vectorize" hidden title="识别底图轮廓线与分件接缝，自动拆分为可独立编辑的部件">识别轮廓拆分部件</button>
+        <div class="stage-tool-group">
+          <select id="splitGranularity" hidden aria-label="轮廓拆分粒度" title="调整轮廓线分件灵敏度：粗分聚焦大部件，精细保留车窗/细节">
+            <option value="coarse">粗分部件</option>
+            <option value="standard" selected>标准拆分</option>
+            <option value="fine">精细拆分</option>
+            <option value="structure">产品结构拟合</option>
+          </select>
+          <button type="button" id="vectorize" hidden title="识别底图轮廓线与分件接缝，自动拆分为可独立编辑的部件">自动分件</button>
+          <button type="button" id="jumpComparison" class="shape-jump-btn" hidden title="滚动到下方的部件对照与候选结果">部件对照 ↓</button>
+        </div>
       </div>
-      <small>正视图：空白处拖动画框可框选，Ctrl+A 全选，Ctrl+Z 撤回；双击轮廓加点，Delete 删除选中节点或部件。拖橙色手柄调曲率，Shift+点选增减多选。</small>
+      <div class="part-review">
+        <span id="reviewCount"></span>
+          <button type="button" id="splitPart" aria-pressed="false" title="在选中的未锁定部件上画一条线，将其一分为二">切分部件</button>
+          <button type="button" id="samPickPart" aria-pressed="false" title="用本机 SAM 2.1 在底图上点一下即可精准抠出单个部件">点选分件</button>
+          <button type="button" id="mergeParts" title="将 2 个及以上选中的未锁定部件合并为一个部件" disabled>合并部件</button>
+        <span id="localSplitSlot"></span>
+        <button type="button" id="partMap" aria-pressed="true" title="只在核对分件时显示区分色，不改变产品配色">分色核对</button>
+        <button type="button" id="reviewSource" hidden aria-pressed="false">对照原图</button>
+        <details><summary>操作提示</summary><p>拖动空白处框选，Shift 加选，双击轮廓加点。拖动橙色手柄调整曲率。Ctrl+A 全选，Ctrl+Z 撤回。</p></details>
+      </div>
       <div class="shape-stage" id="shapeStage">
         <div class="shape-sheet" id="shapeSheet">
           <img id="shapeReference" alt="" hidden draggable="false">
@@ -111,7 +141,7 @@
             <span class="live-time" id="scenePreviewTime"></span>
             <button type="button" id="scenePreviewRetry" hidden>重试</button>
             <button type="button" class="shape-primary" id="sceneAdopt" disabled>采用为版本</button>
-            <button type="button" id="sceneToRender" disabled title="把当前实时辅助生成的实景图带入「产品渲染」阶段">以此图进渲染</button>
+            <button type="button" id="sceneToRender" disabled title="把当前实时辅助生成的实景图带入「产品呈现」阶段">以此图进渲染</button>
           </figcaption>
         </figure>
         <div class="scene-dock" id="sceneDock" hidden aria-label="实时场景工具坞">
@@ -159,14 +189,107 @@
           </div>
         </div>
       </div>
-      <p id="shapeHint" class="shape-hint"></p>
+      <p id="shapeHint" class="shape-hint" hidden></p>
     </section>
     <aside class="shape-properties" aria-label="部件参数与推敲">
-        <aside id="shapePeek" class="shape-peek" hidden>
-          <header><b>体块预览</b><small id="peekAngleReadout">拖拽旋转视角</small><button type="button" class="peek-reset" id="peekResetBtn" title="复位等轴视角">复位</button></header>
-          <svg id="peekSvg" role="img" aria-label="三维体块预览"></svg>
-        </aside>
-        <section class="shape-controls scene-group" id="sceneGroup" aria-labelledby="sceneHeading">
+      <section id="partGuide" class="step-guide">
+        <strong></strong><p></p><button type="button"></button>
+      </section>
+      <div class="shape-prop-head">
+        <header class="shape-section-head"><h2 id="partTitle">部件参数</h2><button type="button" id="toggleLock" hidden></button><button type="button" id="lockOthers" hidden title="选中件解锁，其余部件锁定">只改选中件</button></header>
+        <div id="partCurrentBar" class="part-current-bar" hidden aria-live="polite">
+          <span class="part-current-swatch" id="partCurrentSwatch" hidden></span>
+          <div class="part-current-info">
+            <strong id="partCurrentName">未选中部件</strong>
+            <small id="partCurrentMeta"></small>
+          </div>
+          <span class="part-current-badge" id="partCurrentBadge"></span>
+        </div>
+      </div>
+      <div class="shape-prop-body">
+        <details class="shape-more shape-task" id="peekSection" open>
+          <summary>体块预览</summary>
+          <aside id="shapePeek" class="shape-peek" hidden>
+            <header><b>体块预览</b><small id="peekAngleReadout">拖拽旋转视角</small><button type="button" class="peek-reset" id="peek3dToggle" hidden aria-pressed="false" title="在原图平面编辑与 3D 体块试看间切换">试看 3D</button><button type="button" class="peek-reset" id="peekSolo" aria-pressed="false" title="仅预览选中部件，不改变装配和渲染">单看</button><button type="button" class="peek-reset" id="peekExpand" aria-expanded="false">放大</button><button type="button" class="peek-reset" id="peekResetBtn" title="复位等轴视角">复位</button></header>
+            <div id="peekModeBanner" class="peek-mode-banner" hidden><span>原图平面编辑 · 点击「体块预览」查看分件装配</span></div>
+            <button type="button" id="peekSeparate" aria-pressed="false" title="拉开部件间距检查粘连，不修改方案">分开展示</button>
+            <button type="button" id="peekGrip" hidden aria-pressed="false" title="切换指环曲面与原始分件，进入产品呈现时沿用当前选择。">推测装配</button>
+            <button type="button" id="peekMesh3d" hidden aria-pressed="false" title="用本机开源 Hunyuan3D-2 + BiRefNet 重建真实三维弧度体块，与产品呈现共享网格缓存">真 3D 体块</button>
+            <div class="peek-viewport">
+            <canvas id="peekClay" hidden aria-hidden="true"></canvas>
+            <svg id="peekSvg" role="img" aria-label="三维体块预览"></svg></div>
+          </aside>
+        </details>
+      <p id="choosePart" class="shape-muted">添加或选中一个部件，查看它的位置、尺寸和角度。</p>
+      <div id="shapePartDetails" hidden>
+        <details class="shape-more shape-task" id="partParamsSection">
+          <summary>尺寸、位置与白模形状</summary>
+          <form id="partForm">
+            <fieldset id="partFields">
+              <label class="wide" for="partName">名称<input id="partName" maxlength="60" required></label>
+              <label for="partX">中心 X（px）<input id="partX" type="number" step="any" required></label>
+              <label for="partY">中心 Y（px）<input id="partY" type="number" step="any" required></label>
+              <label for="partWidth">宽度（px）<input id="partWidth" type="number" step="any" min="3" required></label>
+              <label for="partHeight">高度（px）<input id="partHeight" type="number" step="any" min="3" required></label>
+              <label for="partDepth">厚度（px）<input id="partDepth" type="number" step="any" min="4" required></label>
+              <label for="partZ">前后位置（px）<input id="partZ" type="number" step="any" required title="负值靠前，正值靠后"></label>
+              <label class="wide" for="partSurface">呈现白模形状
+                <select id="partSurface">
+                  <option value="">自动沿用轮廓</option><option value="case">圆角壳体</option>
+                  <option value="disc">圆盘 / 镜片</option><option value="barrel">横向筒体</option>
+                  <option value="nozzle">渐缩喷嘴（左端窄）</option><option value="vessel">竖向曲面</option>
+                  <option value="ring">圆形通孔</option><option value="frame">圆角框通孔</option>
+                </select>
+              </label>
+              <label id="partWallLabel" hidden>孔壁占半径（%）<input type="number" min="5" max="80" id="partWall" value="18" required></label>
+              <small class="wide" id="surfaceHelp" hidden>按部件宽高和厚度生成，保存后在产品呈现查看。原描线保持不变。</small>
+              <label for="partAngle">角度（°）<input id="partAngle" type="number" step="any" min="-180" max="180" required></label>
+              <label id="partScaleWrap">等比缩放（%）<input type="number" id="partScale" value="100" min="1"></label>
+              <button type="button" id="scaleApply">应用缩放</button>
+            </fieldset>
+          </form>
+        </details>
+        <details class="shape-more shape-task" id="tidyTools">
+          <summary id="tidyTitle">调整轮廓形状</summary>
+        <section class="shape-controls" aria-labelledby="tidyTitle">
+          <p class="shape-muted" id="tidyHint">把描线轮廓吸附成标准几何；节点保留，随时可以再拖回手绘感。</p>
+          <div class="shape-tools">
+            <button type="button" id="tidySuggest" class="wide">按建议规整</button>
+          </div>
+          <div class="shape-tools" role="group" aria-label="手动规整为标准形">
+            <button type="button" data-tidy="circle">圆</button>
+            <button type="button" data-tidy="ellipse">椭圆</button>
+            <button type="button" data-tidy="rectangle">矩形</button>
+            <button type="button" data-tidy="rounded">圆角矩形</button>
+            <button type="button" data-tidy="compound" title="基于手绘阶梯/L形轮廓自动拉直正交边，保留全部拐角特征">复合矩形</button>
+            <button type="button" data-tidy="curve" title="自动平滑轮廓线并生成完整可调的贝塞尔曲线（保留尖角，可拖橙色手柄微调）">平滑曲线</button>
+          </div>
+        </section>
+        </details>
+        <details class="shape-more shape-task" id="shapeMoreTools" hidden>
+          <summary>规则推敲 · 生成候选</summary>
+          <section class="shape-controls" aria-labelledby="variantTitle">
+            <h2 id="variantTitle">规则推敲</h2>
+            <form id="variantForm" class="shape-row">
+              <label for="variantField">变化维度<select id="variantField"><option value="width">宽度</option><option value="height">高度</option><option value="depth">厚度</option><option value="angle">角度</option></select></label>
+              <label for="variantAmount" id="variantAmountLabel"><span>幅度（%）</span><input id="variantAmount" type="number" min="5" max="40" value="20" required></label>
+              <button type="submit" id="generateVariants" class="shape-primary">生成候选</button>
+            </form>
+          </section>
+          <section class="shape-controls" aria-labelledby="partAiTitle" hidden>
+            <h2 id="partAiTitle">本机 AI 精修</h2>
+            <form id="partAiForm">
+              <label for="partPrompt">只编辑当前部件</label>
+              <textarea id="partPrompt" rows="2" maxlength="1200" placeholder="例如 给灯罩加细密竖纹"></textarea>
+              <div class="shape-tools"><button type="submit" id="partAiRun">生成精修图</button><button type="button" id="partAiCancel" hidden>取消</button></div>
+            </form>
+            <a href="admin.html?source=comfy" class="shape-text-link">出图设置</a>
+          </section>
+        </details>
+      </div>
+        <details class="shape-more shape-task" id="sceneGroupDetails" hidden>
+          <summary>实物实时辅助（拼贴场景）</summary>
+        <section class="shape-controls scene-group" id="sceneGroup" aria-labelledby="sceneHeading" style="border:0;padding:6px 0 0;margin:0">
           <header class="scene-group-head">
             <div><h2 id="sceneHeading">实物实时辅助</h2><p class="shape-muted">拼贴手绘实时联动，同步生成实景</p></div>
             <button type="button" id="sceneToggle" aria-pressed="false">开启实时预览</button>
@@ -204,68 +327,34 @@
             </div>
           </details>
         </section>
-      <header class="shape-section-head"><h2 id="partTitle">部件参数</h2><button type="button" id="toggleLock" hidden></button><button type="button" id="lockOthers" hidden title="锁定除当前部件以外的全部部件">锁定其余</button></header>
-      <p id="choosePart" class="shape-muted">添加或选中一个部件，查看它的位置、尺寸和角度。</p>
-      <div id="shapePartDetails" hidden>
-        <section class="shape-controls" aria-labelledby="tidyTitle">
-          <h2 id="tidyTitle">规整化</h2>
-          <p class="shape-muted" id="tidyHint">把描线轮廓吸附成标准几何；节点保留，随时可以再拖回手绘感。</p>
-          <div class="shape-tools">
-            <button type="button" id="tidySuggest" class="wide">按建议规整</button>
-          </div>
-          <div class="shape-tools" role="group" aria-label="手动规整为标准形">
-            <button type="button" data-tidy="circle">圆</button>
-            <button type="button" data-tidy="ellipse">椭圆</button>
-            <button type="button" data-tidy="rectangle">矩形</button>
-            <button type="button" data-tidy="rounded">圆角矩形</button>
-            <button type="button" data-tidy="compound" title="基于手绘阶梯/L形轮廓自动拉直正交边，保留全部拐角特征">复合矩形</button>
-            <button type="button" data-tidy="curve" title="自动平滑轮廓线并生成完整可调的贝塞尔曲线（保留尖角，可拖橙色手柄微调）">平滑曲线</button>
-          </div>
-        </section>
-        <form id="partForm">
-          <fieldset id="partFields">
-            <label class="wide" for="partName">名称<input id="partName" maxlength="60" required></label>
-            <label for="partX">中心 X（px）<input id="partX" type="number" step="any" required></label>
-            <label for="partY">中心 Y（px）<input id="partY" type="number" step="any" required></label>
-            <label for="partWidth">宽度（px）<input id="partWidth" type="number" step="any" min="8" required></label>
-            <label for="partHeight">高度（px）<input id="partHeight" type="number" step="any" min="8" required></label>
-            <label for="partDepth">厚度（px）<input id="partDepth" type="number" step="any" min="4" required></label>
-            <label for="partAngle">角度（°）<input id="partAngle" type="number" step="any" min="-180" max="180" required></label>
-            <button class="shape-primary wide" type="submit" id="savePart">保存参数</button>
-          <label>等比缩放（%）<input type="number" id="partScale" value="100" min="1"></label>
-            <button type="button" id="scaleApply">应用缩放</button>
-          </fieldset>
-        </form>
-        <details class="shape-more" id="shapeMoreTools">
-          <summary>更多工具 · 规则推敲</summary>
-          <section class="shape-controls" aria-labelledby="variantTitle">
-            <h2 id="variantTitle">规则推敲</h2>
-            <form id="variantForm" class="shape-row">
-              <label for="variantField">变化维度<select id="variantField"><option value="width">宽度</option><option value="height">高度</option><option value="depth">厚度</option><option value="angle">角度</option></select></label>
-              <label for="variantAmount" id="variantAmountLabel"><span>幅度（%）</span><input id="variantAmount" type="number" min="5" max="40" value="20" required></label>
-              <button type="submit" id="generateVariants">生成候选</button>
-            </form>
-          </section>
-          <section class="shape-controls" aria-labelledby="partAiTitle" hidden>
-            <h2 id="partAiTitle">本机 AI 精修</h2>
-            <form id="partAiForm">
-              <label for="partPrompt">只编辑当前部件</label>
-              <textarea id="partPrompt" rows="2" maxlength="1200" placeholder="例如 给灯罩加细密竖纹"></textarea>
-              <div class="shape-tools"><button type="submit" id="partAiRun">生成精修图</button><button type="button" id="partAiCancel" hidden>取消</button></div>
-            </form>
-            <a href="admin.html?source=comfy" class="shape-text-link">本机模型设置</a>
-          </section>
         </details>
-
-
+      </div>
+      <div class="shape-prop-footer" id="partSaveBar" hidden>
+        <button class="shape-primary wide" type="submit" form="partForm" id="savePart">保存参数</button>
       </div>
     </aside>
     <section class="shape-comparison" id="shapeComparison" aria-labelledby="compareTitle">
-      <header class="shape-section-head"><h2 id="compareTitle">方案对照</h2><button type="button" id="exportComparison" hidden>导出对照记录</button></header>
+      <header class="shape-section-head">
+        <div class="compare-head-left"><h2 id="compareTitle">部件对照</h2><span id="compareCountBadge" class="compare-count-badge" hidden></span></div>
+        <div class="shape-tools">
+          <button type="button" id="backToCanvas">回到画布 ↑</button>
+          <button type="button" id="exportComparison" hidden>导出对照记录</button>
+        </div>
+      </header>
       <div id="shapeVersions"></div>
       <section id="shapeAiResults" hidden><h2>部件精修结果</h2><div id="aiResultList"></div></section>
     </section>
   </main>
+<dialog id="fitDialog" aria-labelledby="fitTitle">
+    <form method="dialog">
+      <h2 id="fitTitle"></h2>
+      <canvas id="fitPreview" width="720" height="560" aria-label="拟合白模"></canvas>
+      <button type="button" id="fitLayer">查看原图分件</button>
+      <p id="fitSummary"></p>
+      <p>部件与遮挡细节由结构库推断，请核对数量和位置。采用后以正视图编辑，原有未锁定部件将被替换，可撤回。</p>
+      <footer><button value="cancel" autofocus>保留原稿</button><button value="apply" class="primary">采用结构</button></footer>
+    </form>
+  </dialog>
 </body>
 </html>
 

@@ -21,6 +21,8 @@
   function baseToneOf(part, index, picked) {
     if (picked) return '#dbe4ff';
     if (part.locked) return '#c7c3ba';
+    const explicit = part.color || part.sampledColor;
+    if (typeof explicit === 'string' && /^#[0-9a-f]{6}$/i.test(explicit)) return explicit;
     if (/底座|底部/.test(part.name || '')) return '#b9bec7';
     if (/内嵌/.test(part.name || '')) return '#d4dbe6';
     return PEEK_CLAY_TONES[index % PEEK_CLAY_TONES.length];

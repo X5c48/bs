@@ -12,4 +12,5 @@ verify-workbench.cjs
 /tools/*.glb
 /tools/shots/
 /debug.log
-/tools/__pycache__/
+__pycache__/
+*.pyc

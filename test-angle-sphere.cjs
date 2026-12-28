@@ -4,9 +4,9 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 
-function load(){
+function load(document){
   const window={};
-  const context=vm.createContext({window});
+  const context=vm.createContext({window,document});
   vm.runInContext(fs.readFileSync(__dirname+'/dist/angle-sphere.js','utf8'),context);
   return window.WuyingAngleSphere;
 }
@@ -86,4 +86,28 @@ test('describeCameraAngle 精确描述水平方位、俯仰、主体朝向与防
   const level=sphere.describeCameraAngle(0,0,{lang:'zh'});
   assert.match(level,/正视机位/);
   assert.match(level,/严格平视/);
+});
+
+test('快速切换视角时，旧帧迟到或失败均不覆盖最新机位',async()=>{
+  for(const fail of [true,false]){
+    const shown=[],closed=[];
+    const view=load({
+      createElementNS:(_,tag)=>({classList:{add(){}},append(){},addEventListener(){},
+        setAttribute(k,v){this[k]=v},
+        replaceChildren(node){if(tag==='g')shown.push(node?.href)}}),
+      createElement:()=>({getContext(){return {drawImage:b=>{this.url=b.id}}},toDataURL(){return this.url}})
+    });
+    let complete;
+    const bitmap=id=>({id,close(){closed.push(id)}});
+    const control=view.create({renderSubject:(_,size,az)=>async()=>{
+      if(az===0)await new Promise((ok,bad)=>{complete=fail?()=>bad(Error('old')):ok});
+      return {bitmap:bitmap(az)};
+    }});
+    control.set(45,0);
+    control.set(90,0);
+    complete();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(shown,[90]);
+    assert.deepEqual(closed,fail?[90]:[0,90]);
+  }
 });

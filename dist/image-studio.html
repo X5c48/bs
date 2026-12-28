@@ -4,10 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#1a1b1d">
-  <title>物映 · 图像工作室</title>
+  <title>草图探索 · 物映</title>
   <link rel="stylesheet" href="tokens.css">
   <link rel="stylesheet" href="image-studio.css">
   <link rel="stylesheet" href="workspace-variation.css">
+  <script defer src="project-nav.js"></script>
   <script defer src="project-store.js"></script>
   <script defer src="workspace-store.js"></script><script src="workspace-account.js" defer></script>
   <script defer src="media-cache.js"></script>
@@ -15,6 +16,7 @@
   <script defer src="image-selection.js"></script>
   <script defer src="sketch-rules.js"></script>
   <script defer src="shape-model.js"></script>
+  <script defer src="product-input.js"></script>
   <script defer src="workspace-composite.js"></script>
   <script defer src="vectorize.js"></script>
   <script defer src="sketch-rationalize.js"></script>
@@ -31,9 +33,12 @@
   <script defer src="design-model.js"></script>
   <script defer src="ortho-sheet.js"></script>
   <script defer src="block-render.js"></script>
+  <script defer src="clay-assembly.js"></script>
+  <script defer src="sculta-clay.js"></script>
   <script defer src="sketch-explore.js"></script><script defer src="sketch-module.js"></script>
   <script defer src="studio-compare.js"></script>
   <script defer src="image-studio.js"></script>
+  <link rel="stylesheet" href="project-nav.css">
 </head>
 <body>
   <svg width="0" height="0" class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -55,26 +60,27 @@
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 2 2.7 7.3L22 12l-7.3 2.7L12 22l-2.7-7.3L2 12l7.3-2.7z"/></symbol>
   </svg>
   <header class="studio-header">
-    <a id="studioClose" class="back-button" href="files.html"><svg><use href="#i-arrow"/></svg><span>工作台</span></a>
+    <div class="wy-identity">
+    <a id="studioClose" class="back-button" href="files.html"><svg><use href="#i-arrow"/></svg><span>设计工作台</span></a>
     <div class="studio-heading">
       <span id="studioProject"></span>
-      <strong id="studioAsset">图像工作室</strong>
+      <strong id="studioAsset">草图探索</strong>
     </div>
-    <div class="header-actions">
+    </div>
+    <nav class="flow-rail" id="studioFlowRail" aria-label="编辑模式" hidden>
+    <button type="button" class="flow-step" data-stage="sketch"><b>草图探索</b></button>
+    <button type="button" class="flow-step" data-stage="refine" title="把当前画面转为可编辑部件，锁定不动部分，只调整要改的部件"><b>造型推敲</b></button>
+    <button type="button" class="flow-step" data-stage="render" title="三视图与自由视角共用产品展示区"><b>产品呈现</b></button>
+  </nav>
+    <div class="header-actions"><button type="button" class="wy-assets" aria-haspopup="dialog" disabled>项目资产</button><a class="wy-settings" href="admin.html" hidden>设置</a>
       <span id="studioSaved" class="saved-status" role="status">载入中</span>
-      <button id="studioFocusToggle" type="button" class="button subtle focus-toggle" aria-pressed="false" title="折叠两侧面板进入纯净画布（快捷键 Tab）">纯净画布</button>
+      <button id="studioFocusToggle" type="button" class="button subtle focus-toggle" aria-pressed="false" title="折叠两侧面板进入纯净画布（快捷键 Shift+F）" aria-keyshortcuts="Shift+F">纯净画布</button>
       <button id="studioExport" type="button" class="button"><svg><use href="#i-download"/></svg>导出 PNG</button>
     </div>
   </header>
   <div id="studioToast" class="studio-toast" role="alert" aria-live="assertive" hidden></div>
 
-  <nav class="flow-rail" id="studioFlowRail" aria-label="造型流程阶段" hidden>
-    <button type="button" class="flow-step" data-stage="sketch"><b>草图造型</b><small>画造型 · 设定方向</small></button>
-    <span class="flow-arrow" aria-hidden="true">→</span>
-    <button type="button" class="flow-step" data-stage="refine" title="把当前画面转为可编辑部件，锁定不动部分，只调整要改的部件"><b>精细微调</b><small>节点线条 · 锁定</small></button>
-    <span class="flow-arrow" aria-hidden="true">→</span>
-    <button type="button" class="flow-step" data-stage="render" title="三视图与自由视角共用产品展示区"><b>产品渲染</b><small>三视图 · 自由视角</small></button>
-  </nav>
+
   <div class="flow-pop" id="studioFlowBriefPop" hidden>
     <label for="flowBriefCategory">产品类别</label>
     <select id="flowBriefCategory">
@@ -142,7 +148,7 @@
             <button class="button" id="studioCurtainToggle" type="button" aria-pressed="false" title="拖动分界线对比生成前后的结构与光影变化">拉帘对比</button>
             <button class="button" id="studioBannerSource" type="button" aria-pressed="false">查看源图</button>
             <button class="button primary" id="studioBannerApply" type="button">采用到图层</button>
-            <button class="button" id="studioBannerRefine" type="button" title="将此结果送入精细微调拆分部件">拆分为部件</button>
+            <button class="button" id="studioBannerRefine" type="button" title="将此结果送入造型推敲拆分部件">拆分为部件</button>
             <button class="button subtle" id="studioExitPreview" type="button">返回编辑</button>
           </div>
         </div>
@@ -164,8 +170,10 @@
         <div class="ortho-sheet-stage" id="studioOrthoSheet" hidden aria-label="标准三视图工程图纸">
           <div class="ortho-sheet-bar">
             <span id="orthoSheetTitle">标准三视图图纸</span>
+            <span class="ortho-sheet-legend" id="orthoSelectedReadout">侧视/俯视为深度推测面 · 点击任意视图部件联动选中</span>
             <button type="button" class="button" id="orthoSheetClose">返回单图画布</button>
           </div>
+          <div class="ortho-part-strip" id="orthoPartStrip" role="group" aria-label="三视图联动部件"></div>
           <div class="ortho-sheet-view" id="orthoSheetCanvas"></div>
         </div>
         <figure class="live-pane" id="studioLivePane" hidden>
@@ -215,8 +223,9 @@
             </div>
             <label class="live-range" id="studioLiveModelField" hidden>模型 <select id="studioLiveModel" aria-label="实时渲染基础模型"></select></label>
             <button type="button" class="button" id="studioLivePause" aria-pressed="false" title="暂停后画笔不再触发渲染，最后一帧保留">暂停</button>
+            <button type="button" class="button" id="liveInfo" aria-haspopup="dialog">生成参数</button>
             <button type="button" class="button" id="studioLiveSeed" title="保持构图稳定的随机种子，点击换一组">换一组</button>
-            <button type="button" class="button" id="studioLiveHD" disabled title="沿用当前草图、提示词、主题与种子，重渲一帧高清图">高清增强</button>
+            <button type="button" class="button" id="studioLiveHD" disabled title="细化当前选中的预览，修改描述后请先等待新预览">高清增强</button>
             <div class="live-bar-cta">
               <button type="button" class="button" id="studioLive3d" disabled title="用当前实时帧生成体块，自由旋转查看">3D</button>
               <button type="button" class="button" id="studioLiveTrace" disabled title="把当前帧作为半透明底图放回画布，在上面描下一稿">描回画布</button>
@@ -266,29 +275,120 @@
     </section>
 
     <aside class="operations pane" aria-labelledby="operationHeading">
-      <header class="pane-header"><h2 id="operationHeading">产品</h2><button type="button" class="button subtle" id="studioModelSettings">模型设置</button></header>
+      <header class="pane-header"><h2 id="operationHeading">设计意图</h2><button type="button" class="button subtle" id="studioModelSettings" hidden>出图设置</button></header>
+
+      <section id="sketchGuide" class="step-guide" hidden>
+        <strong></strong><p></p>
+        <button type="button" class="button primary"></button>
+      </section>
+      <div id="renderActions" hidden>
+        <div class="step-guide" id="cameraGuide"><strong></strong><p></p></div>
+        <div class="render-next">
+          <button type="button" class="button primary" id="moldConfirm" hidden>确认白模与机位</button>
+          <button type="button" class="button" id="renderLiveToggle" aria-pressed="false" title="开启右侧实时辅助预览，同步调节场景、光照与拼贴实景">实时预览</button>
+          <button type="button" class="button primary" id="runFinal" disabled>生成效果图</button>
+        </div>
+        <div id="renderLiveAssist" class="render-live-assist" hidden style="margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-deep);display:grid;gap:6px;font-size:11.5px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <strong style="font-size:12px">实物实时辅助</strong>
+            <button type="button" class="button subtle" id="openSceneBoard" style="min-height:24px;padding:0 8px;font-size:11px" title="进入 50/50 拼贴手绘实景板">拼贴场景板 →</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap" id="renderSceneChips">
+            <span style="color:var(--muted)">场景</span>
+            <button type="button" class="button subtle" data-live-scene="纯净浅灰影棚摄影" style="min-height:24px;padding:0 8px;font-size:11px">棚拍</button>
+            <button type="button" class="button subtle" data-live-scene="温润胡桃木桌面环境" style="min-height:24px;padding:0 8px;font-size:11px">木桌面</button>
+            <button type="button" class="button subtle" data-live-scene="极简浅灰建筑墙面环境" style="min-height:24px;padding:0 8px;font-size:11px">灰墙</button>
+            <button type="button" class="button subtle" data-live-scene="户外自然草地阳光环境" style="min-height:24px;padding:0 8px;font-size:11px">户外草地</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap" id="renderLightChips">
+            <span style="color:var(--muted)">光照</span>
+            <button type="button" class="button subtle" data-live-light="柔和棚拍漫反射主光" style="min-height:24px;padding:0 8px;font-size:11px">棚拍</button>
+            <button type="button" class="button subtle" data-live-light="清澈自然日光" style="min-height:24px;padding:0 8px;font-size:11px">日光</button>
+            <button type="button" class="button subtle" data-live-light="温馨室内夜景氛围光" style="min-height:24px;padding:0 8px;font-size:11px">夜景</button>
+            <button type="button" class="button subtle" data-live-light="柔和自然窗边侧光" style="min-height:24px;padding:0 8px;font-size:11px">窗光</button>
+          </div>
+        </div>
+        <div class="render-progress" id="renderProgressWrap" hidden aria-hidden="true"><span class="render-progress-bar" id="renderProgressBar"></span></div>
+        <p class="run-status" id="flowStatus" role="status" aria-live="polite"></p>
+        <button type="button" class="button subtle" id="retryFinal" hidden>按原输入重试</button>
+      </div>
+      <section class="inspector-group" id="directionGroup" aria-labelledby="directionHeading">
+        <header class="group-head">
+          <div><h2 id="directionHeading">产品方向</h2></div>
+        </header>
+        <div class="brief-row">
+          <button type="button" class="flow-brief direction-trigger" id="studioFlowBrief" aria-haspopup="dialog" title="设置产品类别与方向">设置产品方向</button>
+          <button class="button subtle" id="themeToggle" type="button" aria-expanded="false" aria-controls="themeFields">草图主题</button>
+        </div>
+        <div class="theme-brief" id="themeFields">
+          <label for="studioThemeBrief">主题描述 <span>风格 / 材质 / 配色 / 灯光</span></label>
+          <textarea id="studioThemeBrief" rows="2" maxlength="300" placeholder="例如：北欧极简家居，暖白哑光，柔和自然光"></textarea>
+          <p class="run-hint">结构锁定，仅改风格、材质、配色与灯光。</p>
+        </div>
+      </section>
+
+      <section id="sketchQuick" class="inspector-group" aria-labelledby="sketchToolsHeading" hidden>
+          <header class="group-head"><h2 id="sketchToolsHeading">草图工具</h2></header>
+          <div class="sketch-quick-actions">
+            <button type="button" class="button" id="studioToLineart" title="按「整理线稿」出一张干净线稿，并自动加为新图层"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 17 16 4l4 4L7 21H3zM13 7l4 4M12 21h9"/></svg>一键转线稿</button>
+            <button type="button" class="button" id="studioSketchMultiview" title="基于当前草图一次生成正视、侧视、俯视、前右 45° 四张参考图（仅作参考，不改结构）"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>生成多视图</button>
+          </div>
+          <div class="sketch-multiview-bar" id="sketchMultiviewBar" hidden>
+            <span id="sketchMultiviewStatus" class="run-status" role="status" aria-live="polite"></span>
+            <button type="button" class="button subtle" id="sketchMultiviewCancel" hidden>取消</button>
+          </div>
+          <div id="sketchMultiviewStrip" class="sketch-multiview-strip" hidden aria-label="草图 4 视图参考"></div>
+      </section>
 
       <section class="inspector-group" id="angleGroup" aria-labelledby="angleHeading">
         <header class="group-head">
-          <div><h2 id="angleHeading">3D 展示角度</h2><p>拖动球体定机位，白模与精细图共用</p></div>
+          <h2 id="angleHeading"><span class="render-index">1</span>机位与白模</h2>
+          <span id="clayEngine" role="status" style="font-size:12px;color:inherit"></span><label class="angle-auto" id="angleAutoLabel"><input type="checkbox" id="studioAngleAuto"><span>松手自动出白模</span></label>
         </header>
         <div id="studioAngleBox" class="stage-quick angle-card">
-          <div id="studioAngleSphere"></div>
-          <div class="angle-controls">
-            <p class="run-hint angle-readout" id="studioAngleLabel" role="status"></p>
-            <label class="angle-auto"><input type="checkbox" id="studioAngleAuto"><span>松手自动出白模</span></label>
-            <button type="button" class="button" id="studioAngleGenerate">按此视角出白模</button>
-          </div>
+          <div id="studioAngleSphere" title="拖动球体调整机位"></div>
+          <p class="run-hint angle-readout" id="studioAngleLabel" role="status"></p>
         </div>
+        <div id="clayViews" hidden>
+          <button type="button" class="button" id="clayFront">正视</button>
+          <button type="button" class="button" id="clayHero">展示斜视</button>
+          <button type="button" class="button" id="clayOpposite">反向斜视</button>
+          <button type="button" class="button" id="clayLeft">左视</button>
+          <button type="button" class="button" id="clayRight">右视</button>
+          <button type="button" class="button" id="clayTop">俯视 85°</button>
+        </div>
+        <p class="run-hint" id="cameraRisk" hidden></p>
+        <label id="frameMode" hidden title="按桌板、横梁和两侧支腿推断前后排支撑，忽略夹在中间的空白分块。机位与成图共用推断结构。"><input type="checkbox" id="frameAssembly"><span>推断镂空与前后支腿</span></label>
+        <details id="clayAdvanced" class="render-advanced">
+          <summary>高级选项（引擎与材质）</summary>
+          <div id="clayEngineRow" class="clay-engine-row">
+            <label for="clayEngineSelect">白模引擎</label>
+            <select id="clayEngineSelect" aria-label="白模引擎">
+              <option value="auto">自动协同（真 3D / Sculta）</option>
+              <option value="hunyuan3d">Hunyuan3D-2 真 3D 白模</option>
+              <option value="sculta">Sculta 参数白模</option>
+            </select>
+          </div>
+          <div style="margin:6px 0 4px"><button type="button" class="button" id="runMold" style="width:100%">重做白模</button></div>
+          <p class="run-hint" id="productSourceHint" hidden>白模仅用于确认机位。效果图使用原始产品图和修改后的造型。</p>
+          <figure id="moldPreview" hidden>
+            <img id="moldImage" alt="白模确认图">
+            <details id="moldOptions" open>
+              <summary>补充材质要求（可选）</summary>
+              <input id="moldMaterial" aria-label="随白模确认的材质要求" maxlength="120" placeholder="随白模保存，例如哑光铝合金">
+            </details>
+            <figcaption><span id="moldMeta">白模已确认</span></figcaption>
+          </figure>
+        </details>
       </section>
 
       <section class="inspector-group" id="renderFlow" aria-labelledby="flowStepHeading">
         <header class="group-head">
-          <div><h2 id="flowStepHeading">渲染流程</h2><p>先出白模定型，再做精细渲染</p></div>
+          <h2 id="flowStepHeading"><span class="render-index">2</span><label for="finalPrompt">材质与光照</label></h2>
         </header>
-        <label for="finalPrompt" class="field-block"><span>渲染描述 · CMF 材质</span>
-          <textarea id="finalPrompt" rows="2" maxlength="600" placeholder="例如：哑光白陶瓷机身，拉丝铝环，柔和影棚光"></textarea>
-        </label>
+        <div class="field-block">
+          <textarea id="finalPrompt" rows="2" maxlength="600" placeholder="按名称和编号写配色，用顿号分开，如部件 01 银色、嵌件 02 深灰、嵌件 03 红色。"></textarea>
+        </div>
         <div class="cmf-chips" id="renderMaterialChips" role="group" aria-label="常用工业材质预设">
           <button type="button" class="cmf-chip" data-cmf="阳极氧化铝外壳，细腻喷砂金属质感">阳极氧化铝</button>
           <button type="button" class="cmf-chip" data-cmf="温润哑光白陶瓷机身，微倒角接缝">哑光陶瓷</button>
@@ -297,56 +397,15 @@
           <button type="button" class="cmf-chip" data-cmf="天然北美黑胡桃木饰面，细腻木纹哑光清漆">胡桃木</button>
           <button type="button" class="cmf-chip" data-cmf="深空灰亲肤液态硅胶握持面，防滑微纹理">亲肤软胶</button>
         </div>
-        <ol class="render-steps">
-          <li id="stepMold" data-state="ready">
-            <div><b>① 白模</b><small>确认造型、材质倾向与机位</small></div>
-            <button type="button" class="button" id="runMold">生成白模</button>
-          </li>
-          <li id="stepFinal" data-state="locked">
-            <div><b>② 精细渲染</b><small>结合白模与多视角精修材质光影</small></div>
-            <button type="button" class="button primary" id="runFinal" disabled>精细渲染</button>
-          </li>
-        </ol>
-        <figure id="moldPreview" hidden>
-          <img id="moldImage" alt="白模确认图">
-          <label for="moldMaterial">确认材质倾向<input id="moldMaterial" maxlength="120" placeholder="例如：哑光铝合金"></label>
-          <figcaption><span id="moldMeta">白模已确认</span><button type="button" class="button primary" id="moldConfirm">确认白模与机位</button><button type="button" class="button subtle" id="moldReset">重做白模</button></figcaption>
-        </figure>
-        <div class="render-progress" id="renderProgressWrap" hidden aria-hidden="true"><span class="render-progress-bar" id="renderProgressBar"></span></div>
-        <p class="run-status" id="flowStatus" role="status" aria-live="polite"></p>
-      </section>
-
-      <section class="inspector-group" id="directionGroup" aria-labelledby="directionHeading">
-        <header class="group-head">
-          <div><h2 id="directionHeading">产品方向</h2></div>
-        </header>
-        <button type="button" class="flow-brief direction-trigger" id="studioFlowBrief" aria-haspopup="dialog" title="设置产品类别与方向">设置产品方向</button>
-        <div class="theme-brief">
-          <label for="studioThemeBrief">主题描述 <span>风格 / 材质 / 配色 / 灯光</span></label>
-          <textarea id="studioThemeBrief" rows="2" maxlength="300" placeholder="例如：北欧极简家居，暖白哑光，柔和自然光"></textarea>
-          <p class="run-hint">结构锁定，仅改风格、材质、配色与灯光。</p>
-        </div>
-        <div id="sketchQuick" class="stage-quick" hidden>
-          <div class="sketch-quick-actions">
-            <button type="button" class="button primary" id="studioToLineart" title="按「整理线稿」出一张干净线稿，并自动加为新图层">一键转线稿</button>
-            <button type="button" class="button" id="studioSketchMultiview" title="基于当前草图一次生成正视、侧视、俯视、前右 45° 四张参考图（仅作参考，不改结构）">生成多视图</button>
-          </div>
-          <p class="run-hint">造型画完后可先转线稿，再进入下一步拆分部件；也可先出 4 视图参考推敲比例。</p>
-          <div class="sketch-multiview-bar" id="sketchMultiviewBar" hidden>
-            <span id="sketchMultiviewStatus" class="run-status" role="status" aria-live="polite"></span>
-            <button type="button" class="button subtle" id="sketchMultiviewCancel" hidden>取消</button>
-          </div>
-          <div id="sketchMultiviewStrip" class="sketch-multiview-strip" hidden aria-label="草图 4 视图参考"></div>
-        </div>
       </section>
 
       <section class="inspector-group" id="conceptPanel" hidden>
-        <details class="more-drawer" id="conceptMore" open>
+        <details class="more-drawer" id="conceptMore">
           <summary>概念方向探索 · 发散 / 裂变</summary>
           <div class="more-body">
             <label>方案数量 <select><option value="2">2 个方向</option><option value="4">4 个方向</option></select></label>
             <div class="stage-quick">
-              <button class="button primary" data-concept="diverge">造型发散</button>
+              <button class="button" data-concept="diverge">造型发散</button>
               <button class="button" data-concept="fission">造型裂变</button>
             </div>
             <p class="run-hint" role="status">发散生成不同的造型草图。裂变沿原稿主体推演轮廓、比例和部件关系，可继续编辑。</p>
@@ -356,11 +415,13 @@
       </section>
 
       <section class="inspector-group showcase" aria-labelledby="showcaseHeading">
-        <header class="group-head">
+        <header class="group-head" hidden>
           <div><h2 id="showcaseHeading">产品展示</h2></div>
           <button id="studioOpen3d" type="button" class="button subtle" title="把当前画面（正在预览的候选或画布合成）生成体块，自由旋转查看">3D 体块</button>
         </header>
-        <div class="view-mode" role="group" aria-label="展示方式">
+        <details class="render-advanced" id="orthoAdvanced" style="margin-top:0;border-top:0;padding-top:0">
+          <summary>工程三视图图纸</summary>
+        <div class="view-mode" role="group" aria-label="展示方式" style="margin-top:8px">
           <button type="button" class="button" data-view-mode="ortho" aria-pressed="false">三视图</button>
           <button type="button" class="button" data-view-mode="free" aria-pressed="true">自由视角</button>
         </div>
@@ -386,12 +447,13 @@
           </div>
           <span id="orthoStatus" role="status"></span>
         </div>
+        </details>
         <section class="result-pane" aria-labelledby="resultsHeading">
-          <header class="pane-header"><h2 id="resultsHeading">展示结果 <span id="studioResultCount">0</span></h2></header>
+          <header class="pane-header"><h2 id="resultsHeading">展示结果 <span id="studioResultCount">0</span></h2><button id="resultScope" class="button subtle" type="button" hidden>全部版本</button></header>
           <div id="studioResults"></div>
           <div id="studioCandidateActions" hidden>
             <button type="button" class="button primary" id="studioApplyResult">添加到图层</button>
-            <button type="button" class="button" id="studioPromoteResult" title="作为独立图卡放到工作台，可从它接下一轮">放到工作台</button>
+            <button type="button" class="button" id="studioPromoteResult" title="作为独立图卡放到设计工作台，可从它接下一轮">放到设计工作台</button>
             <button type="button" class="button" id="studioRestoreRun">恢复设置</button>
             <button type="button" class="button" id="studioRerun" title="读取这一批保存的输入快照和选区，用新种子再生成">按原输入重跑</button>
             <button type="button" class="button" id="studioDeleteOutput">从展示结果删除</button>
@@ -491,6 +553,17 @@
     </aside>
   </main>
 
+  <dialog id="liveRecipe" aria-labelledby="recipeTitle">
+    <form method="dialog">
+      <h2 id="recipeTitle">生成参数</h2>
+      <p id="recipeModel"></p>
+      <p id="recipeControl"></p>
+      <label>模型收到的描述<textarea id="recipeText" rows="5" readonly></textarea></label>
+      <p id="recipeNote"></p>
+      <label>随机种子<input id="recipeSeed" type="number" step="1" min="0" max="4294967295" required></label>
+      <footer><button class="button" formnovalidate>关闭</button><button id="useSeed" type="submit" class="button primary" value="apply">用此种子生成</button></footer>
+    </form>
+  </dialog>
   <dialog id="studioCompare" class="compare-dialog" aria-labelledby="compareHeading">
     <header class="pane-header">
       <h2 id="compareHeading">并排对比</h2>
@@ -516,7 +589,7 @@
     </div>
     <footer class="compare-actions">
       <span id="studioCompareStatus" class="run-status" role="status"></span>
-      <button type="button" class="button" id="studioComparePromote" disabled>放到工作台</button>
+      <button type="button" class="button" id="studioComparePromote" disabled>放到设计工作台</button>
       <button type="button" class="button primary" id="studioCompareApply" disabled>采用为图层</button>
     </footer>
   </dialog>
@@ -553,7 +626,7 @@
         <label for="studioCheckpoint">基础模型</label><select id="studioCheckpoint"></select>
         <label for="studioControlnet">ControlNet</label><select id="studioControlnet"><option value="">无</option></select>
       </div>
-      <a class="button subtle" href="admin.html">后台管理</a>
+      <a class="button subtle" href="admin.html">打开设置</a>
       <p id="studioConnectionStatus" class="run-status" role="status"></p>
       <button type="button" class="button primary" id="studioSaveModel">使用当前设置</button>
     </form>
@@ -561,7 +634,7 @@
   <section class="load-error" id="studioLoadError" role="alert" hidden>
     <strong>无法打开图像</strong>
     <p id="studioLoadMessage"></p>
-    <a id="studioReturn" class="button" href="files.html">返回工作台</a>
+    <a id="studioReturn" class="button" href="files.html">返回设计工作台</a>
   </section>
 </body>
 </html>

@@ -104,6 +104,7 @@
     for(const part of draft.parts||[]){
       const points=root.WuyingShapeModel.polygon(part);
       if(!points.length) continue;
+      ctx.fillStyle=part.color||'#f7f7f8';
       ctx.beginPath();
       ctx.moveTo(points[0].x,points[0].y);
       for(const p of points.slice(1)) ctx.lineTo(p.x,p.y);
@@ -121,10 +122,14 @@
     const ctx = flat.getContext('2d');
     if(!isTransparent(asset)){ctx.fillStyle='#fff';ctx.fillRect(0,0,width,height);}
     const includeDraft = options.includeDraft ?? (asset.flow?.stage !== 'sketch');
-    if(asset.draft && includeDraft) drawDraft(ctx,asset.draft,width,height);
+    const reference=asset.draft?.reference;
+    const showParts=includeDraft&&asset.draft?.parts?.length;
+    const snapshot=reference?.blobId&&!showParts&&!asset.layers?.some(layer=>layer.kind==='image'&&layer.blobId||reference.assetId===asset.id&&layer.strokes?.length);
+    const layers=asset.layers||[];
+    if(showParts) drawDraft(ctx,asset.draft,width,height);
     const images = new Map();
     try {
-      for (const layer of asset.layers || []) {
+      for (const layer of snapshot?[{kind:'image',blobId:reference.blobId},...layers]:layers) {
         if (layer.visible===false) continue;
         ctx.globalAlpha=Number.isFinite(layer.opacity)?clamp(layer.opacity,0,1):1;
         ctx.globalCompositeOperation=normalizeBlend(layer.blendMode);

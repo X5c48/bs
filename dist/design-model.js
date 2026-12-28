@@ -118,5 +118,41 @@
     return true;
   }
 
-  return {partPoints,toOutline,depthOf,fromDraft,needsMigration,migrate,locksOf,isLocked,lockedIds,hasLocked,lockedCount,partsWithLocks,applyLock};
+  // 单一真源基线解析：优先 draft.productBase，兼容旧项目 design.views.front.renderBase 与 draft.lineage
+  function resolveBase(asset){
+    const d=asset?.draft,ref=d?.reference?.blobId;
+    const saved=[d?.productBase,asset?.design?.views?.front?.renderBase].find(b=>b?.parts?.length&&b.blobId===ref);
+    return saved?.parts||d?.lineage?.parts||[];
+  }
+
+  // 统一同步 design 视图元数据、清理孤立锁定并更新修订号（消除多处手写双写与冗余 renderBase 副本）
+  function syncFromDraft(asset,nextParts,prevParts=[],model=null){
+    if(!asset?.design) return;
+    const next=Array.isArray(nextParts)?nextParts:[];
+    const prev=Array.isArray(prevParts)?prevParts:[];
+    const nextIds=new Set(next.map(p=>p.id));
+    asset.design.parts=Object.fromEntries(next.map(part=>{
+      const meta=asset.design.parts?.[part.id];
+      return [part.id,{...meta,name:part.name,color:part.color??meta?.color??'',material:part.material??meta?.material??''}];
+    }));
+    if(asset.design.locks){
+      for(const id of Object.keys(asset.design.locks)) if(!nextIds.has(id)) delete asset.design.locks[id];
+    }
+    const rev=asset.draft?.revision||asset.design.revision||'m0';
+    asset.design.revision=rev;
+    if(asset.design.bounds) asset.design.bounds.depth=depthOf(next);
+    const front=asset.design.views?.front;
+    if(front){
+      if(front.outlines&&model?.outline){
+        for(const part of next){
+          if(prev.find(old=>old.id===part.id)!==part) front.outlines[part.id]=model.outline(part);
+        }
+        for(const old of prev) if(!nextIds.has(old.id)) delete front.outlines[old.id];
+      }
+      front.revision=rev;
+      if(asset.draft?.productBase&&front.renderBase) delete front.renderBase;
+    }
+  }
+
+  return {partPoints,toOutline,depthOf,fromDraft,needsMigration,migrate,locksOf,isLocked,lockedIds,hasLocked,lockedCount,partsWithLocks,applyLock,resolveBase,syncFromDraft};
 });

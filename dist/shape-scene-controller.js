@@ -951,7 +951,7 @@
         if (sceneActiveAutomatic && sceneAbort) { try { sceneAbort.abort(); } catch {} }
         return;
       }
-      let modelPrefs = flow.modelPrefs();
+      let modelPrefs = flow.resolveLiveModelPrefs ? await flow.resolveLiveModelPrefs(flow.modelPrefs()) : flow.modelPrefs();
       if (!modelPrefs.checkpoint && typeof flow.checkModel === 'function') {
         const probeEndpoint = String(modelPrefs.endpoint || 'http://127.0.0.1:8188').trim();
         try {

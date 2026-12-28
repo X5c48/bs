@@ -133,3 +133,18 @@ test('主体衍生忽略远处擦除笔迹，并让上部前倾而底部保留�
   assert.equal(points[3].x,.25);
   assert.equal(layers[0].strokes[0].points[0].x,.25);
 });
+
+test('密集闭合轮廓在全部变体中保留压感、首尾和边界',()=>{
+  const points=Array.from({length:1002},(_,i)=>{
+    const angle=i/1001*2*Math.PI;
+    return {x:.5+.475*Math.cos(angle),y:.5+.47*Math.sin(angle),p:.5+.4*Math.sin(angle*4)};
+  });
+  const variants=explore.fission({layers:[{kind:'ink',strokes:[stroke(points)]}]});
+  assert.equal(variants.length,6);
+  for(const variant of variants){
+    const ps=variant.layers[0].strokes[0].points;
+    assert.ok(ps.length<=240 && ps.length>2);
+    assert.ok(ps.every(p=>Number.isFinite(p.p)&&Math.min(p.x,p.y,1-p.x,1-p.y)>0));
+    assert.ok(Math.hypot(ps[0].x-ps.at(-1).x,ps[0].y-ps.at(-1).y)<1e-8);
+  }
+});

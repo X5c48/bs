@@ -63,15 +63,41 @@
     return { x:cx, y:cy, avgR:sum/points.length, count:points.length, width:maxX-minX,height:maxY-minY,bottom:maxY };
   }
 
-  // 把一条笔迹按变换重采样，点太密时抽稀，避免变体资产膨胀
-  function mapStroke(stroke, frame, apply) {
-    const mapped = (stroke.points || []).map(point => {
-      const next = apply(point, frame);
-      return { x:clamp01(next.x), y:clamp01(next.y) };
-    });
-    const step = Math.max(1, Math.ceil(mapped.length / 240));
-    const keep = step === 1 ? mapped : mapped.filter((_, index) => index % step === 0);
-    return { ...stroke, points: keep };
+  function compact(points){
+    if(points.length<=240) return points;
+    // 每个区间保留偏离首尾连线最远的一点，同时考虑压感突变。
+    const kept=[points[0]];
+    for(let k=0;k<238;k++){
+      const start=Math.floor(k*(points.length-2)/238);
+      const end=Math.floor((k+1)*(points.length-2)/238)+1;
+      const a=points[start], b=points[end];
+      const dx=b.x-a.x, dy=b.y-a.y;
+      let best=-1, index=start+1;
+      for(let i=start+1;i<end;i++){
+        const p=points[i];
+        const t=clamp01(((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy||1));
+        const dp=(p.p??.5)-(a.p??.5)*(1-t)-(b.p??.5)*t;
+        const error=(p.x-a.x-t*dx)**2+(p.y-a.y-t*dy)**2+(.005*dp)**2;
+        if(error>best){best=error;index=i;}
+      }
+      kept.push(points[index]);
+    }
+    kept.push(points.at(-1));
+    return kept;
+  }
+
+  function fitLayers(layers){
+    const f=frameOf(layers);
+    if(!f) return layers;
+    // 所有图层共享比例与平移，避免逐点截断压平外轮廓。
+    const scale=Math.min(1,.98/f.width,.98/f.height);
+    const offset=(center,span)=>Math.min(.99-(center+span/2)*scale,Math.max(0,.01-(center-span/2)*scale));
+    const dx=offset(f.x,f.width),dy=offset(f.y,f.height);
+    for(const layer of layers) for(const stroke of layer.strokes){
+      stroke.points=compact(stroke.points.map(p=>({...p,x:clamp01(p.x*scale+dx),y:clamp01(p.y*scale+dy)})));
+      stroke.size=stroke.size && stroke.size*scale;
+    }
+    return layers;
   }
 
   // 裂变：返回若干变体 {id,label,note,layers}；layers 结构与源资产一致，可直接落盘继续编辑
@@ -87,13 +113,13 @@
       id: transform.id,
       label: transform.label,
       note: transform.note,
-      layers: layers
+      layers: fitLayers(layers
         .filter(layer => layer.visible !== false && layer.opacity!==0 && (!layer.kind||layer.kind==='ink'))
         .map(layer => ({
           ...layer,
           id: layer.id,
-          strokes: (layer.strokes || []).map(stroke => mapStroke(stroke, frame, transform.apply))
-        }))
+          strokes: (layer.strokes || []).map(stroke => ({...stroke, points:(stroke.points||[]).map(p=>({...p,...transform.apply(p,frame)}))}))
+        })))
     }));
   }
 

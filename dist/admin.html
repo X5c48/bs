@@ -4,28 +4,30 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#17181a">
-  <title>后台管理 · 物映</title>
+  <title>设置 · 物映</title>
   <link rel="icon" href="assets/icon.svg">
   <link rel="stylesheet" href="files.css">
   <link rel="stylesheet" href="admin.css">
+  <script defer src="project-nav.js"></script>
   <script src="platform-api.js" defer></script>
   <script src="comfy.js" defer></script>
   <script src="workspace-workflow.js" defer></script>
   <script src="admin.js" defer></script>
+  <link rel="stylesheet" href="project-nav.css">
 </head>
 <body>
   <div class="files-app">
     <aside class="files-sidebar">
       <a class="wordmark" href="files.html"><img src="assets/icon.svg" width="30" height="30" alt=""><span>物映</span></a>
-      <nav class="file-navigation" aria-label="工作区">
-        <a href="files.html"><span class="nav-folder" aria-hidden="true"></span>我的文件</a>
-        <a class="nav-active" href="admin.html" aria-current="page"><span class="nav-tool" aria-hidden="true"></span>后台管理</a>
+      <nav class="file-navigation" aria-label="主导航">
+        <a href="files.html"><span class="nav-folder" aria-hidden="true"></span>项目</a>
+        <a class="nav-active" href="admin.html" aria-current="page"><span class="nav-tool" aria-hidden="true"></span>设置</a>
       </nav>
     </aside>
     <main class="files-main admin-main">
       <header class="files-heading">
-        <div><h1>后台管理</h1><p id="currentProvider" class="admin-muted" role="status"></p></div>
-        <a class="button button-secondary" href="files.html">返回文件</a>
+        <div><h1>设置</h1><p id="currentProvider" class="admin-muted" role="status"></p></div>
+        <a class="button button-secondary" id="settingsReturn" href="files.html">返回项目</a>
       </header>
       <nav class="admin-tabs" aria-label="接口类型">
         <button type="button" data-panel="images" aria-pressed="true">图片 API</button>
@@ -43,7 +45,7 @@
         <form id="apiForm" class="admin-form">
           <h2 id="apiTitle">添加图片接口</h2>
           <label for="apiName">接口名称</label>
-          <input id="apiName" required maxlength="80" placeholder="例如 产品渲染">
+          <input id="apiName" required maxlength="80" placeholder="例如 产品呈现">
           <label for="apiUrl">API 地址</label>
           <input id="apiUrl" type="url" required maxlength="512" placeholder="https://api.example.com/v1" spellcheck="false">
           <label for="apiModel">模型 ID</label>
@@ -88,6 +90,7 @@
             <button id="readComfy" type="submit" class="button button-secondary">连接并读取模型</button>
             <button id="useComfy" type="button" class="button button-primary" disabled>设为出图来源</button>
           </div>
+          <p class="admin-muted">出图来源和模型选择仅保存在当前浏览器。换浏览器或更换访问地址后，请重新连接并设为出图来源。</p>
           <p id="comfyStatus" class="admin-status" role="status"></p>
         </form>
         <form id="videoWorkflowForm" class="admin-form">

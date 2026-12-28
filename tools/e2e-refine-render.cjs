@@ -1,13 +1,13 @@
 // 精细微调 + 产品渲染两个模块的端到端验收：
 // 微调：手绘轮廓 → 规整化为标准圆 → 节点仍可拖动
-// 渲染：右侧顺序 = 3D 角度 → 两步流程 → 产品方向；未白模时精修禁用；白模后解锁并记下机位
-// 运行：node tools/e2e-refine-render.cjs（需要 8881 服务）
+// 运行 node tools/e2e-refine-render.cjs，使用临时数据库和本地投影引擎。
 'use strict';
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 
 function loadPlaywright() {
+  if(process.env.PLAYWRIGHT_PATH) return require(process.env.PLAYWRIGHT_PATH);
   const cache = path.join(os.homedir(), 'AppData/Local/npm-cache/_npx');
   for (const dir of fs.existsSync(cache) ? fs.readdirSync(cache) : []) {
     const candidate = path.join(cache, dir, 'node_modules/playwright');
@@ -16,7 +16,9 @@ function loadPlaywright() {
   return require('playwright');
 }
 
-const origin = process.env.WUYING_ORIGIN || 'http://127.0.0.1:8881';
+const server=require('../server/workspace-api.cjs').createWorkspaceServer({
+  directory:fs.mkdtempSync(path.join(os.tmpdir(),'wy-refine-')),staticDirectory:path.resolve(__dirname,'../dist')
+});
 const results = [];
 function check(name, ok, detail = '') {
   results.push({ name, ok: !!ok, detail });
@@ -45,6 +47,9 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let projectId = null;
 
   try {
+    server.listen(0,'127.0.0.1');
+    await require('node:events').once(server,'listening');
+    const origin='http://127.0.0.1:'+server.address().port;
     await page.goto(origin + '/files.html');
     projectId = await page.evaluate(async () => (await window.WuyingProjects.create('三模块E2E')).id);
 
@@ -73,6 +78,15 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     // ── 精细微调模块 ──
     await page.goto(origin + '/shape-studio.html?project=' + projectId + '&asset=' + assetId);
     await page.waitForSelector('#shapeShell:not([hidden])', { timeout: 15000 });
+    if (!await page.isVisible('#tidySuggest')) {
+      await page.focus('#tidyTitle');
+      await page.keyboard.press('Tab');
+      check('Tab 跳过折叠的轮廓调整控件',await page.evaluate(()=>!document.activeElement.closest('#tidyTools')));
+      await page.keyboard.press('Shift+f');
+      check('Shift+F 切换纯净画布',await page.getAttribute('body','data-focus-canvas')==='true');
+      await page.keyboard.press('Shift+f');
+      await page.click('#tidyTitle');
+    }
     await page.waitForSelector('#tidySuggest', { timeout: 10000 });
 
     const tidyCopy = await page.evaluate(() => ({
@@ -110,27 +124,20 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     check('规整后画布仍有可拖节点手柄', handles >= 8, handles + ' 个');
 
     // ── 产品渲染模块 ──
-    await page.goto(origin + '/image-studio.html?project=' + projectId + '&asset=' + assetId);
+    await page.click('#railRender');
+    await page.waitForSelector('body[data-module=render]');
     await page.waitForSelector('#studioStage', { timeout: 15000 });
     await sleep(900);
 
-    const order = await page.evaluate(() =>
-      [...document.querySelectorAll('.operations > .inspector-group')].map(node => node.id).filter(Boolean));
-    const angleAt = order.indexOf('angleGroup');
-    const flowAt = order.indexOf('renderFlow');
-    const dirAt = order.indexOf('directionGroup');
-    check('右侧顶部是 3D 角度模块', angleAt >= 0 && angleAt < flowAt, order.join(' → '));
-    check('角度模块下紧接两步渲染流程', flowAt >= 0 && flowAt < dirAt, '角度 ' + angleAt + ' / 流程 ' + flowAt);
-    check('渲染流程在描述输入之前（从上到下）', flowAt >= 0 && flowAt < dirAt);
-
+    const order=await page.evaluate(()=>['directionGroup','angleGroup','renderFlow'].map(id=>document.getElementById(id).getBoundingClientRect().top));
+    check('设计方向、机位与白模、材质与光照按顺序排列',order[0]<order[1]&&order[1]<order[2],order.join(' → '));
     const steps = await page.evaluate(() => ({
-      mold: document.querySelector('#stepMold')?.dataset.state,
-      final: document.querySelector('#stepFinal')?.dataset.state,
+      moldReady: !document.querySelector('#runMold').disabled,
       finalDisabled: document.querySelector('#runFinal')?.disabled,
       hasDescription: !!document.querySelector('#finalPrompt'),
       sphereMounted: document.querySelector('#studioAngleSphere')?.children.length > 0
     }));
-    check('两步状态初始为「白模可做、精修锁定」', steps.mold === 'ready' && steps.final === 'locked' && steps.finalDisabled,
+    check('两步状态初始为「白模可做、精修锁定」', steps.moldReady && steps.finalDisabled,
       JSON.stringify(steps));
     check('精细渲染有独立的描述输入区', steps.hasDescription);
     check('3D 角度球已挂载', steps.sphereMounted);
@@ -154,36 +161,21 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     });
     check('渲染阶段隐藏画笔工具栏', toolsHidden === true, String(toolsHidden));
 
-    // mock 出图：验证状态机与机位记录（不真跑模型）
-    await page.evaluate(() => {
-      window.__moldRequest = null;
-      window.WuyingWorkflow.run = async (store, request) => {
-        window.__moldRequest = request;
-        const id = crypto.randomUUID(), blobId = crypto.randomUUID(), jobId = crypto.randomUUID();
-        const now = Date.now();
-        const blob = new Blob([new Uint8Array(4096)], { type: 'image/png' });
-        let job = null;
-        await store.change(doc => {
-          job = { id: jobId, sourceId: request.sourceId, kind: request.kind, status: 'done', createdAt: now,
-            // 真实白模会写入 projectedMold；不补这个字段，按钮会变成「请重做白模」并禁用。
-            settings: { ...(request.settings || {}), projectedMold: true },
-            outputs: [{ id, blobId, name: '白模', width: 640, height: 480 }] };
-          doc.jobs[jobId] = job;
-          doc.assets[id] = { id, name: '白模', x: 900, y: 80, width: 640, height: 480,
-            createdAt: now, updatedAt: now, jobId,
-            layers: [{ id: 'l', name: '白模', kind: 'image', blobId, visible: true, opacity: 1 }] };
-        }, [{ id: blobId, blob }]);
-        return job;
+    await page.evaluate(()=>{
+      const run=window.WuyingWorkflow.run;
+      window.WuyingWorkflow.run=async(store,request,...rest)=>{
+        window.__moldRequest=request;
+        return run(store,request,...rest);
       };
     });
+    await page.waitForSelector('#moldConfirm:enabled');
+    await page.click('#moldOptions summary');
+    await page.fill('#moldMaterial','哑光铝合金');
+    await page.click('#moldConfirm');
+    await page.waitForSelector('#runFinal:enabled');
     await page.click('#runMold');
-    await page.waitForFunction(() => document.querySelector('#stepFinal')?.dataset.state === 'ready', null, { timeout: 15000 })
-    // 两步流程要求先确认白模与机位，确认之后精修才解锁。
-    // 白模若由 runMold 自动确认，按钮会直接变为 disabled 且文本「已确认」；此时跳过点击。
-    await page.waitForFunction(() => {
-      const b = document.querySelector('#moldConfirm');
-      return b && (!b.disabled || b.textContent === '已确认');
-    }, null, { timeout: 10000 });
+    await page.waitForSelector('#moldConfirm:enabled');
+    check('重做白模保留材质并重置确认',await page.inputValue('#moldMaterial')==='哑光铝合金' && await page.isDisabled('#runFinal'));
     if (await page.locator('#moldConfirm').isEnabled()) await page.click('#moldConfirm');
     await page.waitForFunction(() => document.querySelector('#runFinal')?.disabled === false, null, { timeout: 10000 })
       .catch(async () => {
@@ -202,7 +194,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       return {
         finalDisabled: document.querySelector('#runFinal')?.disabled,
         previewShown: !document.querySelector('#moldPreview')?.hidden,
-        meta: document.querySelector('#moldMeta')?.textContent || '',
+        meta: document.querySelector('#studioAngleLabel')?.textContent || '',
         mold: target?.render?.mold || null,
         request: window.__moldRequest
       };
@@ -215,12 +207,21 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       JSON.stringify(afterMold.request?.viewAngles));
     check('白模结果与角度存进资产', !!afterMold.mold?.angles, JSON.stringify(afterMold.mold?.angles));
 
+    // 注入异常输出，验证检测、入库和用户提示，不请求外部推理。
+    await page.evaluate(()=>{
+      window.WuyingWorkspaceRender.generate=async()=>{
+        const canvas=new OffscreenCanvas(800,600),ctx=canvas.getContext('2d');
+        ctx.fillStyle='#f2f1ef';ctx.fillRect(0,0,800,600);
+        return canvas.convertToBlob();
+      };
+    });
+    await page.fill('#finalPrompt','银色表盘');
+    await page.click('#runFinal');
+    await page.waitForSelector('.candidate-badge:text-is("近空白")',{state:'attached',timeout:12000});
+    check('异常精修图同时显示警告和徽标', (await page.textContent('#flowStatus')).includes('接近空白'));
     // 切回草图阶段验证画笔/橡皮入口的互斥高亮（渲染阶段工具栏是隐藏的，点不到）。
-    await page.evaluate(async ({ pid, id }) => {
-      const store = window.WuyingWorkspace.open(pid);
-      await store.change(doc => { doc.assets[id].flow = { ...(doc.assets[id].flow || {}), stage: 'sketch' }; });
-    }, { pid: projectId, id: assetId });
-    await page.reload();
+    await page.click('[data-stage=sketch]');
+    await page.waitForSelector('[data-tool="erase"]');
     await page.waitForSelector('#studioStage', { timeout: 20000 });
     await sleep(1000);
     await page.click('[data-tool="erase"]');
@@ -234,16 +235,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     check('无页面脚本错误', errors.length === 0, errors.slice(0, 2).join(' | '));
   } finally {
     await browser.close();
-    if (projectId) {
-      try {
-        const cleanup = loadPlaywright();
-        const b = await cleanup.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined });
-        const p = await b.newPage();
-        await p.goto(origin + '/files.html');
-        await p.evaluate(async id => { await fetch('/api/projects/' + id, { method: 'DELETE' }); }, projectId);
-        await b.close();
-      } catch (error) { console.log('清理项目失败:', error.message); }
-    }
+    server.close();
   }
 
   const failed = results.filter(item => !item.ok);

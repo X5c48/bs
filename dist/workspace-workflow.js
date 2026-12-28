@@ -151,6 +151,14 @@
     try{localStorage.setItem(prefsKey,JSON.stringify(saved));}catch{}
   }
   function checkModel(endpoint,options) {return g.WuyingComfy.testConnection(endpoint,options);}
+  function preferredCheckpoint(names,saved,endpoint){
+    if(saved&&names.includes(saved)) return saved;
+    if(/^http:\/\/(?:127\.0\.0\.1|localhost):8188\/?$/i.test(endpoint)){
+      const tested=names.find(name=>name==='qwen_image_2.1_turbo_int8_convrot.safetensors');
+      if(tested) return tested;
+    }
+    return names.find(name=>/cyberrealistic/i.test(name))||names[0]||'';
+  }
   function providerLabel(p=modelPrefs()) {
     const prov=normalizeProvider(p.provider,p);
     if(prov==='imageapi') return '图片 API · '+(p.apiProfileName||'已选接口');
@@ -319,6 +327,32 @@
     return output.id;
   }
 
+  function settleFinalRender(doc, sourceId, attemptId, geometry, problem) {
+    const target = doc.assets[sourceId];
+    const render = target?.render;
+    const attempt = render?.finalAttempt;
+    if (attempt?.id !== attemptId || attempt.status !== 'running') return;
+    const job = doc.jobs[attemptId];
+    const output = job?.outputs?.[0];
+    const sameMold = render.mold?.assetId === attempt.moldId && geometry === attempt.geometry;
+    if (output?.blobId && sameMold) {
+      promoteOutput(doc, attemptId, output.id);
+      job.status = 'done';
+      delete job.error;
+      render.final = { assetId: output.id, blobId: output.blobId, at: Date.now() };
+      attempt.status = 'done';
+      return;
+    }
+    attempt.status = output || job?.status === 'failed' ? 'failed' : problem?.status || 'failed';
+    attempt.error = output
+      ? '生成期间白模或结构已变化，请重新确认。'
+      : job?.error || problem?.error || '精细渲染没有产出，请检查模型连接。';
+    if (job?.status === 'running') {
+      job.status = attempt.status === 'interrupted' ? 'canceled' : 'failed';
+      job.error = attempt.error;
+    }
+  }
+
   function outpaintFrame(asset,{direction,percent}={}) {
     if(!['left','right','top','bottom'].includes(direction)||![25,50,75].includes(Number(percent))){
       throw new Error('请选择扩图方向和幅度。');
@@ -331,13 +365,15 @@
     return {direction,percent,x:direction==='left'?amount:0,y:direction==='top'?amount:0,width,height};
   }
 
-  async function run(store,options,{signal,onStatus=()=>{},onPreview}={}) {
+  async function run(store,options,{signal,onStatus=()=>{},onPreview,jobId}={}) {
     signal?.throwIfAborted();
     const {blockId}=options;
     const doc=await store.read();
     // 以本次输入重跑：读取旧任务冻结的输入快照与选区，不读当前图层。
     const prior=options.rerunOf?doc.jobs[options.rerunOf]:undefined;
     if(options.rerunOf&&!prior?.inputBlobId) throw new Error('这一批没有保存输入快照，无法按原输入重跑。');
+    if(prior?.settings?.finalRender&&!prior.settings.productCamera&&prior.settings.preserveMold&&options.fromProductStudio)
+      throw Error('这是旧版白模渲染记录，请在产品呈现中确认机位后重新渲染。');
     const kind=prior?prior.kind:options.kind;
     if(!Object.hasOwn(names,kind)) throw new Error('未知的出图操作。');
     const imageTool=isImageTool(kind);
@@ -350,7 +386,7 @@
       inputs=options.inputs;
     }
     const sourceId=prior?prior.sourceId:inputs?inputs.at(-1):options.sourceId;
-    const fixedInstructions=prior?.settings?.form||prior?.settings?.palette||prior?.settings?.views?.length||prior?.settings?.directions?.length||prior?.settings?.shots?.length;
+    const fixedInstructions=prior?.settings?.productCamera||prior?.settings?.form||prior?.settings?.palette||prior?.settings?.views?.length||prior?.settings?.directions?.length||prior?.settings?.shots?.length;
     const prompt=String((fixedInstructions?prior.prompt:options.prompt??prior?.prompt)||'').trim().slice(0,5000);
     const asset=doc.assets[sourceId];
     if(!asset) throw new Error('请先连接一张源图。');
@@ -383,7 +419,7 @@
     }:null);
     if(blockId&&!doc.blocks[blockId]) throw new Error('找不到出图节点。');
     const hasSketchLayer=!!asset.layers?.some(layer=>layer.visible!==false&&(layer.blobId||layer.strokes?.length));
-    if(!prior&&(options.referenceOnly?!hasSketchLayer:(!asset.draft?.parts.length&&!hasSketchLayer))) throw new Error('先画几笔，或导入一张图再生成。');
+    if(!prior&&!(options.productCamera&&asset.draft?.reference?.blobId)&&(options.referenceOnly?!hasSketchLayer:(!asset.draft?.parts.length&&!hasSketchLayer))) throw new Error('先画几笔，或导入一张图再生成。');
 
     const roles=options.roles&&typeof options.roles==='object'?options.roles:{};
     const refs=prior?[]:inputs
@@ -427,7 +463,19 @@
     const projectedMold=prior ? priorSettings.projectedMold===true
       : kind==='view'&&options.isMold===true&&views.length===1&&!!asset.draft?.parts?.length;
     const finalRender=prior ? priorSettings.finalRender===true : options.finalRender===true;
-    const preserveMold=kind==='render'&&finalRender&&(prior ? priorSettings.preserveMold===true : options.preserveMold===true);
+    const productMeta={anchorSketch:priorSettings.anchorSketch===true};
+    const productCamera=kind==='render'&&finalRender?(prior?priorSettings.productCamera:options.productCamera):null;
+    if(productCamera){
+      if(!Number.isFinite(productCamera.azimuth)||!Number.isFinite(productCamera.elevation))throw Error('机位参数无效，请重新确认。');
+      const camera=asset.render?.mold;
+      if(!prior&&(!camera?.confirmedAt||camera.angles?.azimuth!==productCamera.azimuth||
+        camera.angles?.elevation!==productCamera.elevation||asset.draft?.revision!==options.productRevision||
+        asset.id===camera.assetId))
+        throw Error('产品造型已更新，请重新确认机位。');
+      if(refs.length)throw Error('产品渲染只使用当前产品原稿和造型。');
+    }
+    const preserveMold=!productCamera&&kind==='render'&&finalRender&&(prior ? priorSettings.preserveMold===true : options.preserveMold===true);
+    const finishes=(preserveMold||productCamera)?(prior?priorSettings.finishes:options.finishes)||[]:[];
     const directions=kind==='explore'?normalizeDirections(prior?priorSettings.directions:options.directions):[];
     if(kind==='explore'&&directions.length<2) throw new Error('方案发散至少选择两个设计方向。');
     const shots=studio?normalizeShots(prior?priorSettings.shots:options.shots??['hero','detail']):[];
@@ -491,13 +539,90 @@
     const seed=Number.isSafeInteger(options.seed)&&options.seed>=0&&options.seed<=0xffffffff
       ? options.seed : crypto.getRandomValues(new Uint32Array(1))[0];
     const now=Date.now();
-    const id=uid(), inputBlobId=uid();
-    let source, references, sceneImages;
+    const id=finalRender&&jobId?jobId:uid(), inputBlobId=uid();
+    const needsFinishMask=preserveMold&&finishes.some(item=>item.color);
+    const maskError='配色蒙版快照缺失或不匹配，请从已确认的白模重新发起精修。';
+    let source, references, sceneImages, clayInfo, finishMask, maskSnapshot, frontLocalEditSnapshot, saveFrontLocalSnapshot=false;
     const sceneIds=scene?(prior?.scene||{photoBlobId:uid(),sketchBlobId:uid()}):null;
     if(prior){
       // 重跑沿用旧快照的 blob，不复制图片。
       source=await store.getBlob(prior.inputBlobId);
       if(!source) throw new Error('输入快照已丢失，无法按原输入重跑。');
+      if(prior.frontLocalEdit){
+        frontLocalEditSnapshot=prior.frontLocalEdit;
+        const localEditError='局部保护快照已丢失，无法按原输入重跑。';
+        if(!frontLocalEditSnapshot.originalBlobId||!frontLocalEditSnapshot.maskBlobId||
+            frontLocalEditSnapshot.inputBlobId!==prior.inputBlobId) throw new Error(localEditError);
+        const [originalImage,editMask]=await Promise.all([
+          store.getBlob(frontLocalEditSnapshot.originalBlobId),
+          store.getBlob(frontLocalEditSnapshot.maskBlobId)
+        ]);
+        if(!originalImage||!editMask) throw new Error(localEditError);
+        productMeta.frontLocalEdit=true;
+        productMeta.originalImage=originalImage;
+        productMeta.editMask=editMask;
+      }else if(productCamera&&g.WuyingProductInput?.isFrontCamera?.(productCamera)){
+        // 兼容旧项目：升级前保存的正视记录未带 frontLocalEdit 快照。
+        // 仅当完全无部件、无色板且无造型版本记录时视为普通非局部历史任务；
+        // 其余情况必须版本精确匹配且部件完整才允许补建并冻结快照，避免静默无保护重跑或误用新稿。
+        const hasCurrentParts=!!asset.draft?.parts?.length;
+        const hadPartContext=Boolean(prior.draftRevision||priorSettings.finishes?.length||hasCurrentParts);
+        if(hadPartContext){
+          if(!prior.draftRevision||!asset.draft?.revision){
+            throw new Error('旧版正视记录缺少造型版本或局部保护快照，无法核对原保护范围，请在产品呈现中重新发起生成。');
+          }
+          if(asset.draft.revision!==prior.draftRevision){
+            throw new Error('旧版正视记录未保存局部保护快照，且当前造型已变化，请在产品呈现中重新发起生成。');
+          }
+          if(!hasCurrentParts){
+            if(priorSettings.finishes?.length){
+              throw new Error('旧版正视记录缺少部件数据，无法补建局部保护快照，请在产品呈现中重新发起生成。');
+            }
+          }else{
+            const partIds=new Set(asset.draft.parts.map(p=>p.id));
+            if(priorSettings.finishes?.some(item=>item?.id&&!partIds.has(item.id))){
+              throw new Error('旧版正视记录的部件与当前草稿不匹配，无法补建局部保护快照，请在产品呈现中重新发起生成。');
+            }
+            if(typeof g.WuyingProductInput?.prepare==='function'){
+              const legacyMeta={size,finishes};
+              await g.WuyingProductInput.prepare(asset,store,productCamera,legacyMeta);
+              if(legacyMeta.frontLocalEdit&&legacyMeta.originalImage&&legacyMeta.editMask){
+                productMeta.frontLocalEdit=true;
+                productMeta.originalImage=legacyMeta.originalImage;
+                productMeta.editMask=legacyMeta.editMask;
+                frontLocalEditSnapshot={inputBlobId:prior.inputBlobId,originalBlobId:uid(),maskBlobId:uid()};
+                saveFrontLocalSnapshot=true;
+              }else{
+                const partById=new Map(asset.draft.parts.map(p=>[p.id,p]));
+                const hasExplicitFinish=Boolean(priorSettings.finishes?.some(f=>{
+                  if(!f)return false;
+                  const p=partById.get(f.id);
+                  const savedMat=String(p?.material||asset.design?.parts?.[f.id]?.material||'').trim();
+                  const colorChanged=Boolean(f.color&&f.color!==p?.sampledColor);
+                  const matChanged=Boolean(f.material&&String(f.material).trim()!==savedMat);
+                  return colorChanged||matChanged;
+                }));
+                const needsProtection=Boolean(
+                  asset.draft.parts.some(p=>p.locked||asset.design?.locks?.[p.id])||
+                  hasExplicitFinish
+                );
+                if(needsProtection){
+                  throw new Error('旧版正视记录未能补建局部保护蒙版，为防止误改锁定区域已拦截重跑，请在产品呈现中重新发起生成。');
+                }
+              }
+            }
+          }
+        }
+      }
+      if(needsFinishMask){
+        // Never reconstruct an old camera mask from the current editable draft.
+        maskSnapshot=prior.finishMask;
+        if(!maskSnapshot?.blobId || maskSnapshot.inputBlobId!==prior.inputBlobId) throw new Error(maskError);
+        const blob=await store.getBlob(maskSnapshot.blobId);
+        if(!blob || blob.size!==maskSnapshot.width*maskSnapshot.height) throw new Error(maskError);
+        finishMask=new Uint8Array(await blob.arrayBuffer());
+        if(finishMask.some(value=>value>1)) throw new Error(maskError);
+      }
       if(scene){
         sceneImages={photo:await store.getBlob(sceneIds.photoBlobId),sketch:await store.getBlob(sceneIds.sketchBlobId)};
         if(!sceneImages.photo||!sceneImages.sketch) throw new Error('照片或草图快照已丢失，无法按原输入重跑。');
@@ -510,13 +635,121 @@
     }else{
       if(projectedMold){
         const angle=g.WuyingWorkspaceRender.resolveViewAngle(views[0],viewAngles?.[views[0]]);
-        source=await g.WuyingBlockRender.renderBlockClayBlob(asset.draft.parts,size.width,size.height,angle.azimuth,angle.elevation);
+        const assembly=prior?priorSettings.clay?.assembly:['frame','grip'].includes(options.assembly)?options.assembly:options.studioClay?'studio':undefined;
+        const clayEnginePref=prior?(priorSettings.clay?.engine==='sculta'?'sculta':'auto'):(options.clayEngine||'auto');
+        const hasParamSurface=!!asset.draft?.parts?.some(p=>p.surface);
+        const parts=asset.draft?.parts||[];
+        const hasSampledPhoto=parts.some(p=>!!p.sampledColor);
+        const authored=parts.some(p=>p.locked||p.confirmed===true)||parts.length>1&&!hasSampledPhoto;
+        const sketchSig=g.WuyingAssembly?.sketchSignature?.(asset);
+        const cachedSketch=sketchSig&&asset.draft?.mesh3d?.sourceSig===sketchSig;
+        const preferParts=clayEnginePref==='auto'&&!hasSampledPhoto&&(!asset.draft?.mesh3d?.blobId||sketchSig&&!cachedSketch)&&(authored||!!g.WuyingProductInput?.describe?.(asset,angle));
+        const allowHunyuan=!source&&!preferParts&&clayEnginePref!=='sculta'&&g.WuyingClay?.renderGlb&&assembly!=='frame'&&assembly!=='grip'&&(!hasParamSurface||cachedSketch);
+        // 双引擎协同路由：
+        // - 参数装配体（frame/grip）或含参数曲面（surface）→ 走 Sculta B-Rep CAD；
+        // - 实拍/渲染产品图或用户已建真 3D 网格（含锁定/局部改形）→ 优先走 Hunyuan3D-2（BiRefNet 净底 + 保比例留白 + 真 3D 建网缓存，支持局部改形联动重建）；
+        // - 纯线稿或本机无 Hunyuan3D-2 或用户指定 Sculta → 无缝回退 Sculta 0.4.7。
+        if(allowHunyuan){
+          const editDesc=g.WuyingProductInput?.describe?g.WuyingProductInput.describe(asset,{azimuth:0,elevation:0}):'';
+          const editTag=editDesc?'edit:'+String(asset.draft?.revision||0):'base';
+          const refKey=asset.draft?.reference?.blobId||asset.layers?.find(l=>l.kind==='image'&&l.blobId)?.blobId||'';
+          const meshSourceSig=sketchSig||refKey+'|'+editTag+'|biref5';
+          let meshEntry=asset.draft?.mesh3d;
+          let glbBuf=null, prevGlbBuf=null;
+          if(meshEntry?.blobId&&meshEntry.sourceSig===meshSourceSig){
+            const cached=await store.getBlob(meshEntry.blobId).catch(()=>null);
+            if(cached){
+              prevGlbBuf=await cached.arrayBuffer();
+              if(!options.forceRebuildMesh)glbBuf=prevGlbBuf;
+            }
+          }
+          const isFrontZero=Math.abs(((angle.azimuth%360+540)%360)-180)<1&&Math.abs(angle.elevation)<1;
+          const reconEndpoint=String(options.endpoint||defaults.endpoint||'').trim();
+          // 正视（0°/0°）同视角修改无需阻塞等待 80 秒 Hunyuan3D 建网，按需在切斜视/侧视/俯视时再重建 3D 网格
+          if(!glbBuf&&!(isFrontZero&&clayEnginePref==='auto'&&!options.forceRebuildMesh)&&reconEndpoint&&g.WuyingComfy?.detectHunyuan3DCheckpoint&&g.WuyingClay?.reconstruct){
+            const ckpt=await g.WuyingComfy.detectHunyuan3DCheckpoint(reconEndpoint,signal).catch(()=>null);
+            if(ckpt){
+              // 若用户已在造型推敲中改形，则用改形后的 2D 产品图重建 3D 网格，确保白模与局部改形同步
+              const refId=asset.draft?.reference?.blobId;
+              const imgBlob=(editDesc&&g.WuyingProductInput?.prepare
+                ? await g.WuyingProductInput.prepare(asset,store,{azimuth:0,elevation:0}).catch(()=>null)
+                : null)
+                ||(refId?await store.getBlob(refId).catch(()=>null):null)
+                ||await g.WuyingWorkspaceComposite.toPng(asset,store);
+              if(imgBlob){
+                try{
+                  const rec=await g.WuyingClay.reconstruct('hunyuan3d',{endpoint:reconEndpoint,sourceImage:imgBlob,checkpoint:ckpt,allowDepth:!parts.some(p=>p.locked||p.confirmed!==false),drawingParts:sketchSig?g.WuyingAssembly.previewParts(parts,asset.draft.productBase?.parts):undefined,removeBg:hasSampledPhoto,signal,onStatus});
+                  const meshBlobId=uid();
+                  await store.change(current=>{
+                    const t=current.assets[asset.id];
+                    if(t?.draft&&t.draft.revision===asset.draft.revision) t.draft.mesh3d={blobId:meshBlobId,engine:'hunyuan3d',checkpoint:rec.checkpoint,sourceSig:meshSourceSig,at:Date.now()};
+                  },[{id:meshBlobId,blob:new Blob([rec.glb],{type:'model/gltf-binary'})}]);
+                  meshEntry={blobId:meshBlobId,engine:'hunyuan3d',checkpoint:rec.checkpoint,sourceSig:meshSourceSig};
+                  glbBuf=rec.glb;
+                }catch(err){
+                  console.warn('Hunyuan3D-2 reconstruct fallback:',err?.message||err);
+                  if(prevGlbBuf) glbBuf=prevGlbBuf;
+                }
+              }
+            }
+          }
+          if(!glbBuf&&prevGlbBuf) glbBuf=prevGlbBuf;
+          if(glbBuf&&meshEntry?.blobId){
+            try{
+              const result=await g.WuyingClay.renderGlb(glbBuf,meshEntry.blobId,size.width,size.height,angle.azimuth,angle.elevation);
+              source=result.blob;clayInfo={...result.info,meshBlobId:meshEntry.blobId,...(assembly?{assembly}:{})};
+            }catch(err){
+              console.warn('Hunyuan3D-2 GLB render fallback:',err?.message||err);
+            }
+          }
+        }
+        if(!source&&g.WuyingClay){
+          const profiles=g.WuyingAssembly?.previewParts?.(asset.draft.parts,asset.draft.productBase?.parts)||asset.draft.parts;
+          const result=await g.WuyingClay.render(profiles,size.width,size.height,angle.azimuth,angle.elevation,undefined,undefined,undefined,assembly);
+          if(assembly)result.info={...result.info,assembly};
+          source=result.blob;clayInfo=result.info;
+        }else if(!source) source=await g.WuyingBlockRender.renderBlockClayBlob(asset.draft.parts,size.width,size.height,angle.azimuth,angle.elevation);
         if(!source) throw new Error('无法投影当前部件。请回到精细微调检查部件，再生成白模。');
+      }else if(productCamera){
+        Object.assign(productMeta,{size,finishes});
+        source=await g.WuyingProductInput.prepare(asset,store,productCamera,productMeta);
+        if(productMeta.frontLocalEdit&&productMeta.originalImage&&productMeta.editMask){
+          frontLocalEditSnapshot={inputBlobId,originalBlobId:uid(),maskBlobId:uid()};
+          saveFrontLocalSnapshot=true;
+        }
       }else if(preserveMold){
         const projection=doc.jobs[asset.jobId];
         const approved=projection?.settings?.projectedMold&&projection.outputs?.find(output=>output.id===sourceId);
         source=approved?.blobId?await store.getBlob(approved.blobId):null;
         if(!source) throw new Error('已确认的白模素材已丢失，请重新生成并确认白模。');
+        if(needsFinishMask){
+          const original=doc.assets[projection.sourceId];
+          const parts=original?.draft?.parts;
+          if(!parts||original.draft.revision!==projection.draftRevision||parts.length!==finishes.length)
+            throw new Error('部件已变化，请重新确认白模和色板。');
+          const colors=parts.map(part=>{
+            const binding=finishes.find(item=>item.id===part.id);
+            if(!binding || (binding.color&&!/^#[0-9a-f]{6}$/i.test(binding.color))) throw new Error('色板与白模部件不一致。');
+            return binding.color?binding.color.slice(1).match(/../g).map(pair=>parseInt(pair,16)):null;
+          });
+          const settings=projection.settings;
+          const view=settings.views[0];
+          maskSnapshot={blobId:uid(),inputBlobId,width:settings.width,height:settings.height};
+          const angle=g.WuyingWorkspaceRender.resolveViewAngle(view,settings.viewAngles?.[view]);
+          const args=[parts,settings.width,settings.height,angle.azimuth,angle.elevation,colors];
+          const materials=parts.map(part=>finishes.find(item=>item.id===part.id)?.material||'');
+          if(settings.clay?.engine==='sculta'){
+            const result=await g.WuyingClay.render(...args,undefined,materials,settings.clay.assembly);
+            if(result.info.engine!=='sculta') throw new Error('无法按已确认机位着色，请重试。');
+            source=result.blob;
+            finishMask=result.finishMask;
+          }else{
+            finishMask=new Uint8Array(settings.width*settings.height);
+            source=await g.WuyingBlockRender.renderBlockClayBlob(...args,finishMask,materials);
+          }
+          if(!source) throw new Error('部件着色失败，请检查白模。');
+          if(!finishMask || finishMask.length!==settings.width*settings.height) throw new Error(maskError);
+        }
       }else{
         source=await g.WuyingWorkspaceComposite.toPng(asset,store);
       }
@@ -540,7 +773,7 @@
       size={width:bitmap.width,height:bitmap.height};
       bitmap.close();
     }
-    if(prior&&(partSource||imageTool||scene||form||palette.length||views.length||directions.length||shots.length)&&priorSettings.width>0&&priorSettings.height>0){
+    if(prior&&(productCamera||partSource||imageTool||scene||form||palette.length||views.length||directions.length||shots.length)&&priorSettings.width>0&&priorSettings.height>0){
       size={width:priorSettings.width,height:priorSettings.height};
     }
     signal?.throwIfAborted();
@@ -555,10 +788,18 @@
     if(ortho) job.ortho=ortho;
     if(ortho||projectedMold) job.settings.provider='projection';
     if(projectedMold) job.settings.projectedMold=true;
+    if(clayInfo) job.settings.clay=clayInfo;
     if(referenceOnly) job.referenceOnly=true;
     if(apilioDelivery)job.settings.delivery='apilio';
     if(finalRender) job.settings.finalRender=true;
+    if(productCamera&&productMeta.anchorSketch&&provider==='comfy'&&/^flux[-_ ]?2[-_ ]?klein/i.test(checkpoint||''))job.settings.anchorSketch=true;
+    if(productCamera)job.settings.productCamera={azimuth:productCamera.azimuth,elevation:productCamera.elevation};
+    if(productCamera&&(prior?priorSettings.grip:productMeta.grip))job.settings.grip=true;
+    if(productCamera&&(prior?priorSettings.fittedView:productMeta.fittedView))job.settings.fittedView=true;
     if(preserveMold) job.settings.preserveMold=true;
+    if(finishes.length) job.settings.finishes=finishes;
+    if(maskSnapshot) job.finishMask=maskSnapshot;
+    if(frontLocalEditSnapshot) job.frontLocalEdit=frontLocalEditSnapshot;
     if(outpaint)job.settings.outpaint=outpaint;
     if(partSource) Object.assign(job,{partSource,protectedAreas});
     if(scene) job.scene=sceneIds;
@@ -574,10 +815,15 @@
     const transparent=projectedMold||kind==='cutout'||(kind==='upscale'&&(prior?priorSettings.transparent:g.WuyingWorkspaceComposite.isTransparent?.(asset)));
     if(transparent) job.settings.transparent=true;
     if(!prior) delete job.rerunOf;
-    const frozen=prior?[]:[{id:inputBlobId,blob:source},...references.map(({blobId,blob})=>({id:blobId,blob})),
-      ...(scene?[{id:sceneIds.photoBlobId,blob:sceneImages.photo},{id:sceneIds.sketchBlobId,blob:sceneImages.sketch}]:[])];
+    const frozen=[
+      ...(prior?[]:[{id:inputBlobId,blob:source},...references.map(({blobId,blob})=>({id:blobId,blob})),
+        ...(maskSnapshot?[{id:maskSnapshot.blobId,blob:new Blob([finishMask],{type:'application/octet-stream'})}]:[]),
+        ...(scene?[{id:sceneIds.photoBlobId,blob:sceneImages.photo},{id:sceneIds.sketchBlobId,blob:sceneImages.sketch}]:[])]),
+      ...(saveFrontLocalSnapshot&&frontLocalEditSnapshot?[{id:frontLocalEditSnapshot.originalBlobId,blob:productMeta.originalImage},{id:frontLocalEditSnapshot.maskBlobId,blob:productMeta.editMask}]:[])
+    ];
     await store.change(current=>{
       if(!current.assets[sourceId]||(blockId&&!current.blocks[blockId])) throw new Error('生成来源已被移除。');
+      if(current.jobs[id]) throw new Error('此生成任务已经提交。');
       current.jobs[id]=job;
     },frozen);
     try{
@@ -621,22 +867,33 @@
           ...(lockedDirectiveZh?{lockedDirectiveZh}:{}),
           ...(lockedDirectiveEn?{lockedDirectiveEn}:{}),
           ...(options.isMold?{isMold:true}:{}),
-          ...(preserveMold?{preserveMold:true}:{}),
+          ...(productCamera?{productCamera,fittedView:job.settings.fittedView===true||job.settings.grip===true,anchorSketch:job.settings.anchorSketch===true,
+            ...(productMeta.frontLocalEdit?{frontLocalEdit:true,editMask:productMeta.editMask,originalImage:productMeta.originalImage}:{})}:{}),
+          ...(preserveMold?{preserveMold:true,finishMask,maskSnapshot}:{}),
           size:shot?shotSizes[shot]:size,mode,resolution:cloudResolution(size,resolution),
           seed:(seed+i)>>>0,slot,signal,onStatus:onProgress,
           ...(typeof onPreview==='function'?{onPreview:previewBlob=>onPreview(previewBlob,{jobId:id,index:i,count:quantity,label})}:{})
         });
         signal?.throwIfAborted();
-        let outW=size.width, outH=size.height;
+        let outW=size.width, outH=size.height, nearBlank=false;
         if(typeof createImageBitmap==='function'){
           const bitmap=await createImageBitmap(blob);
           outW=bitmap.width; outH=bitmap.height;
+          // 精细渲染出图做一次空白检测（#32：透明底近乎全白的成图曾被静默入库）
+          if(finalRender&&typeof OffscreenCanvas==='function'){
+            try{
+              const sw=Math.min(128,outW),sh=Math.max(1,Math.round(outH*sw/Math.max(1,outW)));
+              const ctx=new OffscreenCanvas(sw,sh).getContext('2d');
+              ctx.drawImage(bitmap,0,0,sw,sh);
+              nearBlank=imageBlankness(ctx.getImageData(0,0,sw,sh).data).blank;
+            }catch{/* 检测失败不影响入库 */}
+          }
           bitmap.close();
         }else if(Number(blob?.width)>0&&Number(blob?.height)>0){
           outW=Number(blob.width); outH=Number(blob.height);
         }
         const output={id:uid(),blobId:uid(),name:partSource?'部件精修 · '+partSource.name:(instant?fidelityStages[targetFidelity].label:names[kind])+(label?' · '+label:' '+(i+1)),
-          width:outW,height:outH,...(view?{view}:{}),...(heading?{direction:heading}:{}),...(shot?{shot}:{}),...(transparent?{transparent:true}:{})};
+          width:outW,height:outH,...(view?{view}:{}),...(heading?{direction:heading}:{}),...(shot?{shot}:{}),...(transparent?{transparent:true}:{}),...(nearBlank?{nearBlank:true}:{})};
         await store.change(current=>{
           current.jobs[id].outputs.push(output);
           const block=current.blocks[blockId];
@@ -654,6 +911,22 @@
       throw error;
     }
   }
+  // 统计 RGBA 像素里“有内容”的比例：透明（alpha<24）或接近纯白（三通道 ≥ 242）视为空白。
+  // 有内容像素 < 2% 判为近空白成图。纯函数，便于单测。
+  function imageBlankness(rgba,{threshold=0.02}={}){
+    const total=Math.floor((rgba?.length||0)/4);
+    if(!total) return {inkRatio:0,blank:true};
+    let ink=0;
+    for(let i=0;i<total;i++){
+      const p=i*4;
+      if(rgba[p+3]<24) continue;
+      // 已确认白模的合成底色为 #f2f1ef，缩放取样可能有轻微偏差。
+      if(rgba[p]>=240&&rgba[p+1]>=239&&rgba[p+2]>=237) continue;
+      ink++;
+    }
+    const inkRatio=ink/total;
+    return {inkRatio,blank:inkRatio<threshold};
+  }
   function shouldExcludeFromFinalViews(job) {
     return !job || !!job.referenceOnly;
   }
@@ -666,10 +939,52 @@
     if (hasParts && !job.ortho) return false;
     return true;
   }
-  const api={run,promoteOutput,modelPrefs,saveModel,checkModel,providerLabel,ready,names,
+  // 实时辅助预览路由：开启云端 GPU 时自动走云端 ComfyUI（8190），未开启时自动回退本地 ComfyUI（8188）。
+  let cloudLiveCache={at:0,ready:false,endpoint:'',checkpoint:''};
+  async function resolveLiveModelPrefs(basePrefs,signal,{force=false}={}){
+    const base=basePrefs||modelPrefs();
+    const fallbackEndpoint=String(base.endpoint||'http://127.0.0.1:8188').trim();
+    const localResult={...base,endpoint:fallbackEndpoint,route:'local'};
+    if(typeof fetch!=='function') return localResult;
+    const now=Date.now();
+    if(!force&&now-cloudLiveCache.at<5000){
+      if(cloudLiveCache.ready&&cloudLiveCache.endpoint){
+        return {...base,endpoint:cloudLiveCache.endpoint,checkpoint:cloudLiveCache.checkpoint||base.checkpoint,route:'cloud'};
+      }
+      return localResult;
+    }
+    try{
+      const res=await fetch('/api/workspace/health',{signal:signal||AbortSignal.timeout?.(1800),cache:'no-store'});
+      if(!res.ok){cloudLiveCache={at:now,ready:false,endpoint:'',checkpoint:''};return localResult;}
+      const data=await res.json().catch(()=>null);
+      const cg=data?.cloudGpu;
+      if(cg?.ready===true&&typeof cg.endpoint==='string'&&cg.endpoint.trim()){
+        const cloudEp=cg.endpoint.trim();
+        let cloudCkpt=base.checkpoint||'';
+        if(cloudLiveCache.endpoint===cloudEp&&cloudLiveCache.checkpoint){
+          cloudCkpt=cloudLiveCache.checkpoint;
+        }else if(g.WuyingComfy?.testConnection){
+          const probed=await g.WuyingComfy.testConnection(cloudEp,{signal}).catch(()=>null);
+          const list=probed?.checkpoints||[];
+          if(list.length){
+            cloudCkpt=list.includes(cloudCkpt)?cloudCkpt:(preferredCheckpoint(list)||list[0]);
+          }
+        }
+        cloudLiveCache={at:now,ready:true,endpoint:cloudEp,checkpoint:cloudCkpt};
+        return {...base,endpoint:cloudEp,checkpoint:cloudCkpt||base.checkpoint,route:'cloud'};
+      }
+      cloudLiveCache={at:now,ready:false,endpoint:'',checkpoint:''};
+      return localResult;
+    }catch{
+      cloudLiveCache={at:now,ready:false,endpoint:'',checkpoint:''};
+      return localResult;
+    }
+  }
+
+  const api={run,promoteOutput,settleFinalRender,modelPrefs,resolveLiveModelPrefs,saveModel,checkModel,preferredCheckpoint,providerLabel,ready,names,
     migrateBlock,blockRequest,outputSize,aspects,blockDefaults,stylePresets,composePrompt,runSummary,
     fidelityStages,fidelityOptions,resolveFidelity,formPresets,directionPresets,normalizeDirections,directionLimit,shotPresets,materialPresets,normalizeShots,shotSize,sketchKinds,sketchBounds,normalizeForm,normalizePalette,quantityOptions,viewPresets,viewBatchLimit,normalizeViews,isImageTool,imageToolEndpoint,
-    shouldExcludeFromFinalViews,isFinalViewCandidate};
+    shouldExcludeFromFinalViews,isFinalViewCandidate,imageBlankness};
   if(typeof window!=='undefined') window.WuyingWorkflow=api;
   if(typeof module!=='undefined'&&module.exports) module.exports=api;
 })();

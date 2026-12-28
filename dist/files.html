@@ -4,26 +4,27 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#17181a">
-  <title>我的文件 · 物映</title>
+  <title>项目首页 · 物映</title>
   <link rel="icon" href="assets/icon.svg">
   <link rel="stylesheet" href="files.css">
+  <script defer src="project-nav.js"></script>
   <script src="project-store.js" defer></script>
   <script src="workspace-store.js" defer></script>
   <script src="workspace-account.js" defer></script>
   <script src="shape-model.js" defer></script>
   <script src="workspace-composite.js" defer></script>
   <script src="files.js" defer></script>
+  <link rel="stylesheet" href="project-nav.css">
 </head>
 <body>
   <div class="files-app">
     <aside class="files-sidebar">
-      <a class="wordmark" href="files.html" aria-label="物映文件首页">
+      <a class="wordmark" href="files.html" aria-label="物映项目首页">
         <img src="assets/icon.svg" width="30" height="30" alt="">
         <span>物映</span>
       </a>
-      <nav class="file-navigation" aria-label="工作区">
-        <a class="nav-active" href="files.html" aria-current="page"><span class="nav-folder" aria-hidden="true"></span>我的文件</a>
-        <a href="admin.html"><span class="nav-tool" aria-hidden="true"></span>后台管理</a>
+      <nav class="file-navigation" aria-label="主导航">
+        <a class="nav-active" href="files.html" aria-current="page"><span class="nav-folder" aria-hidden="true"></span>项目首页</a>
       </nav>
       <p class="storage-note">本机工作区</p>
     </aside>
@@ -31,54 +32,54 @@
       <p class="files-feedback" id="account-status" role="status">正在连接工作区…</p>
       <div id="local-files" hidden>
       <header class="files-heading">
-        <h1>我的文件</h1>
+        <h1>我的项目</h1>
         <div class="file-heading-actions">
           <input type="file" id="project-backup-file" accept=".json,application/json" hidden>
           <button class="button button-secondary" id="import-backup" type="button">导入备份</button>
-          <button class="button button-primary" id="new-file" type="button"><span aria-hidden="true">＋</span>新建文件</button>
-        </div>
+          <button class="button button-primary" id="new-file" type="button"><span aria-hidden="true">＋</span>新建项目</button>
+        <a class="wy-settings" href="admin.html" hidden>设置</a></div>
       </header>
       <section class="legacy-panel" id="legacy-projects" aria-labelledby="legacy-title" hidden>
-        <h2 id="legacy-title">此浏览器中的旧文件</h2>
-        <p>可先下载备份，再迁入本机工作区。浏览器里的原文件会保留。</p>
+        <h2 id="legacy-title">此浏览器中的旧项目</h2>
+        <p>可先下载备份，再迁入本机工作区。浏览器里的原项目会保留。</p>
         <ul id="legacy-list"></ul>
       </section>
       <div class="files-toolbar">
         <label class="search-field">
           <span class="search-icon" aria-hidden="true"></span>
-          <input type="search" id="file-search" placeholder="搜索文件" aria-label="搜索文件" autocomplete="off">
+          <input type="search" id="file-search" placeholder="搜索项目" aria-label="搜索项目" autocomplete="off">
         </label>
         <label class="sort-field">
           <span class="sr-only">排序方式</span>
           <select id="file-sort" aria-label="排序方式">
             <option value="recent">最近更新</option>
-            <option value="name">文件名称</option>
+            <option value="name">项目名称</option>
           </select>
         </label>
       </div>
       <p class="files-feedback" id="file-feedback" role="status" aria-live="polite" hidden></p>
       <div class="selection-bar" id="selection-bar" hidden>
-        <span id="selection-count" role="status">已选 0 个文件</span>
+        <span id="selection-count" role="status">已选 0 个项目</span>
         <div class="selection-actions">
           <button class="button button-secondary" id="clear-selection" type="button">取消选择</button>
           <button class="button button-danger" id="delete-selected" type="button">删除所选</button>
         </div>
       </div>
-      <ul class="file-grid" id="file-grid" aria-label="文件" hidden></ul>
+      <ul class="file-grid" id="file-grid" aria-label="项目" hidden></ul>
       <section class="files-empty" id="files-empty" hidden>
         <span class="empty-document" aria-hidden="true"></span>
-        <h2 id="empty-title">还没有文件</h2>
-        <p id="empty-description">新建文件后，可以在工作台里画图或导入图片。</p>
-        <button class="button button-secondary" id="empty-action" type="button">新建文件</button>
+        <h2 id="empty-title">还没有项目</h2>
+        <p id="empty-description">新建项目，在设计工作台画草图或导入参考图片。</p>
+        <button class="button button-secondary" id="empty-action" type="button">新建项目</button>
       </section>
       </div>
     </main>
   </div>
   <dialog class="file-dialog" id="file-dialog" aria-labelledby="file-dialog-title">
     <form id="file-form" novalidate>
-      <h2 id="file-dialog-title">新建文件</h2>
-      <label for="file-name">文件名称</label>
-      <input id="file-name" name="name" required maxlength="80" autocomplete="off" placeholder="未命名文件">
+      <h2 id="file-dialog-title">新建项目</h2>
+      <label for="file-name">项目名称</label>
+      <input id="file-name" name="name" required maxlength="80" autocomplete="off" placeholder="未命名项目">
       <div id="canvas-fields" hidden>
         <label for="canvas-aspect">画布比例</label>
         <select id="canvas-aspect">
@@ -111,14 +112,14 @@
       <p class="dialog-error" id="file-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button class="button button-secondary" id="cancel-file" type="button">取消</button>
-        <button class="button button-primary" id="confirm-file" type="submit">创建文件</button>
+        <button class="button button-primary" id="confirm-file" type="submit">创建项目</button>
       </div>
     </form>
   </dialog>
   <dialog class="file-dialog" id="delete-dialog" aria-labelledby="delete-dialog-title">
     <form id="delete-form">
-      <h2 id="delete-dialog-title">删除文件</h2>
-      <p id="delete-message" class="delete-message">确定要删除所选文件吗？删除后无法恢复。</p>
+      <h2 id="delete-dialog-title">删除项目</h2>
+      <p id="delete-message" class="delete-message">确定要删除所选项目吗？删除后无法恢复。</p>
       <p class="dialog-error" id="delete-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button class="button button-secondary" id="cancel-delete" type="button">取消</button>

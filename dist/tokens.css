@@ -2,31 +2,31 @@
 :root{
   color-scheme:dark;
   --font:Inter,"Segoe UI",system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;
-  --page:#121317;
-  --surface:#181a20;
-  --panel:#191b22;
-  --panel-deep:#16181e;
-  --raised:#21242d;
-  --field:#20232c;
-  --hover:#292d39;
-  --selected:#2c2846;
-  --sunken:#14161b;
-  --line:#2b2e3a;
-  --quiet-line:#222530;
-  --line-strong:#43485b;
-  --text:#f3f4f8;
-  --ink:#f3f4f8;
-  --quiet:#a5a8b6;
-  --muted:#a2a5b4;
-  --faint:#767a8a;
+  --page:#0f1116;
+  --surface:#15171e;
+  --panel:#171921;
+  --panel-deep:#13151b;
+  --raised:#1d2029;
+  --field:#1c1f28;
+  --hover:#262a36;
+  --selected:#292642;
+  --sunken:#121419;
+  --line:#232633;
+  --quiet-line:#1d202b;
+  --line-strong:#3b4052;
+  --text:#f2f3f7;
+  --ink:#f2f3f7;
+  --quiet:#9ca0b0;
+  --muted:#9599aa;
+  --faint:#6c7082;
   --blue:#a89eff;
   --accent:#a89eff;
   --accent-strong:#8b7eff;
   --active:#6d61f6;
   --active-hover:#7f74ff;
-  --active-soft:#2c2948;
+  --active-soft:#2a2744;
   --wire:#68648a;
-  --dot:#262934;
+  --dot:#222530;
   --good:#7ee2a8;
   --danger:#ffb4ab;
   --error:#ffb0b5;
@@ -34,9 +34,12 @@
   --radius-s:6px;
   --radius-m:8px;
   --radius:10px;
-  --shadow:0 14px 38px rgba(4,5,12,.56);
-  --header-h:56px;
-  --rail-w:44px;
+  --shadow:0 16px 42px rgba(3,4,10,.62);
+  --header-h:48px;
+  --rail-w:42px;
+  --left-pane-w:clamp(176px,13vw,204px);
+  --right-pane-w:clamp(254px,19.5vw,292px);
+  --right-pane-render-w:clamp(276px,21vw,314px);
 }
 html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
 *{scrollbar-width:thin;scrollbar-color:#3b3e4f transparent}
@@ -44,3 +47,13 @@ html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
 *::-webkit-scrollbar-track{background:transparent}
 *::-webkit-scrollbar-thumb{background:#3b3e4f;border-radius:999px}
 *::-webkit-scrollbar-thumb:hover{background:#52566d}
+
+.step-guide{flex:none;min-width:0;color:var(--text);font-size:12.5px;line-height:1.4}
+#partGuide,#sketchGuide{padding:9px 12px;border-bottom:1px solid var(--line);background:var(--panel-deep)}
+#sketchGuide{position:sticky;top:0;z-index:4}
+.step-guide p{margin:3px 0 8px;font-size:11.5px;line-height:1.45;color:var(--muted)}
+.step-guide strong{font-size:13px;font-weight:600}
+.step-guide button{width:100%;min-height:33px;border:1px solid #8a7eff;border-radius:8px;background:#6859e6;color:#f8f8fc;font-weight:600;cursor:pointer}
+.step-guide button:hover:enabled{background:#7869f0}
+.step-guide button:disabled{opacity:.55;cursor:wait}
+@media(max-height:760px){#partGuide,#sketchGuide{padding:7px 10px}.step-guide p{margin:2px 0 5px}}

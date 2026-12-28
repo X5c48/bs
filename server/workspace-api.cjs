@@ -4,11 +4,13 @@ const http = require('node:http');
 const https = require('node:https');
 const { spawn } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
-const { createHash, randomUUID } = require('node:crypto');
+const { createHash, randomUUID, timingSafeEqual } = require('node:crypto');
+const { createGzip } = require('node:zlib');
 const { closeSync, createReadStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { extname, join, resolve, sep } = require('node:path');
 const { resolveCanvasSize } = require('../dist/project-store.js');
 const { createCloudGpuManager } = require('./cloud-gpu.cjs');
+const { createSam2Service } = require('./sam2-service.cjs');
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const idPattern = /^[a-f\d]{8}-[a-f\d]{4}-[1-8][a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/i;
@@ -104,9 +106,12 @@ async function readJson(req, maximum) {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size <= maximum) chunks.push(chunk);
+    if (size > maximum) {
+      req.resume();
+      throw new WorkspaceError(413, '文件超过单次上传上限。');
+    }
+    chunks.push(chunk);
   }
-  if (size > maximum) throw new WorkspaceError(413, '文件超过单次上传上限。');
   let data;
   try { data = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { throw new WorkspaceError(400, 'JSON 文件无法读取。'); }
@@ -122,7 +127,7 @@ const COMFY_PROXY_EXACT = new Set([
   '/view', '/queue', '/system_stats', '/interrupt', '/free'
 ]);
 
-function parseComfyTarget(raw, selfHost) {
+function parseComfyTarget(raw, selfHost, selfPort = null) {
   let url;
   try {
     url = new URL(String(raw || '').trim());
@@ -136,10 +141,186 @@ function parseComfyTarget(raw, selfHost) {
   if (url.username || url.password || url.search || url.hash) {
     throw new WorkspaceError(400, 'ComfyUI 地址请勿包含登录凭据、查询参数或片段。');
   }
-  if (selfHost && url.host.toLowerCase() === String(selfHost).toLowerCase()) {
+  const targetPort = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+  if ((selfHost && url.host.toLowerCase() === String(selfHost).toLowerCase()) ||
+      (isLoopback && selfPort && targetPort === Number(selfPort))) {
     throw new WorkspaceError(400, 'ComfyUI 地址不能指向工作台自身。');
   }
   return { url, base: url.origin + url.pathname.replace(/\/+$/, ''), isLoopback };
+}
+
+const COMFY_PROXY_PUBLIC_BLOCKED = new Set(['/free', '/interrupt']);
+
+function summarizeDocumentCover(rawDocument) {
+  let doc;
+  try { doc = typeof rawDocument === 'string' ? JSON.parse(rawDocument) : rawDocument; }
+  catch { return null; }
+  if (!doc || !object(doc.assets)) return null;
+  const assets = Object.values(doc.assets)
+    .filter(asset => asset && typeof asset === 'object')
+    .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+  for (const asset of assets) {
+    const layers = Array.isArray(asset.layers) ? asset.layers : [];
+    const image = [...layers].reverse().find(layer => layer && layer.kind === 'image' && layer.visible !== false && layer.blobId);
+    if (layers.some(layer => layer && layer.kind === 'ink' && layer.visible !== false && layer.strokes?.length)) {
+      return { kind: 'composite' };
+    }
+    const blobId = asset.coverBlobId || asset.thumbnailBlobId || image?.blobId;
+    if (typeof blobId === 'string' && blobId) return { kind: 'blob', blobId };
+  }
+  return null;
+}
+
+function parseCookies(req) {
+  const header = String(req.headers.cookie || '');
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try { out[key] = decodeURIComponent(value); }
+    catch { out[key] = value; }
+  }
+  return out;
+}
+
+function tokenMatches(candidate, expected) {
+  if (!candidate || !expected) return false;
+  const a = createHash('sha256').update(String(candidate)).digest();
+  const b = createHash('sha256').update(String(expected)).digest();
+  return timingSafeEqual(a, b);
+}
+
+function sendPublicAuthPage(res, wrong = false) {
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>物映 · 公网访问验证</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111318;color:#eef1f6;font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+  form{width:min(360px,88vw);padding:28px;border-radius:14px;background:#1a1d25;border:1px solid #2b303c;box-shadow:0 16px 40px rgba(0,0,0,.35)}
+  h1{margin:0 0 8px;font-size:18px}
+  p{margin:0 0 16px;color:#9aa3b2;font-size:13px}
+  input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #353c4b;background:#101319;color:#fff;font-size:14px}
+  button{margin-top:12px;width:100%;padding:10px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+  .err{margin:10px 0 0;color:#f87171;font-size:12px}
+</style>
+</head>
+<body>
+  <form method="GET">
+    <h1>物映 · 临时公网分享</h1>
+    <p>请输入分享者提供的访问口令以进入工作台。</p>
+    <input name="token" type="password" placeholder="输入访问口令" autocomplete="off" autofocus required>
+    <button type="submit">进入物映</button>
+    ${wrong ? '<p class="err">口令不正确，请重新输入。</p>' : ''}
+  </form>
+</body>
+</html>`;
+  res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(html);
+}
+
+function normalizePublicHost(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (/^https?:\/\//i.test(candidate)) {
+    try { candidate = new URL(candidate).host; }
+    catch { return ''; }
+  }
+  candidate = candidate.replace(/\/+$/, '').toLowerCase();
+  if (!/^[a-z0-9.-]+(?::\d{1,5})?$/.test(candidate)) return '';
+  return candidate;
+}
+
+const IMAGE_API_PUBLIC_ROUTES = new Set([
+  'GET:/image-profiles',
+  'GET:/config',
+  'POST:/image-profiles/render',
+  'POST:/render'
+]);
+const IMAGE_API_ALL_ROUTES = new Set([
+  ...IMAGE_API_PUBLIC_ROUTES,
+  'POST:/image-profiles',
+  'POST:/image-profiles/test',
+  'POST:/config',
+  'POST:/test',
+  'GET:/concept/config',
+  'POST:/concept/config'
+]);
+
+function proxyImageApiHttp(req, res, parsedUrl, imageApiPort, { allowAdmin = true } = {}) {
+  return new Promise(resolvePromise => {
+    const method = req.method;
+    const subPath = parsedUrl.pathname.slice('/api/image-api'.length) || '/';
+    const routeKey = method + ':' + subPath;
+    if (!IMAGE_API_ALL_ROUTES.has(routeKey)) {
+      send(res, 404, { error: '出图后台接口不存在。' });
+      return resolvePromise();
+    }
+    if (!allowAdmin && !IMAGE_API_PUBLIC_ROUTES.has(routeKey)) {
+      send(res, 403, { error: '出图接口配置仅允许本机修改。' });
+      return resolvePromise();
+    }
+    const targetPort = Number(imageApiPort) || 8882;
+    const headers = {
+      host: '127.0.0.1:' + targetPort,
+      origin: 'http://127.0.0.1:8881'
+    };
+    for (const key of ['content-type', 'content-length', 'accept']) {
+      if (req.headers[key] !== undefined) headers[key] = req.headers[key];
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolvePromise();
+    };
+    const upstreamReq = http.request({
+      hostname: '127.0.0.1',
+      port: targetPort,
+      path: '/api' + subPath,
+      method,
+      headers
+    }, upstreamRes => {
+      if (res.destroyed) {
+        upstreamRes.resume();
+        return finish();
+      }
+      const outHeaders = { 'Cache-Control': 'no-store' };
+      if (upstreamRes.headers['content-type']) outHeaders['Content-Type'] = upstreamRes.headers['content-type'];
+      if (upstreamRes.headers['content-length']) outHeaders['Content-Length'] = upstreamRes.headers['content-length'];
+      res.writeHead(upstreamRes.statusCode || 502, outHeaders);
+      upstreamRes.on('error', () => {
+        if (!res.destroyed) res.destroy();
+        finish();
+      });
+      res.once('finish', finish);
+      upstreamRes.pipe(res);
+    });
+    upstreamReq.setTimeout(120_000, () => {
+      upstreamReq.destroy(Object.assign(new Error('出图后台响应超时'), { code: 'ETIMEDOUT' }));
+    });
+    upstreamReq.on('error', error => {
+      if (res.destroyed || res.writableEnded) return finish();
+      const timeout = error?.code === 'ETIMEDOUT';
+      send(res, timeout ? 504 : 502, {
+        error: timeout ? '出图后台响应超时，请稍后再试。' : '无法连接物映出图后台（8882），请确认已启动物映。'
+      });
+      finish();
+    });
+    req.once('aborted', () => { upstreamReq.destroy(); finish(); });
+    res.once('close', () => {
+      if (!res.writableEnded) upstreamReq.destroy();
+      finish();
+    });
+    if (method === 'POST') req.pipe(upstreamReq);
+    else upstreamReq.end();
+  });
 }
 
 function isAllowedComfyPath(comfyPath) {
@@ -211,7 +392,7 @@ function createComfyAutoLauncher(options = {}) {
           if (logFile) logFd = openSync(logFile, 'w');
           const child = spawn(
             install.python,
-            ['main.py', '--listen', '127.0.0.1', '--port', String(port), '--enable-cors-header', '*'],
+            ['main.py', '--listen', '127.0.0.1', '--port', String(port)],
             {
               cwd: install.dir,
               detached: true,
@@ -248,7 +429,7 @@ function createComfyAutoLauncher(options = {}) {
   };
 }
 
-function proxyComfyHttp(req, res, parsedUrl, selfHost, comfyLauncher = null) {
+function proxyComfyHttp(req, res, parsedUrl, selfHost, comfyLauncher = null, selfPort = null, { isPublic = false, readOnly = false } = {}) {
   return new Promise(async resolvePromise => {
     const method = req.method;
     if (!['GET', 'POST', 'HEAD'].includes(method)) {
@@ -260,10 +441,18 @@ function proxyComfyHttp(req, res, parsedUrl, selfHost, comfyLauncher = null) {
       send(res, 400, { error: '不支持的 ComfyUI 接口路径。' });
       return resolvePromise();
     }
+    if (isPublic && COMFY_PROXY_PUBLIC_BLOCKED.has(comfyPath)) {
+      send(res, 403, { error: '公网分享模式禁止执行 ComfyUI 控制操作。' });
+      return resolvePromise();
+    }
+    if (readOnly && method === 'POST') {
+      send(res, 403, { error: '当前公网链接为只读展示模式，禁止提交生成任务。' });
+      return resolvePromise();
+    }
     const rawTarget = req.headers['x-comfy-target'] || parsedUrl.searchParams.get('_comfyTarget') || '';
     let target;
     try {
-      target = parseComfyTarget(rawTarget, selfHost);
+      target = parseComfyTarget(rawTarget, selfHost, selfPort);
     } catch (error) {
       send(res, error.status || 400, { error: error.message });
       return resolvePromise();
@@ -373,20 +562,41 @@ function servePage(req, res, path, dist) {
   if (!relative.split('/').slice(1).every(part => part && !/^[.]|[:\\\x00-\x1f]/.test(part))) return false;
   const type = staticTypes[extname(relative).toLowerCase()];
   if (!type) return false;
-  let file, size;
+  let file, size, mtimeMs;
   try {
     file = realpathSync(join(dist, relative));
     if (!file.startsWith(dist + sep)) return false;
     const stat = statSync(file);
     if (!stat.isFile()) return false;
     size = stat.size;
+    mtimeMs = stat.mtimeMs;
   } catch (error) {
     if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
     return false;
   }
-  res.writeHead(200, { 'Content-Type': type, 'Content-Length': size });
-  if (req.method === 'HEAD') res.end();
-  else {
+  const etag = 'W/"' + size.toString(16) + '-' + Math.trunc(mtimeMs).toString(16) + '"';
+  const baseHeaders = { 'Cache-Control': 'no-cache', 'ETag': etag, 'Vary': 'Accept-Encoding' };
+  const inm = String(req.headers['if-none-match'] || '');
+  if (inm && inm.split(',').some(tag => tag.trim() === etag)) {
+    res.writeHead(304, baseHeaders);
+    res.end();
+    return true;
+  }
+  const compressible = size >= 1024 && /^(?:text\/|application\/(?:javascript|json)|image\/svg\+xml)/i.test(type);
+  const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { ...baseHeaders, 'Content-Type': type, 'Content-Length': size });
+    res.end();
+  } else if (compressible && acceptsGzip) {
+    res.writeHead(200, { ...baseHeaders, 'Content-Type': type, 'Content-Encoding': 'gzip' });
+    const stream = createReadStream(file);
+    const gzip = createGzip();
+    stream.on('error', () => { gzip.destroy(); res.destroy(); });
+    gzip.on('error', () => { stream.destroy(); res.destroy(); });
+    res.once('close', () => { stream.destroy(); gzip.destroy(); });
+    stream.pipe(gzip).pipe(res);
+  } else {
+    res.writeHead(200, { ...baseHeaders, 'Content-Type': type, 'Content-Length': size });
     const stream = createReadStream(file);
     stream.on('error', () => res.destroy());
     res.once('close', () => stream.destroy());
@@ -403,8 +613,22 @@ function createWorkspaceServer({
   cloudGpuManager = null,
   idleShutdownMs = 0,
   comfyDir = '',
-  comfyPort = 8188
+  comfyPort = 8188,
+  imageApiPort = Number(process.env.WUYING_IMAGE_API_PORT || 8882),
+  allowPublicHosts = process.env.WUYING_PUBLIC_HOSTS || '',
+  allowPublicAdmin = process.env.WUYING_ALLOW_PUBLIC_ADMIN === '1',
+  publicAccessToken = process.env.WUYING_PUBLIC_TOKEN || '',
+  publicReadOnly = process.env.WUYING_PUBLIC_READONLY === '1'
 } = {}) {
+  const publicHosts = new Set();
+  for (const item of Array.isArray(allowPublicHosts) ? allowPublicHosts : String(allowPublicHosts || '').split(',')) {
+    const normalized = normalizePublicHost(item);
+    if (normalized) publicHosts.add(normalized);
+  }
+  const initialPublicToken = String(publicAccessToken || '').trim();
+  const initialPublicReadOnly = Boolean(publicReadOnly);
+  let activePublicToken = initialPublicToken;
+  let activePublicReadOnly = initialPublicReadOnly;
   const dataDirectory = resolve(directory || join(__dirname, '..', '.wuying-local', 'workspace'));
   const dist = realpathSync(staticDirectory);
   mkdirSync(dataDirectory, { recursive: true });
@@ -432,7 +656,7 @@ function createWorkspaceServer({
   `);
 
   const sql = Object.fromEntries(Object.entries({
-    list: 'SELECT metadata FROM projects WHERE owner = ? ORDER BY activity DESC, id',
+    list: 'SELECT metadata, document, activity FROM projects WHERE owner = ? ORDER BY activity DESC, id',
     project: 'SELECT * FROM projects WHERE owner = ? AND id = ?',
     newProject: 'INSERT INTO projects VALUES (?, ?, ?, ?, 1, ?)',
     rename: 'UPDATE projects SET metadata = ?, activity = ? WHERE owner = ? AND id = ?',
@@ -459,6 +683,17 @@ function createWorkspaceServer({
       db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  function availableProjectName(owner, base, exceptId) {
+    const taken = new Set(sql.list.all(owner).map(row => JSON.parse(row.metadata))
+      .filter(project => project.id !== exceptId).map(project => project.name));
+    let name = base;
+    for (let number = 2; taken.has(name); number++) {
+      const suffix = ' ' + number;
+      name = base.slice(0, 80 - suffix.length).trimEnd() + suffix;
+    }
+    return name;
   }
 
   function mediaPath(digest) { return join(mediaRoot, digest.slice(0, 2), digest); }
@@ -539,48 +774,170 @@ function createWorkspaceServer({
     }, Math.min(30_000, Math.max(2000, Math.floor(idleShutdownMs / 4))));
     idleTimer.unref?.();
   }
+  const resolveHost = (req, port) => {
+    const raw = String(req.headers.host || '').trim().toLowerCase();
+    const isLocal = raw === '127.0.0.1:' + port || raw === 'localhost:' + port;
+    const isPublic = !isLocal && publicHosts.has(raw);
+    return { host: raw, isLocal, isPublic };
+  };
+  const isOriginAllowed = (req, host, isLocal, isPublic, method) => {
+    if (req.headers['sec-fetch-site'] === 'cross-site') return false;
+    const allowed = isLocal ? new Set(['http://' + host]) : (isPublic ? new Set(['https://' + host, 'http://' + host]) : new Set());
+    const originHeader = req.headers.origin;
+    if (originHeader && !allowed.has(originHeader.toLowerCase())) return false;
+    if (method && method !== 'GET' && method !== 'HEAD' && (!originHeader || !allowed.has(originHeader.toLowerCase()))) return false;
+    return true;
+  };
+  const isPublicTokenValid = (req, parsedUrl) => {
+    if (!activePublicToken) return { ok: true, fromQuery: false, attempted: false };
+    const qToken = parsedUrl.searchParams.get('token');
+    if (qToken !== null) {
+      return { ok: tokenMatches(qToken, activePublicToken), fromQuery: true, attempted: true };
+    }
+    const hToken = req.headers['x-wuying-token'];
+    if (typeof hToken === 'string' && hToken) {
+      return { ok: tokenMatches(hToken, activePublicToken), fromQuery: false, attempted: true };
+    }
+    const cookies = parseCookies(req);
+    if (cookies.wuying_share_token) {
+      return { ok: tokenMatches(cookies.wuying_share_token, activePublicToken), fromQuery: false, attempted: true };
+    }
+    return { ok: false, fromQuery: false, attempted: false };
+  };
+  const sam2 = createSam2Service();
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('X-Frame-Options', 'DENY');
     const port = server.address().port;
-    const host = req.headers.host;
-    if (host !== '127.0.0.1:' + port && host !== 'localhost:' + port) {
-      return send(res, 403, { error: '物映工作台仅允许本机访问。' });
+    const { host, isLocal, isPublic } = resolveHost(req, port);
+    if (!isLocal && !isPublic) {
+      return send(res, 403, { error: '物映工作台仅允许本机或已授权分享隧道访问。' });
     }
-    const origin = 'http://' + host;
+    const proto = isPublic && String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https' ? 'https' : 'http';
+    const origin = proto + '://' + host;
     const { method } = req;
     try {
       const parsedUrl = new URL(req.url, origin);
       const path = parsedUrl.pathname;
+      const isPublicRestricted = isPublic && !allowPublicAdmin;
+      if (isPublicRestricted && activePublicToken) {
+        const auth = isPublicTokenValid(req, parsedUrl);
+        if (auth.ok && auth.fromQuery && !path.startsWith('/api/') && (method === 'GET' || method === 'HEAD')) {
+          const clean = new URL(parsedUrl.href);
+          clean.searchParams.delete('token');
+          const cookieParts = [
+            'wuying_share_token=' + encodeURIComponent(activePublicToken),
+            'Path=/',
+            'HttpOnly',
+            'SameSite=Lax'
+          ];
+          if (proto === 'https') cookieParts.push('Secure');
+          res.writeHead(302, {
+            'Set-Cookie': cookieParts.join('; '),
+            'Location': clean.pathname + clean.search,
+            'Cache-Control': 'no-store'
+          });
+          res.end();
+          return;
+        }
+        if (!auth.ok) {
+          if (!path.startsWith('/api/') && method === 'GET' && /\btext\/html\b/i.test(String(req.headers.accept || ''))) {
+            return sendPublicAuthPage(res, auth.attempted);
+          }
+          return send(res, 401, { error: '需要有效的公网访问口令。' });
+        }
+      }
       if (!path.startsWith('/api/')) {
+        if (isPublicRestricted && path === '/admin.html') {
+          return send(res, 403, { error: '后台管理仅允许本机访问。' });
+        }
         if (!servePage(req, res, path, dist)) send(res, 404, { error: '页面不存在。' });
         return;
       }
-      if (req.headers['sec-fetch-site'] === 'cross-site' ||
-          (((method !== 'GET' && method !== 'HEAD') || req.headers.origin) && req.headers.origin !== origin)) {
+      if (!isOriginAllowed(req, host, isLocal, isPublic, method)) {
         throw new WorkspaceError(403, '当前页面来源无法访问项目。');
       }
       if (method === 'GET' && path === '/api/workspace/health') {
-        return send(res, 200, { workspace: 2, comfyProxy: true, ...(cloudGpu ? { cloudGpu: cloudGpu.status() } : {}) });
+        return send(res, 200, {
+          workspace: 2,
+          comfyProxy: true,
+          imageApiProxy: true,
+          publicAccess: isPublic,
+          ...(isLocal ? { publicHosts: [...publicHosts] } : {}),
+          ...(cloudGpu ? { cloudGpu: cloudGpu.status() } : {})
+        });
+      }
+      if (path === '/api/workspace/public-tunnel') {
+        if (!isLocal) throw new WorkspaceError(403, '隧道授权仅允许本机操作。');
+        if (method === 'GET') {
+          return send(res, 200, {
+            hosts: [...publicHosts],
+            tokenRequired: Boolean(activePublicToken),
+            readOnly: activePublicReadOnly
+          });
+        }
+        if (method === 'POST') {
+          const body = await readJson(req, 4096).catch(() => ({}));
+          if (body?.clear === true) {
+            publicHosts.clear();
+            activePublicToken = initialPublicToken;
+            activePublicReadOnly = initialPublicReadOnly;
+          }
+          if (typeof body?.remove === 'string') {
+            const target = normalizePublicHost(body.remove);
+            if (target) publicHosts.delete(target);
+            if (publicHosts.size === 0) {
+              activePublicToken = initialPublicToken;
+              activePublicReadOnly = initialPublicReadOnly;
+            }
+          }
+          if (typeof body?.host === 'string' && body.host.trim()) {
+            const target = normalizePublicHost(body.host);
+            requireValue(!!target, '公网域名格式无效。');
+            publicHosts.add(target);
+          }
+          if (Array.isArray(body?.hosts)) {
+            for (const item of body.hosts) {
+              const target = normalizePublicHost(item);
+              if (target) publicHosts.add(target);
+            }
+          }
+          if (typeof body?.token === 'string') {
+            activePublicToken = body.token.trim();
+          }
+          if (typeof body?.readOnly === 'boolean') {
+            activePublicReadOnly = body.readOnly;
+          }
+          return send(res, 200, {
+            ok: true,
+            hosts: [...publicHosts],
+            tokenRequired: Boolean(activePublicToken),
+            readOnly: activePublicReadOnly
+          });
+        }
+        throw new WorkspaceError(405, '不支持的请求方法。');
       }
       if (method === 'POST' && path === '/api/workspace/heartbeat') {
         lastHeartbeatAt = Date.now();
         return send(res, 200, { ok: true, lastHeartbeatAt, cloudGpu: cloudGpu ? cloudGpu.status() : null });
       }
       if (method === 'POST' && path === '/api/workspace/cloud/start') {
+        if (isPublic && !allowPublicAdmin) throw new WorkspaceError(403, '云端算力开关仅允许本机操作。');
         if (!cloudGpu) return send(res, 404, { error: '未启用云端算力托管。' });
         cloudGpu.warmStart();
         return send(res, 200, { ok: true, cloudGpu: cloudGpu.status() });
       }
       if (method === 'POST' && path === '/api/workspace/cloud/stop') {
+        if (isPublic && !allowPublicAdmin) throw new WorkspaceError(403, '云端算力开关仅允许本机操作。');
         if (!cloudGpu) return send(res, 404, { error: '未启用云端算力托管。' });
         const body = await readJson(req, 4096).catch(() => ({}));
         const result = await cloudGpu.stop({ shutdownHost: body?.shutdownHost !== false });
         return send(res, 200, { ok: true, result, cloudGpu: cloudGpu.status() });
       }
       if (method === 'POST' && path === '/api/workspace/shutdown') {
+        if (isPublic && !allowPublicAdmin) throw new WorkspaceError(403, '关机操作仅允许本机执行。');
         const body = await readJson(req, 4096).catch(() => ({}));
         const result = await shutdownPlatform({
           shutdownCloud: body?.shutdownCloud !== false,
@@ -588,12 +945,42 @@ function createWorkspaceServer({
         });
         return send(res, 200, result);
       }
-      if (path.startsWith('/api/comfy-proxy/')) {
-        await proxyComfyHttp(req, res, parsedUrl, host, comfyLauncher);
+      if (path.startsWith('/api/image-api/')) {
+        if (isPublicRestricted && activePublicReadOnly && method !== 'GET' && method !== 'HEAD') {
+          throw new WorkspaceError(403, '当前公网链接为只读展示模式，禁止调用出图接口。');
+        }
+        await proxyImageApiHttp(req, res, parsedUrl, imageApiPort, { allowAdmin: isLocal || allowPublicAdmin });
         return;
       }
+      if (path.startsWith('/api/comfy-proxy/')) {
+        await proxyComfyHttp(req, res, parsedUrl, host, comfyLauncher, port, {
+          isPublic: isPublicRestricted,
+          readOnly: isPublicRestricted && activePublicReadOnly
+        });
+        return;
+      }
+      if (path === '/api/sam2/status' && method === 'GET') {
+        return send(res, 200, await sam2.status());
+      }
+      if ((path === '/api/sam2/auto' || path === '/api/sam2/point') && method === 'POST') {
+        if (isPublicRestricted && activePublicReadOnly) {
+          throw new WorkspaceError(403, '当前公网链接为只读展示模式，禁止调用分割接口。');
+        }
+        const body = await readJson(req, 32 * 1024 * 1024);
+        const result = path === '/api/sam2/auto' ? await sam2.auto(body) : await sam2.point(body);
+        return send(res, 200, result);
+      }
       if (path === '/api/projects' && method === 'GET') {
-        return send(res, 200, { projects: sql.list.all(owner).map(row => JSON.parse(row.metadata)) });
+        return send(res, 200, {
+          projects: sql.list.all(owner).map(row => ({
+            ...JSON.parse(row.metadata),
+            activity: row.activity,
+            coverSummary: summarizeDocumentCover(row.document)
+          }))
+        });
+      }
+      if (isPublicRestricted && activePublicReadOnly && method !== 'GET' && method !== 'HEAD') {
+        throw new WorkspaceError(403, '当前公网链接为只读展示模式，禁止修改项目。');
       }
       if (path === '/api/projects' && method === 'POST') {
         const data = await readJson(req, 4096);
@@ -603,26 +990,22 @@ function createWorkspaceServer({
           catch (error) { throw new WorkspaceError(400, error.message); }
         }
         const now = Date.now();
-        const taken = new Set(sql.list.all(owner).map(row => JSON.parse(row.metadata).name));
-        const baseName = nameOf(data.name);
-        let finalName = baseName;
-        if (taken.has(finalName)) {
-          let n = 2;
-          while (taken.has(baseName + ' ' + n)) n++;
-          finalName = baseName + ' ' + n;
-        }
         const flowBrief = sanitizeFlowBrief(data.flowBrief);
         const project = {
-          id: randomUUID(), name: finalName, createdAt: now, updatedAt: now, brief: {
+          id: randomUUID(), name: nameOf(data.name), createdAt: now, updatedAt: now, brief: {
             product: '', scenario: '', goal: '', constraints: '', referenceNotes: ''
           }, ...(flowBrief ? { flowBrief } : {}), ...(canvas ? { canvas } : {}),
           directions: [], adopted: [], notes: [], preferences: { enabled: false, text: '' },
           desk: 'brief', editorPanel: 'derive', activeDraftId: null, presentation: null
         };
-        sql.newProject.run(owner, project.id, JSON.stringify(project), JSON.stringify(emptyDocument()), now);
+        transaction(() => {
+          project.name = availableProjectName(owner, project.name);
+          sql.newProject.run(owner, project.id, JSON.stringify(project), JSON.stringify(emptyDocument()), now);
+        });
         return send(res, 201, { project });
       }
       if (path === '/api/projects/import' && method === 'POST') {
+        if (isPublicRestricted) throw new WorkspaceError(403, '公网分享模式禁止导入项目备份。');
         const data = await readJson(req, backupLimit);
         requireValue(data.format === format && Array.isArray(data.media), '请选择物映项目备份。');
         const project = validateProject(data.project);
@@ -645,6 +1028,7 @@ function createWorkspaceServer({
       const row = sql.project.get(owner, projectId);
       if (!row) throw new WorkspaceError(404, '找不到这个物映文件。');
       if (!section && method === 'DELETE') {
+        if (isPublicRestricted) throw new WorkspaceError(403, '公网分享模式禁止删除项目。');
         transaction(() => {
           sql.dropProjectMedia.run(owner, projectId);
           sql.dropProject.run(owner, projectId);
@@ -655,16 +1039,26 @@ function createWorkspaceServer({
       if (!section && method === 'GET') return send(res, 200, { project: JSON.parse(row.metadata) });
       if (!section && method === 'PATCH') {
         const data = await readJson(req, 4096);
-        const current = sql.project.get(owner, projectId);
-        const project = { ...JSON.parse(current.metadata),
-          updatedAt: Math.max(Date.now(), current.activity + 1) };
-        if (Object.hasOwn(data, 'name')) project.name = nameOf(data.name);
-        if (Object.hasOwn(data, 'flowBrief')) {
-          const flowBrief = sanitizeFlowBrief(data.flowBrief);
-          if (flowBrief) project.flowBrief = flowBrief;
-          else delete project.flowBrief;
-        }
-        sql.rename.run(JSON.stringify(project), project.updatedAt, owner, projectId);
+        const project = transaction(() => {
+          const current = sql.project.get(owner, projectId);
+          if (!current) throw new WorkspaceError(404, '找不到这个物映文件。');
+          const next = { ...JSON.parse(current.metadata), updatedAt: Math.max(Date.now(), current.activity + 1) };
+          if (Object.hasOwn(data, 'name')) {
+            const name = nameOf(data.name);
+            if (name !== next.name) {
+              const available = availableProjectName(owner, name, projectId);
+              if (available !== name) throw new WorkspaceError(409, '已有同名文件，可改用「' + available + '」。');
+              next.name = name;
+            }
+          }
+          if (Object.hasOwn(data, 'flowBrief')) {
+            const flowBrief = sanitizeFlowBrief(data.flowBrief);
+            if (flowBrief) next.flowBrief = flowBrief;
+            else delete next.flowBrief;
+          }
+          sql.rename.run(JSON.stringify(next), next.updatedAt, owner, projectId);
+          return next;
+        });
         return send(res, 200, { project });
       }
       if (section === 'document' && !scope && method === 'GET') {
@@ -687,6 +1081,7 @@ function createWorkspaceServer({
         return send(res, 200, { revision: data.revision + 1, activity });
       }
       if (section === 'backup' && !scope && method === 'GET') {
+        if (isPublicRestricted) throw new WorkspaceError(403, '公网分享模式禁止导出完整备份。');
         const records = sql.listMedia.all(owner, projectId);
         if (records.reduce((total, item) => total + Math.ceil(item.size / 3) * 4, 0) > backupLimit - 1024 * 1024) {
           throw new WorkspaceError(413, '项目素材超出单次备份上限。');
@@ -741,22 +1136,30 @@ function createWorkspaceServer({
   });
   server.on('upgrade', (req, socket, head) => {
     const port = server.address()?.port;
-    const host = req.headers.host;
-    if (!port || (host !== '127.0.0.1:' + port && host !== 'localhost:' + port)) {
+    const { host, isLocal, isPublic } = port ? resolveHost(req, port) : { host: '', isLocal: false, isPublic: false };
+    if (!port || (!isLocal && !isPublic)) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
-    const origin = 'http://' + host;
-    if (req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && req.headers.origin !== origin)) {
+    if (!isOriginAllowed(req, host, isLocal, isPublic, 'GET')) {
       socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
+    const origin = (isPublic ? 'https://' : 'http://') + host;
     let parsedUrl;
     try { parsedUrl = new URL(req.url, origin); } catch {
       socket.destroy();
       return;
+    }
+    if (isPublic && !allowPublicAdmin && activePublicToken) {
+      const auth = isPublicTokenValid(req, parsedUrl);
+      if (!auth.ok) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
     }
     if (parsedUrl.pathname !== '/api/comfy-proxy/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
@@ -765,7 +1168,7 @@ function createWorkspaceServer({
     }
     let target;
     try {
-      target = parseComfyTarget(parsedUrl.searchParams.get('target') || '', host);
+      target = parseComfyTarget(parsedUrl.searchParams.get('target') || '', host, port);
       if (!target.isLoopback || target.url.protocol !== 'http:') {
         throw new WorkspaceError(403, '仅允许代理本机 ComfyUI WebSocket 预览。');
       }
@@ -842,9 +1245,10 @@ function createWorkspaceServer({
     });
     upstreamReq.end();
   });
-  server.once('close', () => { if (idleTimer) clearInterval(idleTimer); db.close(); });
+  server.once('close', () => { if (idleTimer) clearInterval(idleTimer); sam2.stop(); db.close(); });
   server.comfyLauncher = comfyLauncher;
   server.cloudGpu = cloudGpu;
+  server.sam2 = sam2;
   server.shutdownPlatform = shutdownPlatform;
   return server;
 }

@@ -7,6 +7,40 @@ const { once } = require('node:events');
 const { test } = require('node:test');
 const shape = require('./dist/shape-model.js');
 
+test('renaming a project rejects a taken name and offers the same suffix as creation', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'wuying-project-names-'));
+  const { createWorkspaceServer } = require('./server/workspace-api.cjs');
+  const server = createWorkspaceServer({ directory, autoStartComfy: false });
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const write = (path, method, name) => fetch(origin + path, {
+    method,
+    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name })
+  });
+  const create = async name => (await (await write('/api/projects', 'POST', name)).json()).project;
+  const original = await create('台灯');
+  const duplicate = await create('台灯');
+  const candidate = await create('新方案');
+  assert.equal(duplicate.name, '台灯 2');
+  const path = '/api/projects/' + candidate.id;
+  const conflict = await write(path, 'PATCH', ' 台灯 ');
+  assert.equal(conflict.status, 409);
+  assert.match((await conflict.json()).error, /台灯 3/);
+  assert.equal((await (await fetch(origin + path)).json()).project.name, '新方案');
+  const renamed = await write(path, 'PATCH', '台灯 3');
+  assert.equal(renamed.status, 200);
+  assert.equal((await renamed.json()).project.name, '台灯 3');
+  assert.equal((await write('/api/projects/' + original.id, 'PATCH', original.name)).status, 200);
+  const { projects } = await (await fetch(origin + '/api/projects')).json();
+  assert.deepEqual(projects.map(project => project.name).sort(), ['台灯', '台灯 2', '台灯 3'].sort());
+});
+
 test('local projects open without login and retain assets, versions and backups after restart', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'wuying-workspace-'));
   let server;

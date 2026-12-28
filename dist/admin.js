@@ -19,7 +19,7 @@
     flow.saveModel(settings);
     current();
     drawProfiles();
-    status(id,'已设为出图来源。工作台与图像编辑室会使用此设置。');
+    status(id,'已设为出图来源。项目中的生成操作将使用此设置。');
   }
   function choosePanel(key) {
     for(const tab of tabs){
@@ -167,7 +167,7 @@
     try{
       const models=await flow.checkModel(address);
       if(endpoint.value.trim()!==address) return;
-      values($('adminCheckpoint'),models.checkpoints,prefs.checkpoint);
+      values($('adminCheckpoint'),models.checkpoints,flow.preferredCheckpoint(models.checkpoints,prefs.checkpoint,address));
       values($('adminControlnet'),models.controlnets,prefs.controlnet,'无');
       comfyRead=address;
       status('comfyStatus',models.checkpoints.length?'已读取模型，可以选择并使用。':'服务在线，未找到基础模型。',!models.checkpoints.length);
@@ -200,8 +200,19 @@
     try{localStorage.removeItem('wuying-prefer-local-comfy');}catch{}
     endpoint.value='http://127.0.0.1:8190';
     comfyRead=''; comfyButtons();
-    await fetch('/api/workspace/cloud/start',{method:'POST',credentials:'same-origin'}).catch(()=>{});
+    // 启动失败不阻断后续连接测试，但要把原因告诉用户，避免只看到一个含糊的“连接失败”
+    let startProblem='';
+    try{
+      const res=await fetch('/api/workspace/cloud/start',{method:'POST',credentials:'same-origin'});
+      // 404=本机未启用云端托管，用户可能自己开了 8190 隧道，照常去连
+      if(!res.ok&&res.status!==404) startProblem='云端启动请求未成功（HTTP '+res.status+'）';
+    }catch(error){ startProblem='无法联系工作区服务启动云端：'+error.message; }
     void refreshCloudGpu();
+    if(startProblem){
+      // 启动都没成功时不再自动测 8190，否则提示会被“读取模型失败”覆盖，用户看不到真正原因
+      status('comfyStatus',startProblem+'。确认云端配置后点「连接并读取模型」重试，或切回本机 8188。',true);
+      return;
+    }
     $('comfyForm').requestSubmit();
   });
   $('pickLocalComfy')?.addEventListener('click',()=>{

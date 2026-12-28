@@ -6,13 +6,13 @@
 })(globalThis,function(){
   'use strict';
   const ORDER=['sketch','refine','ortho','render'];
-  const STAGE_NAMES={sketch:'草图造型',refine:'精细微调',ortho:'三视图',render:'产品渲染'};
+  const STAGE_NAMES={sketch:'草图探索',refine:'造型推敲',ortho:'三视图',render:'产品呈现'};
   const round=value=>Math.round(value*100)/100;
 
   // 画布图层摘要：图层增删、显隐、透明度、笔迹数量与笔迹几何都会改变签名。
   // 用于判断「上游草图改过了没有」（对照进入下一阶段时冻结的快照）。
-  // 笔迹点取整后参与哈希（每层最多 64 笔、每笔最多 24 点），原地改一笔也算改过。
-  function strokeSig(strokes){
+  // 旧版快照只采样每层前 64 笔，每笔最多 24 点。仅用于读取历史项目。
+  function legacyStrokeSig(strokes){
     return (strokes||[]).slice(0,64).map(stroke=>{
       const points=stroke.points||[];
       const stride=Math.max(1,Math.ceil(points.length/24));
@@ -23,11 +23,46 @@
       ];
     });
   }
-  function layersSig(layers){
+  // Keep persisted snapshots compact even on long sketches. Include interior points,
+  // pen pressure and style so editing an earlier stroke invalidates the live result.
+  function strokeSig(strokes){
+    let h=2166136261;
+    const add=n=>{h=Math.imul(h^(n|0),16777619)};
+    for(const stroke of strokes||[]){
+      const {points=[],...style}=stroke;
+      for(const c of JSON.stringify(style))add(c.charCodeAt(0));
+      add(points.length);
+      for(const p of points){
+        const scale=Math.abs(p.x)<=1&&Math.abs(p.y)<=1?10000:10;
+        add(Math.round(p.x*scale));add(Math.round(p.y*scale));
+        add(Math.round((p.pressure??p.p??1)*1000));
+      }
+    }
+    return h>>>0;
+  }
+  function nextStep(stage,{art,draft,changed,reference,count,pending,locked,ready,confirmed,working}={}){
+    if(stage==='sketch'){
+      if(changed&&art)return ['草图已修改','更新分件底图，保留已编辑的部件。','更新底图并核对'];
+      if(draft)return ['继续调整造型','打开已有部件和体块，保留当前修改。','继续造型推敲'];
+      if(art)return ['把草图拆成部件','自动识别轮廓，下一步可单独调整。','自动分件'];
+      return ['从一张产品图开始','导入产品图，或直接在画布上绘制。','导入图片'];
+    }
+    if(stage==='refine'){
+      if(!count)return reference?['识别产品结构','先按轮廓拆分，细小零件可用精细拆分。','自动分件']:
+        ['建立产品结构','沿外轮廓描画，或用几何形状组合。','描轮廓'];
+      return [count+' 个部件 · '+locked+' 个已锁定',pending?'对照原图检查漏件和粘连，选中部件可局部重分。':'旋转体块检查比例，当前角度会带入产品呈现。','去确认机位'];
+    }
+    if(working)return ['正在更新白模','完成后可旋转机位，检查轮廓和遮挡。'];
+    if(confirmed)return ['设置材质与光照','效果图使用原产品和造型修改，白模只提供机位。'];
+    if(ready)return ['确认拍摄角度','拖动角度球查看产品，满意后确认机位。'];
+    return ['选择拍摄角度','拖动角度球调整视角，再生成白模核对。'];
+  }
+  function layersSig(layers,legacy=false){
     return JSON.stringify((layers||[]).map(layer=>[
       layer.id,layer.kind||'',layer.blobId||null,
       layer.visible!==false,round(layer.opacity==null?1:layer.opacity),
-      (layer.strokes||[]).length,layer.kind==='ink'?strokeSig(layer.strokes):null
+      (layer.strokes||[]).length,layer.kind==='ink'?(legacy?legacyStrokeSig:strokeSig)(layer.strokes):null,
+      ...(legacy?[]:[layer.blendMode||'source-over'])
     ]));
   }
 
@@ -57,7 +92,7 @@
     let parsed;
     try{ parsed=JSON.parse(snapshotSig); }catch{ return false; }
     if(!Array.isArray(parsed)) return false;
-    const current=JSON.parse(layersSig(layers));
+    const current=JSON.parse(layersSig(layers,parsed.some(e=>Array.isArray(e)&&e.length===7)));
     const isLegacy=parsed.some(entry=>Array.isArray(entry)&&entry.length===6);
     if(isLegacy){
       if(parsed.length!==current.length) return false;
@@ -93,5 +128,5 @@
     return next;
   }
 
-  return {ORDER,STAGE_NAMES,layersSig,sigMatches,strokeSig,markStale,capture,staleOf,normalizeStage,applyLineartLayers};
+  return {nextStep,ORDER,STAGE_NAMES,layersSig,sigMatches,strokeSig,markStale,capture,staleOf,normalizeStage,applyLineartLayers};
 });

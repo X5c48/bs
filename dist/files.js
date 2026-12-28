@@ -57,7 +57,7 @@
 
   function syncSelection() {
     selectionBar.hidden = !selected.size;
-    selectionCount.textContent = selected.size ? '已选 ' + selected.size + ' 个文件' : '已选 0 个文件';
+    selectionCount.textContent = selected.size ? '已选 ' + selected.size + ' 个项目' : '已选 0 个项目';
     deleteSelected.disabled = !selected.size;
     clearSelection.disabled = !selected.size;
     for (const box of grid.querySelectorAll('input.file-select')) {
@@ -85,8 +85,8 @@
   function showForm(project, trigger) {
     editing = project;
     previousFocus = trigger;
-    title.textContent = project ? '重命名文件' : '新建文件';
-    confirm.textContent = project ? '保存名称' : '创建文件';
+    title.textContent = project ? '重命名项目' : '新建项目';
+    confirm.textContent = project ? '保存名称' : '创建项目';
     nameInput.required = true;
     nameInput.value = project?.name || (store.uniqueName ? store.uniqueName('未命名项目') : '未命名项目');
     // 产品方向与画布比例只在新建时填写，随画布进入造型流程。
@@ -110,6 +110,33 @@
 
   async function readCover(project) {
     const file = workspace.open(project.id);
+    if (Object.hasOwn(project, 'coverSummary')) {
+      const summary = project.coverSummary;
+      if (summary?.kind === 'blob' && summary.blobId) {
+        const blob = await file.getBlob(summary.blobId);
+        if (blob?.type.startsWith('image/')) return blob;
+      } else if (summary?.kind === 'composite') {
+        const doc = await file.read();
+        const assets = Object.values(doc.assets).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+        for (const asset of assets) {
+          const layers = Array.isArray(asset.layers) ? asset.layers : [];
+          if (layers.some(layer => layer.kind === 'ink' && layer.visible !== false && layer.strokes?.length)) {
+            return window.WuyingWorkspaceComposite.toPng(asset, file);
+          }
+          const image = [...layers].reverse().find(layer => layer.kind === 'image' && layer.visible !== false && layer.blobId);
+          const blobId = asset.coverBlobId || asset.thumbnailBlobId || image?.blobId;
+          if (!blobId) continue;
+          const blob = await file.getBlob(blobId);
+          if (blob?.type.startsWith('image/')) return blob;
+        }
+      }
+      const preview = project.presentation;
+      if (preview?.slot) {
+        const blob = await store.getPresentation(project.id, preview.slot);
+        if (blob?.type.startsWith('image/')) return blob;
+      }
+      return null;
+    }
     const doc = await file.read();
     const assets = Object.values(doc.assets).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
     for (const asset of assets) {
@@ -161,9 +188,11 @@
 
   async function applyActivity(projects, cards, version) {
     const recent = await Promise.all(projects.map(async (project, index) => {
-      let modified;
-      try { modified = await workspace.open(project.id).lastModified(); }
-      catch { /* Project metadata remains available. */ }
+      let modified = Number.isFinite(project.activity) ? project.activity : undefined;
+      if (modified === undefined) {
+        try { modified = await workspace.open(project.id).lastModified(); }
+        catch { /* Project metadata remains available. */ }
+      }
       return {
         card: cards[index],
         timestamp: Math.max(project.updatedAt || project.createdAt || 0, modified || 0)
@@ -189,7 +218,7 @@
     select.className = 'file-select';
     select.checked = selected.has(project.id);
     select.dataset.projectId = project.id;
-    select.setAttribute('aria-label', '选择文件 ' + project.name);
+    select.setAttribute('aria-label', '选择项目 ' + project.name);
     select.addEventListener('change', () => {
       if (select.checked) selected.add(project.id);
       else selected.delete(project.id);
@@ -223,8 +252,8 @@
     actions.className = 'file-actions';
     const trigger = document.createElement('summary');
     trigger.textContent = '⋯';
-    trigger.title = '文件操作';
-    trigger.setAttribute('aria-label', '文件操作 ' + project.name);
+    trigger.title = '项目操作';
+    trigger.setAttribute('aria-label', '项目操作 ' + project.name);
     const panel = document.createElement('div');
     panel.className = 'file-action-panel';
     const rename = document.createElement('button');
@@ -277,9 +306,9 @@
     applyActivity(matches, cards, version);
     grid.hidden = !matches.length;
     empty.hidden = Boolean(matches.length);
-    emptyTitle.textContent = query ? '找不到匹配的文件' : '还没有文件';
-    emptyDescription.textContent = query ? '试试其他关键词。' : '新建文件后，可以在工作台里画图或导入图片。';
-    emptyAction.textContent = query ? '清除搜索' : '新建文件';
+    emptyTitle.textContent = query ? '找不到匹配的项目' : '还没有项目';
+    emptyDescription.textContent = query ? '试试其他关键词。' : '画一张草图或导入图片，开始探索方案。';
+    emptyAction.textContent = query ? '清除搜索' : '新建项目';
     syncSelection();
   }
 
@@ -293,7 +322,7 @@
     if (!names.length) return;
     deleteMessage.textContent = names.length === 1
       ? '确定要删除「' + names[0] + '」吗？删除后无法恢复。'
-      : '确定要删除所选的 ' + names.length + ' 个文件吗？删除后无法恢复。';
+      : '确定要删除所选的 ' + names.length + ' 个项目吗？删除后无法恢复。';
     deleteError.hidden = true;
     deleteFocus = document.activeElement;
     deleteDialog.showModal();
@@ -319,9 +348,9 @@
     }
     confirmDelete.disabled = false;
     render();
-    if (removed) showFeedback(removed === 1 ? '已删除 1 个文件。' : '已删除 ' + removed + ' 个文件。');
+    if (removed) showFeedback(removed === 1 ? '已删除 1 个项目。' : '已删除 ' + removed + ' 个项目。');
     if (failure) {
-      deleteError.textContent = failure.message || '无法删除文件，请重试。';
+      deleteError.textContent = failure.message || '无法删除项目，请重试。';
       deleteError.hidden = false;
       return;
     }
@@ -361,7 +390,7 @@
     event.preventDefault();
     const name = nameInput.value.trim();
     if (!name) {
-      formError.textContent = '请输入文件名称。';
+      formError.textContent = '请输入项目名称。';
       formError.hidden = false;
       nameInput.focus();
       return;
@@ -400,12 +429,12 @@
         window.location.assign(fileLink(project.id) + brief);
         return;
       }
-      if (!await store.rename(editing.id, name)) throw new Error('这个文件已不存在。');
+      if (!await store.rename(editing.id, name)) throw new Error('这个项目已不存在。');
       showFeedback('已重命名为「' + name + '」。');
       render();
       dialog.close();
     } catch (error) {
-      formError.textContent = error.message || '无法保存文件名称。';
+      formError.textContent = error.message || '无法保存项目名称。';
       formError.hidden = false;
     } finally {
       confirm.disabled = false;
@@ -438,7 +467,7 @@
       }, [save, migrate]));
       migrate.addEventListener('click', () => legacyAction(async () => {
         const result = await local.importLegacy(project);
-        showFeedback(result.created ? '已迁入「' + result.project.name + '」。' : '此文件已在工作区。');
+        showFeedback(result.created ? '已迁入「' + result.project.name + '」。' : '此项目已在工作区。');
         renderLegacy();
         render();
       }, [save, migrate]));
@@ -462,7 +491,7 @@
     if (!file) return;
     void legacyAction(async () => {
       const result = await local.importBackup(await local.readBackup(file));
-      showFeedback(result.created ? '已导入「' + result.project.name + '」。' : '此文件已存在，已保留当前版本。');
+      showFeedback(result.created ? '已导入「' + result.project.name + '」。' : '此项目已存在，已保留当前版本。');
       renderLegacy();
       render();
     }, [importFile]);

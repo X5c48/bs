@@ -183,5 +183,6 @@
     return edges.size > 0;
   }
 
-  window.WuyingInflate = { build, isClosed, subjectMask, largestComponent };
+  const root = typeof window !== 'undefined' ? window : globalThis;
+  root.WuyingInflate = { build, isClosed, subjectMask, largestComponent };
 })();

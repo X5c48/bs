@@ -80,6 +80,8 @@
   }
 
   function validate(part,size){
+    if(part.surface&&!['case','disc','barrel','nozzle','vessel','ring','frame'].includes(part.surface))throw Error('请选择有效的白模形状。');
+    if(part.wall!=null&&(!Number.isFinite(part.wall)||part.wall<5||part.wall>80))throw Error('孔壁比例应在 5% 到 80% 之间。');
     if(!fields.every(key=>Number.isFinite(part[key]))) throw new Error('请填写有效的部件参数。');
     if(!Number.isFinite(part.depth)||!Number.isFinite(part.z)) throw new Error('请填写有效的部件厚度与深度位置。');
     // 细长部件（表针、指示箭头等）允许窄到 3px；再窄描线闭合都难保证
@@ -99,6 +101,8 @@
     const title=String(name||'').trim().slice(0,60);
     if(!title) throw new Error('请填写部件名称。');
     const part={id,shape,name:title,locked:values.locked===true};
+    if(values.surface)part.surface=values.surface;
+    if(values.wall!=null)part.wall=values.wall;
     for(const key of fields) part[key]=round(values[key]);
     part.depth=Number.isFinite(values.depth)?round(values.depth):defaultDepth(values);
     part.z=Number.isFinite(values.z)?round(values.z):0;
@@ -112,40 +116,69 @@
   function tracePart(id,name,stroke,size,options={}){
     const reject=()=>new Error('请描出一个闭合、面积足够且不自交的轮廓。');
     if(!Array.isArray(stroke)||stroke.length<3) throw reject();
-    // 细长笔画（表针、指示线）：全局容差会把两条近似平行的边简化成自交的退化形状。
-    // 用笔画自身包围盒收窄容差，细部件保住两边的节点，重试时再放宽一档。
-    const xs=stroke.map(p=>p.x),ys=stroke.map(p=>p.y);
-    const strokeSpan=Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys));
-    const base=Math.max(.8,Math.max(size.width,size.height)/450);
-    const tolerance=Math.min(base,Math.max(.6,strokeSpan/10));
-    let points=stroke.filter((p,i)=>!i||Math.hypot(p.x-stroke[i-1].x,p.y-stroke[i-1].y)>.25);
-    if(points.length>3&&Math.hypot(points[0].x-points.at(-1).x,points[0].y-points.at(-1).y)<tolerance*2) points.pop();
-    let accepted=null;
-    // 若调用方已执行对称闭合简化（如矢量化拆件），合法且节点数受控时直接采纳，消除二次开放折线简化带来的共边错缝与偏移
-    if(options?.preSimplified&&points.length>=3&&points.length<=90){
-      const rawNodes=points.map(point=>({point,in:point,out:point}));
-      if(rules.inspect({closed:true,nodes:rawNodes}).ok) accepted=points;
-    }
-    if(!accepted){
-      for(const t of [tolerance*tolerance,base*base,(tolerance/2)**2]){
-        let simplified=rules.simplifyStroke(points,t);
-        if(simplified.length>3&&Math.hypot(simplified[0].x-simplified.at(-1).x,simplified[0].y-simplified.at(-1).y)<t) simplified.pop();
-        if(simplified.length<3||simplified.length>90) continue;
-        const nodes=simplified.map(point=>({point,in:point,out:point}));
-        const check=rules.inspect({closed:true,nodes});
-        if(check.ok){ accepted=simplified; break; }
+    const inspectStroke=points=>rules.inspect({closed:true,nodes:points.map(point=>({point,in:point,out:point}))});
+    let accepted=null,check;
+    // 矢量化给出的闭环只移除与起点重合的闭合节点，保留间距较近但独立的节点。
+    if(options?.preSimplified){
+      const first=stroke[0],last=stroke.at(-1);
+      const closed=first.x===last.x&&first.y===last.y;
+      const ring=closed?stroke.slice(0,-1):stroke;
+      if(ring.length<=90){
+        check=inspectStroke(ring);
+        if(check.ok) accepted=ring;
       }
     }
-    // 兜底：若矢量化产出的闭合多边形本身已合法且节点数 <= 90，直接采纳，防止二次简化引发自交导致有效部件被静默丢弃
-    if(!accepted&&points.length>=3&&points.length<=90){
-      const rawNodes=points.map(point=>({point,in:point,out:point}));
-      if(rules.inspect({closed:true,nodes:rawNodes}).ok) accepted=points;
+    if(!accepted){
+      // 细长手绘轮廓用自身跨度收窄简化容差，保留两侧近似平行的边。
+      const xs=stroke.map(p=>p.x),ys=stroke.map(p=>p.y);
+      const strokeSpan=Math.max(Math.max(...xs)-Math.min(...xs),Math.max(...ys)-Math.min(...ys));
+      const base=Math.max(.8,Math.max(size.width,size.height)/450);
+      const tolerance=Math.min(base,Math.max(.6,strokeSpan/10));
+      const points=stroke.filter((p,i)=>!i||Math.hypot(p.x-stroke[i-1].x,p.y-stroke[i-1].y)>.25);
+      if(points.length>3&&Math.hypot(points[0].x-points.at(-1).x,points[0].y-points.at(-1).y)<tolerance*2) points.pop();
+      const tolerances=[tolerance*tolerance,base*base,(tolerance/2)**2];
+      if(options?.preSimplified){
+        tolerances.push((base*2)**2,(base*4)**2,(base*8)**2,(strokeSpan*0.025)**2,(strokeSpan*0.05)**2);
+      }
+      for(const t of tolerances){
+        const simplified=rules.simplifyStroke(points,t);
+        if(simplified.length>3&&Math.hypot(simplified[0].x-simplified.at(-1).x,simplified[0].y-simplified.at(-1).y)<Math.sqrt(t)) simplified.pop();
+        if(simplified.length<3||simplified.length>90) continue;
+        check=inspectStroke(simplified);
+        if(check.ok){ accepted=simplified; break; }
+      }
+      if(!accepted&&points.length>=3&&points.length<=90){
+        check=inspectStroke(points);
+        if(check.ok) accepted=points;
+      }
+      // 兜底：自动语义分件（SAM 2.1）的像素边界偶发 1px 细颈自交时，退化为凸包保护大主体不丢失
+      if(!accepted&&options?.preSimplified&&points.length>=6&&strokeSpan>=16){
+        const sorted=[...points].sort((a,b)=>a.x-b.x||a.y-b.y);
+        const cross=(o,a,b)=>(a.x-o.x)*(b.y-o.y)-(a.y-o.y)*(b.x-o.x);
+        const lower=[],upper=[];
+        for(const pt of sorted){
+          while(lower.length>=2&&cross(lower[lower.length-2],lower[lower.length-1],pt)<=0) lower.pop();
+          lower.push(pt);
+        }
+        for(let i=sorted.length-1;i>=0;i--){
+          const pt=sorted[i];
+          while(upper.length>=2&&cross(upper[upper.length-2],upper[upper.length-1],pt)<=0) upper.pop();
+          upper.push(pt);
+        }
+        lower.pop();upper.pop();
+        const hull=lower.concat(upper);
+        const hullTol=(strokeSpan*0.015)**2;
+        const hullRing=hull.length>90?rules.simplifyStroke(hull,hullTol):hull;
+        if(hullRing.length>=3&&hullRing.length<=90){
+          check=inspectStroke(hullRing);
+          if(check.ok) accepted=hullRing;
+        }
+      }
     }
     if(!accepted) throw reject();
-    const points2=accepted;
-    const {x,y,width,height}=rules.inspect({closed:true,nodes:points2.map(point=>({point,in:point,out:point}))}).bounds;
+    const {x,y,width,height}=check.bounds;
     return createPart(id,'polygon',name,{x:x+width/2,y:y+height/2,width,height,angle:0,
-      points:points2.map(p=>({x:(p.x-x)/width-.5,y:(p.y-y)/height-.5}))},size);
+      points:accepted.map(p=>({x:(p.x-x)/width-.5,y:(p.y-y)/height-.5}))},size);
   }
 
   function find(parts,id){
@@ -497,6 +530,9 @@
       next.y=Math.min(size.height-next.height/2-1,Math.max(next.height/2+1,next.y));
       validate(next,size);
     }
+    if(options.preserveOutline&&sampleOutlineIou(points,polygon(next),metrics)<.99){
+      return {ok:false,reason:'outline-change',metrics,suggestion};
+    }
     next.updatedAt=part.updatedAt;
     next.name=part.name;
     return {ok:true,part:next,target,score:suggestion.target===target?suggestion.score:null,
@@ -527,9 +563,14 @@
         if(!rules.inspect(localOutline(patch.points)).ok) throw new Error('轮廓必须闭合且不自交。');
         next.points=clone(patch.points);
       }
+      if(Object.hasOwn(patch,'color')) next.color=patch.color;
+      if(Object.hasOwn(patch,'material')) next.material=patch.material;
+      if(Object.hasOwn(patch,'surface'))next.surface=patch.surface;
+      if(Object.hasOwn(patch,'wall'))next.wall=patch.wall;
       if(Object.hasOwn(patch,'name')){
         next.name=String(patch.name||'').trim().slice(0,60);
         if(!next.name) throw new Error('请填写部件名称。');
+        if(next.name!==part.name) next.manualName=true;
       }
       if(next.confirmed===false) next.confirmed=true;
     }
@@ -913,7 +954,7 @@
   // 1) 按部件形态类别（body/plinth/canopy/stem/protrusion/inset）协调 3D 厚度，杜绝宽扁底座被压成纸片、细杆失衡；
   // 2) 内嵌子部件（depthLayer > 0）严格装配在父部件前表面（-z 方向），向父体咬合 embed 消除旋转悬空，向前自然凸起；
   // 3) 强制左右对称部件同厚度、同 Z 深度，确保 360° 多视角一致。
-  function harmonizeStructure(parts,layouts=[],size){
+  function harmonizeStructure(parts,layouts=[],size,{fixedPartCount=0}={}){
     if(!Array.isArray(parts)||!parts.length) return [];
     const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
     const boxes=parts.map(p=>outlineBounds(p));
@@ -928,17 +969,25 @@
       if(m.proportionClass==='body'||m.role==='body'){ bodyIdx=i; bodyArea=area; break; }
       if(area>bodyArea){ bodyArea=area; bodyIdx=i; }
     }
-    if(bodyIdx<0) bodyIdx=0;
-    const bodyBox=boxes[bodyIdx];
+    const bodyBox=boxes[bodyIdx<0?0:bodyIdx];
     const bMin=Math.max(12,Math.min(bodyBox.width,bodyBox.height));
     const bMax=Math.max(bMin,Math.max(bodyBox.width,bodyBox.height));
-    const bodyDepth=bMax/bMin>1.8
+    // Side elevations with multiple parallel slides share one envelope. Width
+    // alone overestimates depth for long narrow mechanisms seen from the side.
+    const slides=boxes.map((b,i)=>({b,i})).filter(({b,i})=>i!==bodyIdx&&
+      b.width>bodyBox.width*.55&&b.width>5*b.height&&
+      Math.abs(b.x+b.width/2-bodyBox.x-bodyBox.width/2)<bodyBox.width*.22&&
+      b.y>=bodyBox.y+bodyBox.height*.6&&b.y<bodyBox.y+bodyBox.height*1.8);
+    const stacked=bodyBox.width>bodyBox.height*2.5&&slides.length>=3&&
+      slides.some(({b})=>b.width>bodyBox.width*.9&&b.y>=bodyBox.y+bodyBox.height);
+    const estimatedDepth=stacked?clamp(round(bMin*.86),24,220):bMax/bMin>1.8
       ? clamp(round(Math.max(bMin*0.78,bMax*0.46)),32,240)
       : clamp(round(bMin*0.72),28,220);
+    const bodyDepth=bodyIdx>=0&&bodyIdx<fixedPartCount?parts[bodyIdx].depth:estimatedDepth;
 
     // 2. 第一遍：为所有根部件（depthLayer === 0）计算协调厚度与对齐 Z 轴
-    const result=parts.map(p=>clone(p));
-    for(let i=0;i<result.length;i++){
+    const result=parts.map((part,i)=>i<fixedPartCount?part:clone(part));
+    for(let i=fixedPartCount;i<result.length;i++){
       const m=metaOf(i);
       const depthLayer=m.depthLayer||0;
       if(depthLayer>0) continue;
@@ -963,10 +1012,17 @@
         // 细长支架/连接杆/手柄：截面接近方/圆柱，居中于主轴
         nextDepth=clamp(round(minDim*1.05),10,Math.max(16,round(bodyDepth*0.52)));
       }else if(cls==='protrusion'){
-        // 顶部按键/旋钮/侧握把等小附着件
-        nextDepth=clamp(round(Math.min(maxDim*0.68,bodyDepth*0.72)),12,Math.max(16,round(bodyDepth*0.82)));
+        // 顶部按键/旋钮/侧握把/同轴夹头与风嘴：若与主壳体水平同轴紧邻，按圆形截面收敛深度避免拉成扁板
+        const coaxial=i!==bodyIdx&&Math.abs((box.y+h/2)-(bodyBox.y+bodyBox.height/2))<bodyBox.height*.22&&
+          (Math.abs((box.x+w)-bodyBox.x)<bodyBox.width*.14||Math.abs(box.x-(bodyBox.x+bodyBox.width))<bodyBox.width*.14);
+        nextDepth=coaxial
+          ? clamp(round(Math.min(h*1.02,bodyDepth*.92)),10,Math.max(14,round(bodyDepth*.95)))
+          : clamp(round(Math.min(maxDim*0.68,bodyDepth*0.72)),12,Math.max(16,round(bodyDepth*0.82)));
       }else{
         nextDepth=clamp(round(Math.max(minDim*0.68,bodyDepth*0.58)),18,Math.min(240,round(bodyDepth*1.05)));
+      }
+      if(stacked&&slides.some(s=>s.i===i)){
+        nextDepth=bodyDepth*(w>bodyBox.width*.9?1.05:.66);
       }
       result[i].depth=round(nextDepth);
       result[i].z=0;
@@ -974,14 +1030,16 @@
     }
 
     // 2.5 部分重叠部件（如叠压在车身下沿的车轮、突出机身上沿的镜头筒）做温和前移错层，彻底消除共面 Z-fighting
-    for(let i=0;i<result.length;i++){
+    for(let i=fixedPartCount;i<result.length;i++){
       const m=metaOf(i);
       if((m.depthLayer||0)>0) continue;
       const ovIdx=typeof m.overlapParentIndex==='number'?m.overlapParentIndex:-1;
       if(ovIdx>=0&&ovIdx<result.length&&ovIdx!==i){
         const parent=result[ovIdx];
         const stepOut=clamp(round(Math.min(result[i].depth*0.24,parent.depth*0.18)),4,16);
-        result[i].z=round(parent.z-stepOut);
+        // A shallow overlay must protrude beyond the front plane, even on a deep body.
+        const relief=Math.min(stepOut,result[i].depth*.68);
+        result[i].z=round(parent.z-Math.max(stepOut,(parent.depth-result[i].depth)*.5+relief));
         result[i].parentId=parent.id;
       }
     }
@@ -990,7 +1048,12 @@
     for(let i=0;i<result.length;i++){
       const m=metaOf(i);
       const pair=typeof m.symmetricPair==='number'?m.symmetricPair:-1;
-      if(pair>i&&pair<result.length&&(m.depthLayer||0)===0&&((metaOf(pair).depthLayer)||0)===0){
+      if(pair>i&&pair>=fixedPartCount&&pair<result.length&&(m.depthLayer||0)===0&&((metaOf(pair).depthLayer)||0)===0){
+        if(i<fixedPartCount){
+          result[pair].depth=result[i].depth;
+          result[pair].z=result[i].z;
+          continue;
+        }
         const avgD=round((result[i].depth+result[pair].depth)*0.5);
         const avgZ=round((result[i].z+result[pair].z)*0.5);
         result[i].depth=avgD; result[pair].depth=avgD;
@@ -1000,18 +1063,21 @@
 
     // 4. 第二遍：按 depthLayer 由浅到深装配内嵌子部件到父部件前表面（-z 为正面）
     const insetOrder=[];
-    for(let i=0;i<result.length;i++){
+    for(let i=fixedPartCount;i<result.length;i++){
       const dl=metaOf(i).depthLayer||0;
       if(dl>0) insetOrder.push({i,dl});
     }
     insetOrder.sort((a,b)=>a.dl-b.dl);
     for(const {i,dl} of insetOrder){
       const m=metaOf(i);
-      const pIdx=(typeof m.parentIndex==='number'&&m.parentIndex>=0&&m.parentIndex<result.length)?m.parentIndex:bodyIdx;
-      const parent=result[pIdx]||result[bodyIdx];
+      const explicitParent=Number.isInteger(m.parentIndex)&&m.parentIndex!==i?result[m.parentIndex]:null;
+      const parent=explicitParent||result[bodyIdx];
+      if(!parent||parent===result[i]) continue;
       const box=boxes[i];
       const minDim=Math.max(6,Math.min(box.width,box.height));
-      const scaleCap=dl>=2?0.24:0.36;
+      // 大面积内嵌面板贴合前壳，避免网罩被拉伸成厚度接近机身一半的独立方块。
+      const facePanel=box.width>parent.width*.5&&box.height>parent.height*.3&&box.width>box.height*1.4;
+      const scaleCap=facePanel?0.08:dl>=2?0.24:0.36;
       const insetDepth=clamp(round(Math.min(minDim*0.42,parent.depth*scaleCap)),6,Math.max(10,round(parent.depth*0.42)));
       // 向父部件前表面内部咬合 embed（防旋转缝隙），向前（-z）自然凸起
       const embed=Math.min(5,Math.max(2,insetDepth*0.32));
@@ -1024,7 +1090,7 @@
     }
 
     if(size){
-      for(const part of result) validate(part,size);
+      for(let i=fixedPartCount;i<result.length;i++) validate(result[i],size);
     }
     return result;
   }
@@ -1079,7 +1145,10 @@
     };
     if(Number.isFinite(template.depthLayer)) values.depthLayer=template.depthLayer;
     if(typeof template.parentId==='string'&&template.parentId) values.parentId=template.parentId;
-    return createPart(id,'polygon',name,values,size);
+    const result=createPart(id,'polygon',name,values,size);
+    if(template.color) result.color=template.color;
+    if(template.material) result.material=template.material;
+    return result;
   }
 
   function splitPart(part,lineA,lineB,ids,size){
@@ -1133,6 +1202,26 @@
       if(((yi>py)!==(yj>py))&&(px<(xj-xi)*(py-yi)/((yj-yi)||1e-12)+xi)) inside=!inside;
     }
     return inside;
+  }
+
+  // 在联合包围盒内等分采样，避免小尺寸轮廓的面积比较受原图像素分辨率限制。
+  function sampleOutlineIou(original,fitted,{minX,minY,maxX,maxY}){
+    for(const p of fitted){
+      minX=Math.min(minX,p.x); minY=Math.min(minY,p.y);
+      maxX=Math.max(maxX,p.x); maxY=Math.max(maxY,p.y);
+    }
+    const samples=64,stepX=(maxX-minX)/samples,stepY=(maxY-minY)/samples;
+    let intersection=0,union=0;
+    for(let row=0;row<samples;row++){
+      const y=minY+(row+.5)*stepY;
+      for(let col=0;col<samples;col++){
+        const x=minX+(col+.5)*stepX;
+        const inOriginal=pointInPoly(x,y,original),inFitted=pointInPoly(x,y,fitted);
+        if(inOriginal&&inFitted) intersection++;
+        if(inOriginal||inFitted) union++;
+      }
+    }
+    return union?intersection/union:0;
   }
 
   function rasterUnionOutline(polys){
@@ -1210,6 +1299,27 @@
     return check.ok?simp:null;
   }
 
+  function isDecorativeLip(rail,lip){
+    if(rail.locked||lip.locked||rail.depthLayer>0||lip.depthLayer>0||lip.manualName||lip.color||lip.material) return false;
+    if(lip.parentId&&lip.parentId!==rail.id) return false;
+    if(rail.width<rail.height*5||lip.width<lip.height*7||lip.y<=rail.y||
+      lip.width<rail.width*.6||lip.width>rail.width*.9||lip.height>rail.height*.72||
+      Math.abs(rail.x-lip.x)>(rail.width-lip.width)/2) return false;
+    const longEdges=part=>{
+      const points=polygon(part);
+      return points.map((point,index)=>[point,points[(index+1)%points.length]])
+        .filter(([start,end])=>Math.abs(end.x-start.x)>lip.width*.75)
+        .map(([start,end])=>start.x<end.x?[start,end]:[end,start]);
+    };
+    const edgeY=([start,end],position)=>start.y+(end.y-start.y)*(position-start.x)/(end.x-start.x);
+    const lower=longEdges(lip);
+    return longEdges(rail).some(top=>lower.some(bottom=>{
+      const left=Math.max(top[0].x,bottom[0].x),right=Math.min(top[1].x,bottom[1].x);
+      if(right-left<lip.width*.75) return false;
+      return [left,right].every(position=>Math.abs(edgeY(top,position)-edgeY(bottom,position))<=Math.max(2,rail.height*.06));
+    }));
+  }
+
   function mergeParts(items,targetIds,newId,size){
     const idSet=new Set(Array.isArray(targetIds)?targetIds:[]);
     const targets=(items||[]).filter(p=>idSet.has(p.id));
@@ -1228,7 +1338,7 @@
     return {parts:remaining,merged,removedIds:targets.map(p=>p.id)};
   }
 
-  return {labels,shapeNames,caption,polygon,createPart,tracePart,updatePart,removePart,splitPart,mergeParts,variants,diff,editRegion,snapshot,moveNode,editNode,nearestSegment,outline,world,
+  return {labels,shapeNames,caption,polygon,createPart,tracePart,updatePart,removePart,splitPart,mergeParts,isDecorativeLip,variants,diff,editRegion,snapshot,moveNode,editNode,nearestSegment,outline,world,
     needsNormalize,normalizeParts,outlineBounds,sideRect,topRect,depthSpan,blockFaces,blockDepth,sortProjectedFaces,defaultDepth,harmonizeStructure,
     regularize,describeOutline,measureOutline,suggestShape,standardPoints};
 });

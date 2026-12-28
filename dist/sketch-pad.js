@@ -18,7 +18,7 @@
     undo: []
   };
 
-  let root, canvas, ctx, statusNode, bar, lastPoint = null, drawing = false;
+  let root, canvas, ctx, statusNode, bar, lastPoint = null, pointer = null, paintFrame = 0;
 
   const unit = value => Math.round(value * 10000) / 10000;
 
@@ -26,10 +26,11 @@
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = 'source-over';
+    canvas.style.backgroundColor = '#fff';
     ctx.lineJoin = ctx.lineCap = 'round';
     const all = state.draft ? [...state.strokes, state.draft] : state.strokes;
+    if (window.WuyingWorkspaceComposite?.drawInk) return window.WuyingWorkspaceComposite.drawInk(ctx, all, canvas.width, canvas.height);
     for (const stroke of all) drawStroke(stroke);
   }
 
@@ -62,6 +63,7 @@
   function pointOf(event) {
     const rect = canvas.getBoundingClientRect();
     return {
+      ...(event.pointerType === 'pen' && event.pressure > 0 ? {p:event.pressure} : {}),
       x: unit(Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width))),
       y: unit(Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)))
     };
@@ -88,28 +90,43 @@
     if (state.undo.length > 60) state.undo.shift();
   }
 
+  function sample(event, final = false) {
+    const next = pointOf(event);
+    const points = state.draft.points;
+    if (final && lastPoint.p && !next.p) next.p = lastPoint.p;
+    if (event.shiftKey) {
+      state.draft.points = [points[0], next];
+    } else {
+      if (Math.hypot(next.x-lastPoint.x, next.y-lastPoint.y) <= (final ? 0 : .0012)) return;
+      if (points.length < 12000) points.push(next);
+      else points[points.length-1] = next;
+    }
+    lastPoint = next;
+  }
+
   function bind() {
     canvas.addEventListener('pointerdown', event => {
-      if (event.button !== 0 || !state.open) return;
+      if (event.button !== 0 || !state.open || pointer !== null) return;
       canvas.setPointerCapture(event.pointerId);
-      drawing = true;
-      pushUndo();
+      pointer = event.pointerId;
       lastPoint = pointOf(event);
       state.draft = { points: [lastPoint], size: activeSize(), color: state.color, erase: state.tool === 'erase' };
       paint();
     });
     canvas.addEventListener('pointermove', event => {
-      if (!drawing || !state.draft) return;
-      const next = pointOf(event);
-      if (lastPoint && Math.hypot(next.x - lastPoint.x, next.y - lastPoint.y) < .0012) return;
-      state.draft.points.push(next);
-      lastPoint = next;
-      paint();
+      if (pointer !== event.pointerId || !state.draft) return;
+      const samples = event.getCoalescedEvents?.();
+      for (const point of samples?.length ? samples : [event]) sample(point);
+      if (!paintFrame) paintFrame = requestAnimationFrame(() => { paintFrame = 0; paint(); });
     });
     const finish = event => {
-      if (!drawing) return;
-      drawing = false;
-      if (state.draft && state.draft.points.length) state.strokes.push(state.draft);
+      if (pointer !== event.pointerId) return;
+      pointer = null;
+      if (event.type === 'pointerup' && state.draft) {
+        sample(event, true);
+        pushUndo();
+        state.strokes.push(state.draft);
+      }
       state.draft = null;
       lastPoint = null;
       paint();
@@ -118,6 +135,7 @@
     };
     canvas.addEventListener('pointerup', finish);
     canvas.addEventListener('pointercancel', finish);
+    canvas.addEventListener('lostpointercapture', finish);
 
     for (const button of root.querySelectorAll('[data-pad-tool]')) {
       button.addEventListener('click', () => { state.tool = button.dataset.padTool; syncTool(); });
@@ -158,6 +176,8 @@
   function close(strokes) {
     if (!state.open) return;
     state.open = false;
+    pointer = null;
+    state.draft = null;
     root.hidden = true;
     const resolve = state.resolve;
     const onSave = state.onSave;

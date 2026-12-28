@@ -16,13 +16,14 @@
   const names={instant:'快速渲染',render:'提示渲染',modify:'修改',color:'配色推演',form:'造型推演',view:'新视角',cutout:flow.names.cutout,upscale:flow.names.upscale};
   const hints={instant:'选择完成阶段，直接渲染草图',render:'描述材质与光照，渲染草图',modify:'描述要修改的内容和要保留的部分',color:'选目标色或连接配色参考',form:'选择要调整的造型方向',view:'为产品选择目标视角',cutout:'分离主体并保留透明背景',upscale:'等比放大，长边最多 4096 像素'};
   const roleNames={color:'配色参考',material:'材质色调',style:'风格色调'};
-  const viewport=$('workspaceViewport'), world=$('workspaceWorld'), items=$('workspaceItems'), wires=$('workspaceWires');
+  const viewport=$('workspaceViewport'), world=$('workspaceWorld'), groupsLayer=$('workspaceGroups'), items=$('workspaceItems'), wires=$('workspaceWires');
   const insert=$('insertMenu'), connectMenu=$('connectMenu'), inspector=$('workspaceInspector'), body=$('inspectorBody');
   const modelDialog=$('modelDialog'), status=$('workbenchStatus');
   const cards=new Map(), thumbs=new Map();
   const viewKey='wuying-workbench-view-v1';
-  let view={details:true,blocks:true,wires:true};
+  let view={details:true,blocks:true,wires:true,groups:true};
   try{view={...view,...JSON.parse(localStorage.getItem(viewKey)||'{}')};}catch{}
+  let activeGroupId=null;
   const aspectNames=[['original','原始比例'],...Object.keys(flow.aspects).map(key=>[key,key]),['custom','自定义']];
   const modeNames=[['standard','标准'],['pro','专业']];
   const resolutionNames=[['match','匹配源图'],['1k','1K'],['2k','2K'],['4k','4K']];
@@ -33,15 +34,8 @@
   let camera={x:48,y:100,zoom:1}, tool='select', space=false, pointer=null, busy=null, refreshSeq=0;
   let modelRequest, modelReadAddress='', compareUrls=[];
   $('fileName').textContent=project.name;
-  $('studioMode').onclick=event=>{
-    event.preventDefault();
-    if(!doc)return;
-    const chosen=activeAsset();
-    const id=(chosen?.mediaType!=='video'&&chosen?.id)||Object.values(doc.assets).find(item=>item.mediaType!=='video')?.id;
-    if(id)location.assign(studioLink(id));else say('请先点击「开始画草图」或「导入图片」，再进入图像编辑。',true);
-  };
-  document.title=project.name+' · 工作台 · 物映';
-
+  document.title=project.name+' · 设计工作台 · 物映';
+  WuyingNav.assets(()=>doc,store);
   let toastTimer=0;
   function showToast(text,error=false){
     const toast=$('workbenchToast');
@@ -84,6 +78,194 @@
   function zoomAt(next,x=viewport.clientWidth/2,y=viewport.clientHeight/2){
     const zoom=Math.max(.19,Math.min(2.4,next)), ratio=zoom/camera.zoom;
     camera={x:x-(x-camera.x)*ratio,y:y-(y-camera.y)*ratio,zoom};applyCamera();
+  }
+  function parentAssetIdOf(asset){
+    if(!asset) return null;
+    const job=doc.jobs?.[asset.jobId];
+    const candidates=[
+      asset.variant?.of,
+      asset.draft?.lineage?.parentId,
+      asset.draft?.reference?.assetId,
+      job?.sourceId,
+      asset.external?.sourceId
+    ];
+    for(const cid of candidates){
+      if(cid&&cid!==asset.id&&doc.assets?.[cid]) return cid;
+    }
+    return null;
+  }
+  function rootSourceIdOf(assetId){
+    if(!assetId||!doc.assets?.[assetId]) return null;
+    let cur=assetId;
+    const seen=new Set([cur]);
+    while(true){
+      const parent=parentAssetIdOf(doc.assets[cur]);
+      if(!parent||seen.has(parent)) break;
+      seen.add(parent);
+      cur=parent;
+    }
+    return cur;
+  }
+  function groupIdOfNode(node){
+    if(!node) return null;
+    if(doc.assets[node.id]) return rootSourceIdOf(node.id);
+    const primary=primaryOf(node);
+    return primary?rootSourceIdOf(primary):'__ungrouped__';
+  }
+  function sourceGroups(){
+    const map=new Map();
+    const visibleNodes=nodes().filter(n=>view.blocks||!doc.blocks[n.id]);
+    for(const node of visibleNodes){
+      const rootId=groupIdOfNode(node)||node.id;
+      let group=map.get(rootId);
+      if(!group){
+        const root=doc.assets[rootId]||null;
+        group={rootId,root,rootName:root?.name||'独立操作组',nodes:[],assets:[],blocks:[],updatedAt:0};
+        map.set(rootId,group);
+      }
+      group.nodes.push(node);
+      if(doc.assets[node.id]) group.assets.push(node);
+      else group.blocks.push(node);
+      group.updatedAt=Math.max(group.updatedAt,node.updatedAt||node.createdAt||0);
+    }
+    const result=[...map.values()].map(g=>{
+      const xs=g.nodes.map(n=>place(n).x), ys=g.nodes.map(n=>place(n).y);
+      const rs=g.nodes.map(n=>place(n).x+(doc.blocks[n.id]?260:228));
+      const bs=g.nodes.map(n=>place(n).y+(doc.blocks[n.id]?180:220));
+      const minX=Math.min(...xs), minY=Math.min(...ys), maxX=Math.max(...rs), maxY=Math.max(...bs);
+      return {...g,bounds:{x:minX,y:minY,w:Math.max(228,maxX-minX),h:Math.max(180,maxY-minY)}};
+    });
+    result.sort((a,b)=>(a.root?.createdAt||0)-(b.root?.createdAt||0));
+    return result;
+  }
+  function visibleViewportSize(){
+    const w=Math.max(240,viewport.clientWidth-(inspector.hidden?0:inspector.offsetWidth||0));
+    const h=Math.max(240,viewport.clientHeight);
+    return {w,h};
+  }
+  function focusNodes(targetList,{minZoom=0.72,maxZoom=1.05,padTop=76}={}){
+    const list=(targetList||[]).filter(Boolean);
+    if(!list.length) return;
+    const {w:vw,h:vh}=visibleViewportSize();
+    const minX=Math.min(...list.map(n=>n.x));
+    const minY=Math.min(...list.map(n=>n.y));
+    const maxX=Math.max(...list.map(n=>n.x+(doc.blocks[n.id]?260:228)));
+    const maxY=Math.max(...list.map(n=>n.y+(doc.blocks[n.id]?180:220)));
+    const bw=Math.max(228,maxX-minX), bh=Math.max(180,maxY-minY);
+    const fitZ=Math.min((vw-96)/bw,(vh-padTop-68)/bh);
+    const zoom=Math.max(minZoom,Math.min(maxZoom,Number.isFinite(fitZ)?fitZ:1));
+    camera={
+      zoom,
+      x:(vw-bw*zoom)/2-minX*zoom,
+      y:Math.max(padTop,(vh-bh*zoom)/2)-minY*zoom
+    };
+    applyCamera();
+  }
+  function focusGroup(rootId){
+    const groups=sourceGroups();
+    const target=groups.find(g=>g.rootId===rootId);
+    if(!target) return;
+    activeGroupId=rootId;
+    focusNodes(target.nodes,{minZoom:0.62,maxZoom:1.0,padTop:96});
+    drawGroups();syncSelection();
+    say('已聚焦来源分组「'+target.rootName+'」（'+target.nodes.length+' 个节点）。');
+  }
+  function jumpToSourceSketch(assetId){
+    const rootId=rootSourceIdOf(assetId);
+    if(!rootId||!doc.assets[rootId]) return;
+    activeGroupId=rootId;
+    pickAsset(rootId,false,false);
+    focusNodes([doc.assets[rootId]],{minZoom:0.9,maxZoom:1.05});
+    drawGroups();
+    say('已一步返回来源草图「'+doc.assets[rootId].name+'」。');
+  }
+  async function tidyBySource(){
+    const groups=sourceGroups();
+    if(!groups.length) return;
+    const updates=new Map();
+    let cursorY=64;
+    for(const group of groups){
+      const root=group.root;
+      const derived=group.nodes.filter(n=>n.id!==group.rootId).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0));
+      const baseX=48;
+      let laneBottom=cursorY+220;
+      if(root){
+        updates.set(root.id,{x:baseX,y:cursorY});
+      }
+      const cols=Math.min(4,Math.max(1,Math.ceil(Math.sqrt(Math.max(1,derived.length)))));
+      derived.forEach((node,idx)=>{
+        const col=idx%cols, row=Math.floor(idx/cols);
+        const nx=baseX+(root?310:0)+col*276;
+        const ny=cursorY+row*248;
+        updates.set(node.id,{x:nx,y:ny});
+        laneBottom=Math.max(laneBottom,ny+224);
+      });
+      cursorY=laneBottom+92;
+    }
+    await save(current=>{
+      for(const [nid,pos] of updates){
+        if(current.assets[nid]) Object.assign(current.assets[nid],pos);
+        else if(current.blocks[nid]) Object.assign(current.blocks[nid],pos);
+      }
+    });
+    drawGraph();
+    const focusId=activeGroupId&&groups.some(g=>g.rootId===activeGroupId)?activeGroupId:(activeAsset()?rootSourceIdOf(activeAsset().id):groups.at(-1)?.rootId);
+    if(focusId) focusGroup(focusId);
+    say('已按来源草图整理为 '+groups.length+' 个分组。');
+  }
+  function drawGroups(){
+    const groups=sourceGroups();
+    if(activeGroupId&&!groups.some(g=>g.rootId===activeGroupId)) activeGroupId=null;
+    if(groupsLayer){
+      if(!view.groups||!groups.length){
+        groupsLayer.replaceChildren();
+      }else{
+        const boxes=groups.filter(g=>g.nodes.length>=2||groups.length>=2).map(g=>{
+          const box=el('section',undefined,'wb-group');
+          box.dataset.groupRoot=g.rootId;
+          box.dataset.active=String(activeGroupId===g.rootId);
+          box.style.left=(g.bounds.x-24)+'px';
+          box.style.top=(g.bounds.y-46)+'px';
+          box.style.width=(g.bounds.w+48)+'px';
+          box.style.height=(g.bounds.h+70)+'px';
+          const head=el('div',undefined,'wb-group-head');
+          head.append(el('span','来源：'+g.rootName+' · '+g.nodes.length+' 个节点','wb-group-title'));
+          head.append(button('聚焦本组',event=>{event.stopPropagation();focusGroup(g.rootId);}));
+          if(g.root&&g.nodes.length>1){
+            head.append(button('返回来源草图',event=>{event.stopPropagation();jumpToSourceSketch(g.rootId);}));
+          }
+          box.append(head);
+          return box;
+        });
+        groupsLayer.replaceChildren(...boxes);
+      }
+    }
+    const bar=$('wbGroupBar'), chips=$('wbGroupChips'), backBtn=$('wbBackToSource');
+    if(bar&&chips){
+      const total=nodes().filter(n=>view.blocks||!doc.blocks[n.id]).length;
+      bar.hidden=total<2;
+      if(!bar.hidden){
+        const allBtn=button('全部 ('+total+')',()=>{activeGroupId=null;fit();drawGroups();syncSelection();},'wb-group-chip');
+        allBtn.setAttribute('aria-pressed',String(!activeGroupId));
+        const groupBtns=groups.map(g=>{
+          const b=button(g.rootName+' ('+g.nodes.length+')',()=>focusGroup(g.rootId),'wb-group-chip');
+          b.dataset.groupId=g.rootId;
+          b.setAttribute('aria-pressed',String(activeGroupId===g.rootId));
+          return b;
+        });
+        chips.replaceChildren(allBtn,...groupBtns);
+      }
+    }
+    if(backBtn){
+      const curAsset=activeAsset(), curBlock=activeBlock?doc.blocks[activeBlock]:null;
+      const curRootId=curAsset?rootSourceIdOf(curAsset.id):curBlock?groupIdOfNode(curBlock):null;
+      const showBack=!!(curRootId&&doc.assets[curRootId]&&(curBlock||curAsset?.id!==curRootId));
+      backBtn.hidden=!showBack;
+      if(showBack){
+        backBtn.textContent='← 返回来源草图：'+doc.assets[curRootId].name;
+        backBtn.onclick=()=>jumpToSourceSketch(curRootId);
+      }
+    }
   }
   function fit(){
     const all=nodes();
@@ -136,7 +318,9 @@
     else if(selection.has(id))selection.delete(id);
     else if(selection.size<4)selection.add(id);
     else{say('最多选择四张图。',true);return;}
-    syncSelection();drawInspector();if(scroll)reveal(asset);
+    syncSelection();drawInspector();
+    if(scroll)reveal(asset);
+    if(!extend)try{sessionStorage.setItem('wy-focus:'+query,id);}catch{}
   }
   function pickBlock(id,scroll=false){
     const block=doc.blocks[id];if(!block)return;
@@ -148,8 +332,12 @@
       const active=activeBlock===id||selection.has(id);
       card.dataset.selected=String(active);
       card.querySelector('[data-face]').setAttribute('aria-pressed',String(active));
+      const node=doc.assets[id]||doc.blocks[id];
+      const dimmed=!!(activeGroupId&&node&&groupIdOfNode(node)!==activeGroupId&&!active);
+      card.dataset.dimmed=String(dimmed);
     }
     $('exportSelected').disabled=!selection.size;
+    drawGroups();
     drawWires();
   }
   function wire(paths,from,to,current=false,ghost=false){
@@ -184,7 +372,8 @@
     let pending=cached?.promise;
     if(cached?.stamp!==stamp||!pending){
       cached?.promise.then(url=>{if(url)URL.revokeObjectURL(url);});
-      pending=composite.toPng(asset,store).then(blob=>URL.createObjectURL(blob)).catch(()=>null);
+      const preview=asset.draft?.parts?.length?{...asset,layers:[]}:asset;
+      pending=composite.toPng(preview,store,{includeDraft:true}).then(blob=>URL.createObjectURL(blob)).catch(()=>null);
       thumbs.set(asset.id,{stamp,promise:pending});
     }
     pending.then(url=>{if(url&&img.isConnected)img.src=url;});
@@ -249,12 +438,15 @@
       if(asset){
         const face=button('',event=>pickAsset(node.id,event.shiftKey),'wb-asset-face');
         face.dataset.face='true';face.setAttribute('aria-label',node.name);
-        const editor=node.draft?shapeLink(node.id):studioLink(node.id);
+        const editor=node.draft?shapeLink(node.id):studioLink(node.id)+'&stage=explore';
         if(node.mediaType!=='video')face.ondblclick=()=>location.assign(editor);
         if(node.draft?.parts.length||node.layers.some(l=>l.visible!==false&&(l.blobId||l.strokes?.length))){
           const img=new Image();img.alt='';img.draggable=false;face.append(img);thumbnail(node,img);
         }else face.textContent=node.mediaType==='video'?'展示视频':'空白草稿';
-        const foot=el('div',undefined,'wb-node-foot');foot.append(el('span',node.draft?node.draft.parts.length+' 个部件':node.width+' × '+node.height),node.mediaType==='video'?button('播放',()=>pickAsset(node.id)):link('编辑',editor,''));
+        const foot=el('div',undefined,'wb-node-foot');
+        const originId=rootSourceIdOf(node.id);
+        const footOrigin=originId&&originId!==node.id?button('← 源草图',event=>{event.stopPropagation();jumpToSourceSketch(node.id);},'wb-foot-source'):null;
+        foot.append(el('span',node.draft?node.draft.parts.length+' 个部件':node.width+' × '+node.height),...(footOrigin?[footOrigin]:[]),node.mediaType==='video'?button('播放',()=>pickAsset(node.id)):link('编辑方案',editor,''));
         const port=button('＋',event=>{if(event.detail===0){pickAsset(node.id);openConnection(node.id);}},'wb-port');
         port.setAttribute('aria-label','从 '+node.name+' 连接操作');
         port.onpointerdown=event=>{
@@ -273,13 +465,6 @@
       cards.set(node.id,card);list.push(card);
     }
     items.replaceChildren(...list);$('workspaceEmpty').hidden=!!list.length;
-    const hasEditable=Object.values(doc.assets).some(item=>item.mediaType!=='video');
-    const studioLinkNode=$('studioMode');
-    if(studioLinkNode){
-      studioLinkNode.classList.toggle('is-disabled',!hasEditable);
-      studioLinkNode.setAttribute('aria-disabled',String(!hasEditable));
-      studioLinkNode.title=hasEditable?'进入图像编辑':'请先新建草图或导入图片';
-    }
     syncSelection();
   }
 
@@ -348,7 +533,7 @@
         if(source&&!current.assets[source.id]) throw new Error('原草图已被移除。');
         current.assets[id]={id,name:source?source.name+' · 部件草稿':'部件草稿',...position,
           width:size.width,height:size.height,createdAt:time,updatedAt:time,layers:[],
-          draft:{revision:uid(),parts:[],...(reference?{reference}:{})}};
+          draft:{revision:uid(),parts:[],...(reference?{reference,autoSplit:true}:{})}};
       },blobs);
       if(!source) consumeCreationParams({canvas:true});
       location.assign(shapeLink(id)+(source?'&autovectorize=1':''));
@@ -367,7 +552,7 @@
       location.assign(studioLink(id));
     }catch{}
   }
-  // 工作台内直接起稿：不跳页，画完就是一张可探索的草图节点
+  // 设计工作台内直接起稿：不跳页，画完就是一张可探索的草图节点
   async function quickSketch(){
     const pad=window.WuyingSketchPad;
     if(!pad){say('草图画布未加载，请刷新页面。',true);return;}
@@ -384,8 +569,9 @@
       });
       consumeCreationParams({brief:!!brief,canvas:true});
       await refresh(false);
-      pickAsset(id,false,true);
-      say('草图已加入画布。选中它就能造型发散或造型裂变。');
+      pickAsset(id,false,false);
+      focusNodes([doc.assets[id]],{minZoom:0.85,maxZoom:1.05});
+      say('草图已加入画布并自动聚焦。选中它就能造型发散或造型裂变。');
     }catch(error){say(error.message||'草图保存失败。',true);}
   }
   function canvasFromLocation(){
@@ -427,7 +613,7 @@
     if(!added.length)return;
     try{
       await save(current=>{for(const asset of added)current.assets[asset.id]=asset;},blobs);
-      drawGraph();pickAsset(added.at(-1).id,false,true);say('已导入 '+added.length+' 张图。');
+      drawGraph();pickAsset(added.at(-1).id,false,false);focusNodes(added.map(a=>doc.assets[a.id]||a),{minZoom:0.75,maxZoom:1.0});say('已导入 '+added.length+' 张图并自动聚焦。');
     }catch{}
   }
   function closeMenus(){
@@ -444,7 +630,7 @@
     const entries=asset?.mediaType==='video'
       ?[['导出视频',()=>download(asset)],['删除',removeSelected]]
       :asset
-      ?[[asset.adopted?'取消采用':'标记为采用',()=>toggleAdopt(id)],['导出 PNG',()=>download(asset)],[asset.draft?'编辑部件':'拆成部件',()=>asset.draft?location.assign(shapeLink(id)):addDraft(asset)],['进入图像编辑',()=>location.assign(studioLink(id))],['删除',removeSelected]]
+      ?[[asset.adopted?'取消采用':'标记为采用',()=>toggleAdopt(id)],['导出 PNG',()=>download(asset)],[asset.draft?'编辑部件':'拆成部件',()=>asset.draft?location.assign(shapeLink(id)):addDraft(asset)],['进入草图探索',()=>location.assign(studioLink(id))],['删除',removeSelected]]
       :[['复制节点',()=>duplicateBlock(id)],['生成',()=>runBlock(id)],['删除',removeSelected]];
     menu.replaceChildren(...entries.map(([text,run])=>{const b=button(text,()=>{closeMenus();run();});if(text==='删除')b.dataset.danger='true';return b;}));
     menu.style.left=Math.max(6,Math.min(viewport.clientWidth-190,event.clientX-r.left))+'px';
@@ -456,7 +642,7 @@
     const next=uid(), pos=vacant({x:block.x,y:block.y+248});
     try{
       await save(current=>{const b=current.blocks[id];if(b)current.blocks[next]={...JSON.parse(JSON.stringify(b)),id:next,...pos,createdAt:Date.now()};});
-      drawGraph();pickBlock(next,true);say('已复制'+names[block.kind]+'节点，输入与参数相同。');
+      drawGraph();pickBlock(next,false);focusNodes([doc.blocks[next]],{minZoom:0.85,maxZoom:1.0});say('已复制'+names[block.kind]+'节点，输入与参数相同。');
     }catch{}
   }
   // 采用标记（借鉴 Toonflow 的「片段采用」台账）：推敲时把定下的方案和候选区分开。
@@ -473,7 +659,7 @@
     const inputs=source?[...[...selection].filter(id=>id!==sourceId&&doc.assets[id]&&doc.assets[id].mediaType!=='video').slice(0,inputLimitOf(kind)-1),source.id]:[];
     try{
       await save(current=>{current.blocks[id]={...flow.blockDefaults,id,kind,...pos,inputs,roles:{},createdAt:Date.now()};});
-      drawGraph();pickBlock(id,true);($('blockFidelity')||$('blockPrompt')||$('generateBlock'))?.focus({preventScroll:true});
+      drawGraph();pickBlock(id,false);focusNodes([doc.blocks[id]],{minZoom:0.8,maxZoom:1.0});($('blockFidelity')||$('blockPrompt')||$('generateBlock'))?.focus({preventScroll:true});
       say(source?'已连接 '+source.name+'。':'请选择源图。');
     }catch{}
   }
@@ -593,7 +779,7 @@
   },{passive:false});
   viewport.ondragover=event=>{if(event.dataTransfer.types.includes('Files'))event.preventDefault();};
   viewport.ondrop=event=>{event.preventDefault();if(event.dataTransfer.files.length)importFiles(event.dataTransfer.files,point(event));};
-  $('zoomOut').onclick=()=>zoomAt(camera.zoom/1.2);$('zoomIn').onclick=()=>zoomAt(camera.zoom*1.2);$('zoomFit').onclick=fit;
+  $('zoomOut').onclick=()=>zoomAt(camera.zoom/1.2);$('zoomIn').onclick=()=>zoomAt(camera.zoom*1.2);$('zoomFit').onclick=()=>{activeGroupId=null;fit();drawGroups();syncSelection();};
   function setTool(next){
     tool=next;viewport.dataset.tool=next;
     for(const node of document.querySelectorAll('[data-wb-tool]'))node.setAttribute('aria-pressed',String(node.dataset.wbTool===next));
@@ -602,14 +788,16 @@
   document.addEventListener('pointerdown',event=>{
     if(!event.target.closest('#insertMenu,#connectMenu,#toggleInsert,.wb-port,#viewMenu,#toggleView,#contextMenu'))closeMenus();
   });
-  const viewMenu=$('viewMenu'), viewInputs={details:$('viewDetails'),blocks:$('viewBlocks'),wires:$('viewWires')};
-  function syncViewMenu(){for(const [key,input] of Object.entries(viewInputs))input.checked=!!view[key];}
-  for(const [key,input] of Object.entries(viewInputs))input.onchange=()=>setView({[key]:input.checked});
+  const viewMenu=$('viewMenu'), viewInputs={details:$('viewDetails'),blocks:$('viewBlocks'),wires:$('viewWires'),groups:$('viewGroups')};
+  function syncViewMenu(){for(const [key,input] of Object.entries(viewInputs))if(input)input.checked=!!view[key];}
+  for(const [key,input] of Object.entries(viewInputs))if(input)input.onchange=()=>setView({[key]:input.checked});
   $('toggleView').onclick=()=>{
     const open=viewMenu.hidden;closeMenus();if(!open)return;
     syncViewMenu();viewMenu.hidden=false;$('toggleView').setAttribute('aria-expanded','true');
   };
-  $('viewFit').onclick=()=>{closeMenus();fit();};
+  $('viewTidyGroups')?.addEventListener('click',()=>{closeMenus();void tidyBySource();});
+  $('wbTidyGroups')?.addEventListener('click',()=>void tidyBySource());
+  $('viewFit').onclick=()=>{closeMenus();activeGroupId=null;fit();drawGroups();syncSelection();};
   $('railUpload').onclick=upload;
   $('openShortcuts').onclick=()=>$('shortcutDialog').showModal();
   $('closeShortcuts').onclick=()=>$('shortcutDialog').close();
@@ -641,7 +829,7 @@
     if(key==='i')upload();
     if(key==='a'){event.preventDefault();$('toggleInsert').click();}
     if(event.key==='?'){event.preventDefault();$('shortcutDialog').showModal();}
-    if(event.code==='Digit1'&&event.shiftKey){event.preventDefault();fit();}
+    if(event.code==='Digit1'&&event.shiftKey){event.preventDefault();activeGroupId=null;fit();drawGroups();syncSelection();}
     if(key==='delete'||key==='backspace'){event.preventDefault();removeSelected();}
     if(key==='q'&&activeAsset()){event.preventDefault();addBlock('modify');}
   });
@@ -711,7 +899,7 @@
   function exploreBlock(asset){
     const section=el('section',undefined,'wb-explore');
     section.append(el('strong','造型探索','wb-section'),
-      el('p','发散换风格方向，裂变改结构与比例。产物会铺在右侧，点「标记为采用」定下方向。','wb-panel-copy'));
+      el('p','调整结构比例或探索不同风格，原稿会保留。','wb-panel-copy'));
     const count=options([['4','4 个方案'],['6','6 个方案']],'4');
     count.id='exploreCount';count.setAttribute('aria-label','方案数量');
     const grid=el('div',undefined,'wb-action-grid');
@@ -721,7 +909,7 @@
     grid.append(fission,diverge);
     section.append(field('方案数量',count),grid);
     section.append(el('p',explore.frameOf(asset.layers||[])
-      ? '裂变即时出方案、离线可用；发散需要先在「模型连接」里选好出图模型。'
+      ? '裂变即时出方案、离线可用；发散需要先在「设置」里选好出图模型。'
       : '这张图还没有笔迹，先画几笔再探索。','wb-panel-copy'));
     return section;
   }
@@ -748,15 +936,19 @@
         }
       });
       await refresh(false);
-      say('裂变出 '+created.length+' 个方案，已铺在右侧。选一个继续画或去微调。');
-      if(created[0])reveal(created[0]);
+      say('裂变出 '+created.length+' 个方案，已自动聚焦到新方案。选一个继续画或去微调。');
+      if(created[0]){
+        activeGroupId=rootSourceIdOf(asset.id);
+        pickAsset(created[0].id,false,false);
+        focusNodes(created.map(item=>doc.assets[item.id]||item),{minZoom:0.68,maxZoom:1.0});
+      }
     }catch(error){say(error.message,true);}
     finally{exploring=false;}
   }
   async function runDiverge(asset,count){
     if(exploring){say('正在生成方案，先等这一批完成。',true);return;}
     const prefs=flow.modelPrefs();
-    if(!prefs.endpoint||!prefs.checkpoint){say('先在「模型连接」里选好出图模型，再造型发散。',true);openModel?.();return;}
+    if(!prefs.endpoint||!prefs.checkpoint){say('先在「设置」里选好出图模型，再造型发散。',true);openModel?.();return;}
     exploring=true;
     const controller=new AbortController();
     try{
@@ -783,9 +975,13 @@
         }
       },blobs);
       await refresh(false);
-      say('发散出 '+planned.length+' 个方向，已铺在右侧。');
-      const first=planned[0]&&doc.assets[planned[0].id];
-      if(first)reveal(first);
+      say('发散出 '+planned.length+' 个方向，已自动聚焦到新方案。');
+      const createdAssets=planned.map(item=>doc.assets[item.id]).filter(Boolean);
+      if(createdAssets[0]){
+        activeGroupId=rootSourceIdOf(asset.id);
+        pickAsset(createdAssets[0].id,false,false);
+        focusNodes(createdAssets,{minZoom:0.68,maxZoom:1.0});
+      }
     }catch(error){say(error.name==='AbortError'?'已停止发散。':error.message,true);}
     finally{exploring=false;}
   }
@@ -807,15 +1003,22 @@
     const img=new Image();img.className='wb-inspector-thumb';img.alt='';thumbnail(asset,img);
     const job=doc.jobs[asset.jobId];
     const adopt=button(asset.adopted?'★ 已采用 · 点击取消':'☆ 标记为采用',()=>toggleAdopt(asset.id),asset.adopted?'wb-adopt':'');adopt.id='toggleAdopt';
-    body.append(img,field('图像名称',title),adopt,
-      el('p',job?names[job.kind]+' · 来自 '+job.sourceName:asset.width+' × '+asset.height+' · '+asset.layers.length+' 个图层','wb-panel-copy'),
-      asset.draft?link('编辑部件与对照版本',shapeLink(asset.id),'wb-button wb-primary'):button('拆成部件',()=>addDraft(asset),'wb-primary'),
-      link('进入图像编辑器',studioLink(asset.id),'wb-button'));
-    if(asset.draft){
-      const lockedTotal=window.WuyingDesignModel?.lockedCount
-        ? window.WuyingDesignModel.lockedCount(asset)
-        : asset.draft.parts.filter(part=>part.locked).length;
-      body.append(el('p',asset.draft.parts.length+' 个部件 · '+lockedTotal+' 个已锁定','wb-panel-copy'));
+    const count=asset.draft?.parts?.length||0;
+    const locked=asset.draft?(window.WuyingDesignModel?.lockedCount?.(asset)??asset.draft.parts.filter(part=>part.locked).length):0;
+    const hasInk=!!explore.frameOf(asset.layers||[]);
+    const sketch=studioLink(asset.id)+'&stage=explore';
+    const render=studioLink(asset.id)+'&stage=render';
+    const summary=count?count+' 个部件 · '+locked+' 个已锁定':job?names[job.kind]+' · 来自 '+job.sourceName:asset.width+' × '+asset.height+' · '+asset.layers.length+' 个图层';
+    const editable=count || asset.layers.some(l=>l.visible!==false&&(l.blobId||l.strokes?.length));
+    const modes=el('div',undefined,'wy-edit-links');
+    modes.append(link('草图探索',sketch,'wb-button wb-primary'));
+    if(asset.draft||editable)modes.append(link('造型推敲',asset.draft?shapeLink(asset.id):studioLink(asset.id)+'&stage=refine'));
+    if(editable)modes.append(link('产品呈现',render));
+    body.append(img,field('方案名称',title),el('p',summary,'wb-panel-copy'),el('strong','单方案编辑','wb-section'),modes,adopt);
+    if(job&&!asset.draft)body.append(button('导出 PNG',()=>download(asset)));
+    const rootOriginId=rootSourceIdOf(asset.id);
+    if(rootOriginId&&rootOriginId!==asset.id&&doc.assets[rootOriginId]){
+      body.append(button('← 一步返回来源草图（'+doc.assets[rootOriginId].name+'）',()=>jumpToSourceSketch(asset.id),'wb-source-jump'));
     }
     if(job?.inputBlobId)body.append(button('与生成时的源图对照',()=>compare(asset)));
     if(asset.variant){
@@ -823,8 +1026,8 @@
       body.append(el('p','来自「'+(asset.variant.mode==='fission'?'造型裂变':'造型发散')+'」· '+
         (asset.variant.mode==='fission'?'变换更接近草图、可继续编辑':'新方向概念图')+
         (origin?' · 源图 '+origin.name:''),'wb-panel-copy'));
-      if(origin)body.append(button('回到源草图继续探索',()=>pickAsset(origin.id,false,true)));
-    }else{
+      if(origin&&origin.id!==rootOriginId)body.append(button('回到源草图继续探索',()=>pickAsset(origin.id,false,true)));
+    }else if(hasInk){
       body.append(exploreBlock(asset));
     }
     if(asset.external){
@@ -833,7 +1036,11 @@
       body.append(el('p','来自 '+name+origin,'wb-panel-copy'));
     }
     const group=el('div',undefined,'wb-action-grid');
-    operations(group,asset.id);group.append(button('导出 PNG',()=>download(asset)));body.append(group);
+    operations(group,asset.id);
+    const more=el('details',undefined,'wb-extra');
+    more.append(el('summary','更多图像工具'),group);
+    if(!job||asset.draft)body.append(button('导出 PNG',()=>download(asset)));
+    body.append(more);
   }
   async function editBlock(id,patch,redraw=true){
     try{
@@ -1041,18 +1248,24 @@
     if(summary.cloud&&!confirm('将提交：'+summary.text+'\n确认生成？'))return;
     const controller=new AbortController();busy={id,controller};
     drawGraph();if(activeBlock===id)drawInspector();
+    const beforeIds=new Set(Object.keys(doc.assets));
     try{
       const request=flow.blockRequest({...block,inputs:inputsOf(block)});
       await flow.run(store,{...flow.modelPrefs(),...request},{signal:controller.signal,onStatus:(message,event)=>{
         say(message);
         if(event?.output)refresh(false).then(()=>{if(activeBlock===id&&$('blockJobs'))renderJobs(id,$('blockJobs'));}).catch(()=>{});
       }});
-      say('生成完成。结果已放在节点右侧。');
+      say('生成完成，已自动聚焦到新增方案。');
     }catch(error){say(controller.signal.aborted?'已停止生成。':error.message,!controller.signal.aborted);}
     finally{
       busy=null;
       await refresh().catch(error=>say(error.message,true));
-      if(activeBlock===id&&Object.keys(doc.assets).length<=5)fit();
+      const newest=Object.values(doc.assets).filter(item=>!beforeIds.has(item.id)).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
+      if(newest.length){
+        activeGroupId=rootSourceIdOf(newest[0].id);
+        pickAsset(newest[0].id,false,false);
+        focusNodes(newest,{minZoom:0.72,maxZoom:1.0});
+      }else if(activeBlock===id&&Object.keys(doc.assets).length<=5)fit();
     }
   }
   function drawInspector(){
@@ -1096,7 +1309,7 @@
       modelStatus.textContent='正在读取接口…';modelStatus.dataset.error='false';test.disabled=true;syncProvider();
       try{
         profiles=await platformApi.fillSelect(imageApi,imageApi.value||flow.modelPrefs().apiProfileId,{signal:controller.signal});
-        modelStatus.textContent=imageApi.value?'请选择要用的图片接口。':'在后台管理添加并保存支持图片编辑的接口。';
+        modelStatus.textContent=imageApi.value?'请选择要用的图片接口。':'在设置添加并保存支持图片编辑的接口。';
       }catch(error){
         if(!controller.signal.aborted){imageApi.replaceChildren();modelStatus.textContent=error.message;modelStatus.dataset.error='true';}
       }finally{
@@ -1111,7 +1324,7 @@
       if(endpoint.value.trim()!==address)return;
       checkpoint.replaceChildren(...checkpoints.map(value=>new Option(value,value)));
       controlnet.replaceChildren(new Option('无',''),...controlnets.map(value=>new Option(value,value)));
-      checkpoint.value=checkpoints.includes(p.checkpoint)?p.checkpoint:checkpoints.find(value=>/cyberrealistic/i.test(value))||checkpoints[0]||'';
+      checkpoint.value=flow.preferredCheckpoint(checkpoints,p.checkpoint,address);
       controlnet.value=p.controlnet&&controlnets.includes(p.controlnet)?p.controlnet:controlnets.find(value=>/scribble|lineart|canny/i.test(value))||'';
       modelReadAddress=address;modelStatus.textContent=checkpoints.length?'已连接。请选择并保存。':'服务已连接，未找到基础模型。';
     }catch(error){if(!controller.signal.aborted){modelStatus.textContent=error.message;modelStatus.dataset.error='true';}}
@@ -1132,19 +1345,28 @@
   };
 
   async function initialize(){
-    applyCamera();await refresh();fit();
+    applyCamera();await refresh();fit();WuyingNav.ready();
     if(doc.reviewDocument){
       const link=document.createElement('a');link.className='wb-button';link.textContent='查看处理流程';
-      link.href='workbench.html'+query+'&process=1';$('studioMode').before(link);
+      link.href='workbench.html'+query+'&process=1';$('viewMenu').append(link);
     }
-    const id=new URLSearchParams(location.search).get('asset');
-    if(doc.assets[id])pickAsset(id,false,true);
+    let id=new URLSearchParams(location.search).get('asset');
+    if(!id)try{id=sessionStorage.getItem('wy-focus:'+query);}catch{}
+    if(doc.assets[id]){
+      activeGroupId=rootSourceIdOf(id);
+      pickAsset(id,false);
+      focusNodes([doc.assets[id]],{minZoom:0.85,maxZoom:1.05});
+    }else if(camera.zoom<0.62){
+      const groups=sourceGroups();
+      const latest=groups.sort((a,b)=>b.updatedAt-a.updatedAt)[0];
+      if(latest) focusGroup(latest.rootId);
+    }
   }
   initialize().catch(error=>say(error.message,true));
   window.addEventListener('pageshow',event=>{if(event.persisted)refresh().catch(error=>say(error.message,true));});
   window.addEventListener('storage',event=>{if(event.key==='wuying-workspace-model-v1')drawInspector();});
   window.addEventListener('pagehide',event=>{
-    busy?.controller.abort();modelRequest?.abort();videoRun?.abort();
+    busy?.controller.abort();modelRequest?.abort();
     if(!event.persisted)for(const {promise} of thumbs.values())promise.then(url=>{if(url)URL.revokeObjectURL(url);});
   });
 })();

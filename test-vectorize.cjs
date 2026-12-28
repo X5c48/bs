@@ -133,6 +133,25 @@ test('detectFromImage：带明暗的三维渲染图自动提取产品主体外�
   assert.ok(detected.parts[0].bounds.width>=85,'主轮廓宽度应覆盖整个车身');
 });
 
+test('detectFromImage：透明底保留深色与近白渲染部件',()=>{
+  const width=240,height=200;
+  const rgba=new Uint8ClampedArray(width*height*4);
+  for(let y=50;y<=154;y++){
+    for(let x=36;x<=203;x++){
+      const shade=Math.round((x<120?47:245)+(y-50)*(x<120?.3:.07));
+      rgba.set([shade,Math.min(255,shade+3),Math.min(255,shade+8),255],(y*width+x)*4);
+    }
+  }
+  const result=vectorize.detectFromImage(rgba,width,height,{minArea:48,minPixels:12,maxParts:10});
+  assert.equal(result.mode,'render');
+  const parts=[...result.parts].sort((a,b)=>a.bounds.x-b.bounds.x);
+  assert.equal(parts.length,2);
+  for(const [i,part] of parts.entries()){
+    assert.ok(Math.abs(part.bounds.x-(36+i*84))<=3,JSON.stringify(part.bounds));
+    assert.ok(part.bounds.width>=80&&part.bounds.height>=100,JSON.stringify(part.bounds));
+  }
+});
+
 test('detectFromImage：无黑线勾边的多材质三维渲染台灯（灯罩+支架+底座紧贴），按轮廓线精准拆分为 3 个独立部件',()=>{
   const w=200,h=160,rgba=new Uint8ClampedArray(w*h*4);
   // 浅灰影棚背景
@@ -526,6 +545,16 @@ test('detectFromImage：e2e-vectorize 同款 1024×768 台灯空心线稿稳定�
   assert.ok(det.parts.some(p=>p.bounds.width>200&&p.bounds.height<90),'应包含底座');
 });
 
+const scalePartFixture=require('./tools/scale-part-fixture.cjs');
+function detectScaledRender(rgba,w,h,factor,granularity='fine'){
+  const scaled=scalePartFixture({rgba,w,h},factor);
+  const area=scaled.w*scaled.h;
+  return vectorize.detectFromImage(scaled.rgba,scaled.w,scaled.h,{
+    minPixels:Math.round(area/9000),minArea:area*(granularity==='fine'?.00055:.00065),
+    maxParts:granularity==='fine'?22:16,granularity
+  });
+}
+
 test('detectFromImage：影棚渐变背景下的亮银金属3D明暗台灯不被吃穿或碎切，且剔除背景孤立游离细条',()=>{
   const w=420,h=320,rgba=new Uint8ClampedArray(w*h*4);
   // 模拟真实影棚渐变背景（左上 [224,223,219] -> 右下 [242,242,240]）
@@ -591,21 +620,60 @@ test('detectFromImage：影棚渐变背景下的亮银金属3D明暗台灯不被
   // 4) 画布右侧远处游离的孤立细横线伪影（应被过滤，绝不能拆成产品部件）
   for(let y=160;y<=164;y++) for(let x=345;x<=405;x++) setPx(x,y,36,36,38);
 
-  const det=vectorize.detectFromImage(rgba,w,h,{
+  const detectLamp=granularity=>vectorize.detectFromImage(rgba,w,h,{
     minPixels:Math.round(w*h/9000),
-    minArea:w*h*0.00065,
-    maxParts:22,
-    granularity:'standard'
+    minArea:w*h*(granularity==='fine'?0.00055:0.00065),
+    maxParts:granularity==='fine'?22:16,
+    granularity
   });
-  assert.equal(det.mode,'render');
-  assert.ok(det.parts.every(p=>p.bounds.x<320),'远离主体的背景游离细条应被过滤，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
-  assert.ok(det.parts.length>=4&&det.parts.length<=8,'金属3D明暗台灯应稳定拆出 4~8 个结构件（防碎切），实际 '+det.parts.length);
-  const head=det.parts.find(p=>p.bounds.y<110&&p.bounds.width>=160);
-  const stem=det.parts.find(p=>p.bounds.y>=118&&p.bounds.y<=145&&p.bounds.height>=95&&p.bounds.width<=75);
-  const base=det.parts.find(p=>p.bounds.y>=240&&p.bounds.width>=125);
-  assert.ok(head,'应完整还原金属灯头主壳体，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
-  assert.ok(stem,'立柱正侧面应合并为 1 整块竖向立柱，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
-  assert.ok(base,'亮银六边形底座不应被背景吃穿或碎切，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
+  for(const granularity of ['standard','fine']){
+    const det=detectLamp(granularity);
+    assert.equal(det.mode,'render');
+    assert.ok(det.parts.every(p=>p.bounds.x<320),'远离主体的背景游离细条应被过滤，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
+    assert.equal(det.parts.length,5,'应拆出灯头、立柱、底座、透镜和镜筒各一件');
+    const head=det.parts.find(p=>p.bounds.y<=48&&p.bounds.width>=175&&p.bounds.height>=75);
+    const stem=det.parts.find(p=>p.bounds.y>=118&&p.bounds.y<=145&&p.bounds.height>=115&&p.bounds.x>=171&&p.bounds.x<=173&&p.bounds.width>=41&&p.bounds.width<=44);
+    const base=det.parts.find(p=>p.bounds.y>=240&&p.bounds.width>=125);
+    assert.ok(head,'应完整还原金属灯头主壳体，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
+    assert.ok(stem,'立柱正侧面应合并为 1 整块竖向立柱，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
+    assert.ok(base,'亮银六边形底座不应被背景吃穿或碎切，实际 '+JSON.stringify(det.parts.map(p=>p.bounds)));
+    const lens=det.parts.find(p=>vectorize.pointInPolygon({x:142,y:86},p.points)&&p.layout.depthLayer===1);
+    assert.ok(lens&&Math.abs(lens.bounds.width-39)<2&&Math.abs(lens.bounds.height-54)<2,'暖白椭圆透镜应包括周围的暗色薄边');
+  }
+
+  const standardSmall=detectScaledRender(rgba,w,h,.75,'standard');
+  assert.equal(standardSmall.parts.length,5,'标准粒度下底座交界的混色像素不应拆散立柱');
+  const hasWholeHead=(parts,factor)=>parts.some(p=>p.bounds.y<=48*factor
+    &&p.bounds.width>=175*factor&&p.bounds.height>=75*factor);
+  for(const factor of [.5,.75,1.5,2,3]){
+    const det=detectScaledRender(rgba,w,h,factor);
+    assert.equal(det.mode,'render');
+    assert.ok(hasWholeHead(det.parts,factor),factor+' 倍缩放后反光带不得切碎完整灯头');
+    const stem=det.parts.find(part=>vectorize.pointInPolygon({x:196*factor,y:195*factor},part.points));
+    assert.ok(stem&&Math.abs(stem.bounds.width/factor-43)<4,factor+' 倍缩放后立柱侧倒角应归入正面');
+    if(factor<1) assert.equal(det.parts.length,5);
+  }
+
+  // 单像素暗接缝也要保留两侧部件，避免去噪后被当成普通倒角。
+  for(let y=130;y<=252;y++) setPx(181,y,80,80,80);
+  for(const granularity of ['standard','fine']){
+    const det=detectLamp(granularity);
+    assert.equal(det.parts.length,6,granularity+' 应保留单像素暗接缝隔开的侧件');
+  }
+
+  // 同材质侧件与立柱之间有连续暗槽，必须保留两件。
+  for(let y=130;y<=252;y++) for(let x=179;x<=181;x++) setPx(x,y,40,40,41);
+  for(const granularity of ['standard','fine']){
+    const det=detectLamp(granularity);
+    assert.equal(det.mode,'render');
+    assert.equal(det.parts.length,6,'具有独立暗槽的同色侧件应单独拆分');
+    assert.ok(det.parts.some(p=>p.bounds.x>=171&&p.bounds.x<=173&&p.bounds.width>=7&&p.bounds.width<=12&&p.bounds.height>=115));
+    assert.ok(det.parts.some(p=>p.bounds.x>=180&&p.bounds.x<=183&&p.bounds.width>=30&&p.bounds.width<=35&&p.bounds.height>=115));
+  }
+
+  // 在同一明暗壳体上添加横贯外壳的深色机械接缝，缩放后也不应并回。
+  for(let y=84;y<=86;y++) for(let x=95;x<=285;x++) setPx(x,y,40,40,41);
+  assert.equal(hasWholeHead(detectScaledRender(rgba,w,h,.75).parts,.75),false,'缩放后必须保留横贯灯头的暗接缝');
 });
 
 test('detectFromImage：单色哑光米白3D产品（顶/底倒角+暗槽亮白镜头+渐变影棚底）在标准与精细档均无倒角碎条且保住亮色圆镜',()=>{
@@ -671,9 +739,31 @@ test('detectFromImage：单色哑光米白3D产品（顶/底倒角+暗槽亮白�
       minPixels:Math.round(w*h/9000),minArea:w*h*minAreaFactor,maxParts:granularity==='fine'?22:16,granularity
     });
     assert.equal(det.mode,'render',`granularity=${granularity} 应走三维轮廓通道`);
-    assert.ok(det.parts.length>=4&&det.parts.length<=6,`granularity=${granularity} 不应出现倒角碎条过拆，期望 4~6 件，实际 ${det.parts.length}`);
+    assert.equal(det.parts.length,5,granularity);
+    const neckIndex=det.parts.findIndex(part=>vectorize.pointInPolygon({x:186,y:192},part.points));
+    const base=det.parts.find(part=>vectorize.pointInPolygon({x:270,y:300},part.points));
+    assert.ok(neckIndex>=0&&base,granularity);
+    const neck=det.parts[neckIndex];
+    assert.ok(Math.abs(neck.bounds.y+neck.bounds.height-279)<=3,'灯臂应延续至可见的横向接缝');
+    assert.ok(neck.bounds.x+neck.bounds.width<=238,'灯头底沿不能延伸到灯臂轮廓内');
+    assert.ok(base.layout.connections.includes(neckIndex),'支架与底座应保持装配连接');
+    for(const pt of [{x:155,y:266},{x:206,y:275}]){
+      assert.ok(vectorize.pointInPolygon(pt,neck.points),granularity);
+      assert.ok(!vectorize.pointInPolygon(pt,base.points),'遮挡处的像素只归入支架');
+    }
+    assert.ok(vectorize.pointInPolygon({x:205,y:283},base.points),'横缝下方仍属于底座');
     const lens=det.parts.find(p=>p.bounds.x>=165&&p.bounds.x<=195&&p.bounds.y>=75&&p.bounds.y<=110&&p.bounds.width<=42);
     assert.ok(lens,`granularity=${granularity} 应完整检出暗凹槽内亮白圆形镜头而不当背景透孔误删`);
+    assert.ok(Math.abs(lens.bounds.width-31)<1.5&&Math.abs(lens.bounds.height-31)<1.5,'镜片外径应包含亮芯外的暗环');
+    assert.equal(lens.layout.depthLayer,2,'镜片保持在凹槽内');
+  }
+  for(const factor of [.5,.75,1.5,2]){
+    const scaled=detectScaledRender(rgba,w,h,factor);
+    assert.equal(scaled.parts.length,5,factor+' 倍的台灯应保留 5 件');
+    const stem=scaled.parts.find(p=>vectorize.pointInPolygon({x:186*factor,y:192*factor},p.points));
+    assert.ok(stem&&Math.abs((stem.bounds.y+stem.bounds.height)/factor-279)<=4,'缩放后支架应落在底座接缝上 '+factor);
+    const lens=scaled.parts.find(p=>p.layout.depthLayer===2);
+    assert.ok(lens&&Math.abs(lens.bounds.width/factor-31)<=2,'缩放后应保留完整镜片 '+factor);
   }
 });
 
@@ -696,6 +786,16 @@ test('detectFromImage：暗镜头筒内的亮白反光镜片双向内嵌补检�
     const det=vectorize.detectFromImage(cRgba,cw,ch,{minPixels:Math.round(cw*ch/9000),minArea:cw*ch*0.00055,maxParts:16,granularity});
     assert.equal(det.mode,'render');
     assert.equal(det.parts.length,6,`granularity=${granularity} 应拆出含暗筒亮白镜片的全部 6 件，实际 ${det.parts.length}`);
+    const lens=det.parts.find(part=>part.layout.depthLayer===2);
+    assert.ok(lens, granularity);
+    let intersection=0,union=0;
+    for(let y=140;y<=196;y++) for(let x=197;x<=253;x++){
+      const expected=Math.hypot(x-225,y-168)<=24;
+      const actual=vectorize.pointInPolygon({x:x+.5,y:y+.5},lens.points);
+      if(expected&&actual) intersection++;
+      if(expected||actual) union++;
+    }
+    assert.ok(intersection/union>=.94, granularity+' 镜片 IoU '+intersection/union);
   }
 
   // 2) 负对照：单一带倒角受光白盒（在 standard 与 fine 下均保持 1 件 render，不得误切倒角或误切回 lineart）
@@ -716,5 +816,276 @@ test('detectFromImage：暗镜头筒内的亮白反光镜片双向内嵌补检�
     const det=vectorize.detectFromImage(bRgba,bw,bh,{minPixels:Math.round(bw*bh/9000),minArea:bw*bh*0.00055,maxParts:22,granularity});
     assert.equal(det.mode,'render',`单一倒角白盒 (${granularity}) 不应被线稿兜底劫持`);
     assert.equal(det.parts.length,1,`单一倒角白盒 (${granularity}) 应严格保持 1 个整体部件，实际 ${det.parts.length}`);
+  }
+});
+
+test('detectFromImage：识别与浅色背景仅相差数个色阶的三个台灯部件', () => {
+  const {rgba, w, h, fill} = makeDrawCanvas(300, 340, [242, 241, 239]);
+  fill([[72, 40], [224, 40], [254, 96], [45, 96]], [235, 234, 232]);
+  fill([[135, 99], [163, 99], [169, 246], [132, 246]], [230, 229, 227]);
+  fill([[103, 249], [195, 249], [230, 284], [71, 284]], [234, 233, 231]);
+
+  for (const granularity of ['coarse', 'standard', 'fine']) {
+    const result = vectorize.detectFromImage(rgba, w, h, {granularity, minArea: 60});
+    assert.equal(result.mode, 'render', granularity);
+    assert.equal(result.parts.length, 3, granularity);
+    const boxes = result.parts.map(part => part.bounds).sort((a, b) => a.y - b.y);
+    const expectedWidths = [209, 37, 159];
+    const expectedTops = [40, 99, 249];
+    for (let i = 0; i < boxes.length; i++) {
+      assert.ok(Math.abs(boxes[i].width - expectedWidths[i]) <= 6, granularity);
+      assert.ok(Math.abs(boxes[i].y - expectedTops[i]) <= 6, granularity);
+    }
+  }
+});
+
+test('detectFromImage：低对比度补检排除均匀背景、细线框和柔和投影', () => {
+  const bg = [242, 241, 239];
+  const empty = makeDrawCanvas(256, 192, bg);
+  const outline = makeDrawCanvas(256, 192, bg);
+  outline.poly([[64, 40], [190, 40], [190, 115], [64, 115]], 4, [234, 233, 231]);
+  const shadow = makeDrawCanvas(256, 192, bg);
+  for (let y = 0; y < shadow.h; y++) {
+    for (let x = 0; x < shadow.w; x++) {
+      const falloff = Math.max(0, 1 - ((x - 128) / 82) ** 2 - ((y - 116) / 47) ** 2);
+      const value = Math.round(10 * falloff);
+      const p = (y * shadow.w + x) * 4;
+      shadow.rgba[p] -= value;
+      shadow.rgba[p + 1] -= value;
+      shadow.rgba[p + 2] -= value;
+    }
+  }
+  for (const {rgba, w, h} of [empty, outline, shadow]) {
+    assert.equal(vectorize.detectFromImage(rgba, w, h, {minArea: 60}).parts.length, 0);
+  }
+});
+
+test('detectFromImage：金属外壳的轮廓反光并回主体，保留封闭的网罩和旋钮', () => {
+  const w = 384, h = 288;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const roundedBox = (x, y, cx, cy, hw, hh, radius) => {
+    const dx = Math.abs(x - cx) - hw + radius;
+    const dy = Math.abs(y - cy) - hh + radius;
+    return Math.hypot(Math.max(0, dx), Math.max(0, dy)) + Math.min(0, Math.max(dx, dy)) - radius;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const boundary = roundedBox(x, y, 191, 143, 151, 100, 27);
+      let value = 216 + (x / w) * 5 - (y / h) * 14;
+      if (boundary <= 0) {
+        value = 187 - (x - 40) * .32 - (y - 44) * .3 + Math.max(0, 1 + boundary / 12) * 10;
+        const reflection = ((x - 329) / 29) ** 2 + ((y - 59) / 18) ** 2;
+        if (reflection <= 1) value += 38 * (1 - reflection * .35);
+        if (roundedBox(x, y, 163, 121, 108, 46, 16) <= 0) value = 40 + (y - 83) * .27;
+        const knobRadius = Math.hypot(x - 224, y - 199);
+        if (knobRadius <= 12) value = knobRadius > 10 ? 42 : 160 + (x - 222) * 3 - (y - 199) * 2;
+        if (boundary >= -1.4) value = Math.min(value, 72);
+      }
+      const p = (y * w + x) * 4;
+      rgba[p] = rgba[p + 1] = rgba[p + 2] = value;
+      rgba[p + 3] = 255;
+    }
+  }
+  const detected = vectorize.detectFromImage(rgba, w, h, {
+    granularity: 'fine', maxParts: 22, minArea: w * h * .00055, minPixels: Math.round(w * h / 9000)
+  });
+  assert.equal(detected.mode, 'render');
+  assert.equal(detected.parts.length, 3);
+  const [housing, grille, knob] = detected.parts;
+  assert.ok(vectorize.pointInPolygon({x: 329, y: 59}, housing.points), '倒角反光归入外壳轮廓');
+  assert.ok(vectorize.pointInPolygon({x: 163, y: 121}, grille.points), '网罩仍是独立部件');
+  assert.ok(vectorize.pointInPolygon({x: 224, y: 199}, knob.points), '小旋钮仍是独立部件');
+});
+
+test('detectFromImage：按原图校准带薄边的圆形及斜置椭圆内嵌件，避免将噪声当成外圈或把菱形改成圆形',()=>{
+  for(const {rx,ry,angle=0,rim=0,noise=0,diamond=false} of [
+    {rx:12,ry:12,rim:2},
+    {rx:18,ry:23,rim:2.3,angle:.48,noise:2},
+    {rx:12,ry:12,noise:10},
+    {rx:9,ry:9,noise:7},
+    {rx:16,ry:16,diamond:true}
+  ]){
+    const {w,h,rgba}=makeDrawCanvas(360,280,[247,246,245]);
+    const expected=new Uint8Array(w*h);
+    for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+      const dx=x-184,dy=y-138;
+      const u=(dx*Math.cos(angle)+dy*Math.sin(angle))/rx;
+      const v=(dy*Math.cos(angle)-dx*Math.sin(angle))/ry;
+      const r=diamond?Math.abs(u)+Math.abs(v):Math.hypot(u,v);
+      let value=247;
+      if(x>=w*.12&&x<=w*.88&&y>=h*.22&&y<=h*.81) value=194-dx*.07+dy*.08;
+      if(Math.abs(dx)<=w*.18&&Math.abs(dy)<=h*.22){
+        value=(Math.abs(dx)>w*.17||Math.abs(dy)>h*.205)?71:147+.18*dx-.23*dy;
+      }
+      if(r<=1){
+        expected[y*w+x]=1;
+        value=r<=1-rim/rx?238-r*5:121;
+      }
+      value+=noise*Math.sin(x*1.764+y*71.76+x*y);
+      const p=(y*w+x)*4;
+      rgba[p]=value; rgba[p+1]=value-1; rgba[p+2]=value-2;
+    }
+    const det=vectorize.detectFromImage(rgba,w,h,{granularity:'standard',minArea:66,minPixels:11,maxParts:16});
+    assert.equal(det.parts.length,3);
+    const inset=det.parts.find(p=>p.layout.depthLayer===2);
+    assert.ok(inset);
+    let intersection=0,union=0;
+    for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+      const actual=vectorize.pointInPolygon({x:x+.5,y:y+.5},inset.points);
+      if(expected[y*w+x]||actual) union++;
+      if(expected[y*w+x]&&actual) intersection++;
+    }
+    if(diamond){
+      // 斜边经过像素中心，按四个尖角和四条斜边外的点验证，防止误圆化。
+      for(const sx of [-1,1]) for(const sy of [-1,1]){
+        const contains=(dx,dy)=>vectorize.pointInPolygon({x:184.5+sx*dx,y:138.5+sy*dy},inset.points);
+        assert.ok(contains(14,0)&&contains(0,14)&&!contains(9,9));
+      }
+    }else assert.ok(intersection/union>=.95,JSON.stringify({rx,ry,rim,noise,iou:intersection/union}));
+  }
+});
+
+test('detectFromImage：横贯底座的明暗分界不会把上方支架拉进底座',()=>{
+  const {w,h,rgba,fill}=makeDrawCanvas(300,260,[236,236,236]);
+  fill([[128,45],[172,45],[172,165],[128,165]],[158,158,158]);
+  fill([[60,165],[240,165],[240,189],[60,189]],[160,160,160]);
+  fill([[60,189],[240,189],[240,223],[60,223]],[147,147,147]);
+  for(const granularity of ['standard','fine']){
+    const det=vectorize.detectFromImage(rgba,w,h,{granularity,minArea:50});
+    assert.equal(det.parts.length,2,granularity);
+    const stem=det.parts.find(p=>vectorize.pointInPolygon({x:150,y:80},p.points));
+    assert.ok(stem&&Math.abs(stem.bounds.y+stem.bounds.height-165)<=2,granularity);
+  }
+});
+
+function makeGroundShadowScene({mirror=false, shadow=true, feet=false, transparent=false}={}) {
+  const w=400, h=300, rgba=new Uint8ClampedArray(w*h*4);
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    const sx=mirror?w-1-x:x;
+    const i=(y*w+x)*4;
+    const drop=shadow?130*Math.exp(-(((sx-296)/67)**2+((y-232)/16)**2)):0;
+    let r=219-drop,g=208-drop,b=201-drop,a=transparent?0:255;
+    if(sx>=55&&sx<=310&&y>=57&&y<=232){
+      r=g=b=166-(sx-55)*.26-(y-57)*.21;
+      a=255;
+      if(sx>=78&&sx<=269&&y>=85&&y<=160) r=g=b=44+.1*(y-85);
+      if(Math.hypot(sx-187,y-198)<=14) r=g=b=202;
+    }
+    if(feet&&((sx>=79&&sx<=118)||(sx>=245&&sx<=284))&&y>=233&&y<=239){
+      r=g=b=35;
+      a=255;
+    }
+    rgba[i]=r; rgba[i+1]=g; rgba[i+2]=b; rgba[i+3]=a;
+  }
+  return {w,h,rgba};
+}
+
+test('detectFromImage：向左右延伸的渐变地影不拆件，也不拉长金属外壳',()=>{
+  for(const mirror of [false,true]){
+    const {w,h,rgba}=makeGroundShadowScene({mirror});
+    for(const granularity of ['coarse','standard','fine']){
+      const det=vectorize.detectFromImage(rgba,w,h,{granularity,minArea:66,maxParts:22,minPixels:13});
+      assert.equal(det.parts.length,3,granularity);
+      const box=det.parts[0].bounds;
+      assert.ok(Math.abs(box.x-(mirror?89:55))<=2&&Math.abs(box.width-256)<=2,JSON.stringify(box));
+      assert.ok(Math.abs(box.y+box.height-233)<=2,JSON.stringify(box));
+      assert.ok(vectorize.pointInPolygon({x:mirror?212:187,y:198},det.parts[2].points),'保留亮色旋钮');
+    }
+  }
+});
+
+test('detectFromImage：不透明底、透明底及渐变投影中的薄黑色脚垫保留实体轮廓',()=>{
+  for(const options of [{shadow:false},{shadow:false,transparent:true},{shadow:true}]){
+    const {w,h,rgba}=makeGroundShadowScene({...options,feet:true});
+    const det=vectorize.detectFromImage(rgba,w,h,{granularity:'fine',minArea:66,maxParts:22,minPixels:13});
+    for(const x of [95,260]){
+      assert.ok(det.parts.some(p=>vectorize.pointInPolygon({x,y:236},p.points)),JSON.stringify({options,x}));
+    }
+    assert.ok(!det.parts.some(p=>vectorize.pointInPolygon({x:316,y:230},p.points)));
+  }
+});
+
+test('detectFromImage：受光球体的矢量轮廓贴合原图像素边界',()=>{
+  const {w,h,rgba}=makeDrawCanvas(240,240,[244,244,246]);
+  const inside=(x,y)=>(x-120)**2+(y-120)**2<=75**2;
+  for(let y=45;y<=195;y++) for(let x=45;x<=195;x++){
+    if(!inside(x,y)) continue;
+    const dx=(x-120)/75,dy=(y-120)/75;
+    const v=95+135*Math.max(0,-.45*dx-.55*dy+.7*Math.sqrt(Math.max(0,1-dx*dx-dy*dy)));
+    const i=(y*w+x)*4;
+    rgba[i]=v; rgba[i+1]=v*.92; rgba[i+2]=v*.86;
+  }
+  const det=vectorize.detectFromImage(rgba,w,h,{granularity:'fine',minArea:50});
+  assert.equal(det.parts.length,1);
+  let union=0,intersection=0;
+  for(let y=0;y<h;y++) for(let x=0;x<w;x++){
+    const expected=inside(x,y),actual=vectorize.pointInPolygon({x:x+.5,y:y+.5},det.parts[0].points);
+    if(expected||actual) union++;
+    if(expected&&actual) intersection++;
+  }
+  assert.ok(intersection/union>=.99,'球体轮廓 IoU '+intersection/union);
+  for(const factor of [.35,.5,.75,1.5,2,3]){
+    const scaled=detectScaledRender(rgba,w,h,factor);
+    assert.equal(scaled.parts.length,1,factor+' 倍缩放后的球体暗面不应单独成件');
+  }
+  // 同一受光曲面加上真实的高对比内嵌件，检查其边界仍能检出。
+  for(let y=85;y<=115;y++) for(let x=85;x<=115;x++){
+    if(Math.hypot(x-100,y-100)>15) continue;
+    const p=(y*w+x)*4;
+    rgba[p]=rgba[p+1]=rgba[p+2]=28;
+  }
+  const withButton=detectScaledRender(rgba,w,h,1.5);
+  assert.ok(withButton.parts.some(p=>p.layout.depthLayer===1&&Math.abs(p.bounds.width-45)<4));
+});
+
+test('detectFromImage：浓接地影的边缘收回且保留暖色实体脚垫', () => {
+  const w = 400, h = 300;
+  for (const warmFoot of [false, true]) {
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    const classification = (x, y) => {
+      const dx = Math.abs(x - 182) - 116;
+      const dy = Math.abs(y - 137) - 70;
+      const shell = Math.hypot(Math.max(0, dx), Math.max(0, dy)) + Math.min(0, Math.max(dx, dy)) <= 16;
+      if (shell) return 'shell';
+      const horizontalFoot = (x >= 86 && x <= 124) || (x >= 245 && x <= 283);
+      if (horizontalFoot && y >= 222 && y <= 234) return 'foot';
+      return 'ground';
+    };
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const drop = 105 * Math.exp(-(((x - 215) / 129) ** 2 + ((y - 228) / 5) ** 2));
+        const warmth = 1 - drop / 300;
+        let r = 216 - drop, g = r - 12 * warmth, b = r - 19 * warmth;
+        const material = classification(x, y);
+        if (material === 'shell') {
+          r = g = b = 180 - .31 * (x - 50) - .26 * (y - 51);
+          if (x >= 78 && x <= 269 && y >= 85 && y <= 160) r = g = b = 44 + .1 * (y - 85);
+          if (Math.hypot(x - 187, y - 198) <= 14) r = g = b = 202;
+        }
+        if (material === 'foot') {
+          [r, g, b] = warmFoot ? [43, 33.65, 26] : [26, 26, 26];
+        }
+        const i = (y * w + x) * 4;
+        rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255;
+      }
+    }
+    const detection = vectorize.detectFromImage(rgba, w, h, {
+      granularity: 'fine', maxParts: 22, minArea: 66, minPixels: 13
+    });
+    assert.equal(detection.mode, 'render');
+    const covered = (x, y) => detection.parts.some(part => vectorize.pointInPolygon({x, y}, part.points));
+    let shadowPixels = 0, retainedFootPixels = 0, footPixels = 0;
+    for (let y = 210; y < 260; y++) {
+      for (let x = 42; x < 350; x++) {
+        const material = classification(x, y);
+        if (material === 'foot') footPixels++;
+        if (!covered(x, y)) continue;
+        if (material === 'ground') shadowPixels++;
+        if (material === 'foot') retainedFootPixels++;
+      }
+    }
+    assert.ok(shadowPixels <= 250, '误纳阴影像素：' + shadowPixels);
+    assert.ok(retainedFootPixels >= footPixels * .94, '保留脚垫像素：' + retainedFootPixels + '/' + footPixels);
+    for (const x of [105, 265]) assert.ok(covered(x, 230), '保留两只脚垫的中心');
   }
 });

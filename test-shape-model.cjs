@@ -453,6 +453,50 @@ test('mergeParts：重叠/相邻部件合并为单轮廓，分离部件走凸包
   assert.throws(()=>parts.mergeParts([a],['a'],'m',sz),/至少选中 2 个/);
 });
 
+test('tracePart(preSimplified) 保留大画布上小型闭环的最后一个独立节点',()=>{
+  const size={width:4096,height:4096};
+  const ring=Array.from({length:16},(_,i)=>{
+    const t=i*Math.PI/8;
+    return {x:120+10*Math.cos(t),y:100+10*Math.sin(t)};
+  });
+  for(const stroke of [ring,[...ring,ring[0]]]){
+    const traced=parts.tracePart('lens','镜片',stroke,size,{preSimplified:true});
+    const outline=parts.polygon(traced);
+    assert.equal(outline.length,ring.length);
+    assert.ok(outline.every((p,i)=>Math.hypot(p.x-ring[i].x,p.y-ring[i].y)<.01));
+  }
+});
+
+test('自动规整保护整个轮廓，手动圆化仍可应用',()=>{
+  const size={width:512,height:512};
+  const diamond=parts.tracePart('diamond','菱形饰件',[
+    {x:108,y:96},{x:96,y:108},{x:84,y:96},{x:96,y:84}
+  ],size,{preSimplified:true});
+  assert.equal(parts.regularize(diamond,size,{preserveOutline:true}).ok,false);
+  const manual=parts.regularize(diamond,size,{target:'circle'});
+  assert.ok(manual.ok&&manual.target==='circle');
+
+  const ring=Array.from({length:32},(_,i)=>{
+    const t=i*Math.PI/16;
+    return {x:120+24*Math.cos(t),y:100+24*Math.sin(t)};
+  });
+  const circle=parts.tracePart('circle','圆形镜片',ring,size,{preSimplified:true});
+  const automatic=parts.regularize(circle,size,{preserveOutline:true});
+  assert.ok(automatic.ok&&automatic.target==='circle');
+});
+
+test('自动规整保留圆角盒已有的较小倒角',()=>{
+  const size={width:360,height:280};
+  const corners=[[91,81,Math.PI],[269,81,-Math.PI/2],[269,199,0],[91,199,Math.PI/2]];
+  const ring=corners.flatMap(([x,y,angle])=>Array.from({length:4},(_,i)=>{
+    const t=angle+i*Math.PI/6;
+    return {x:x+16*Math.cos(t),y:y+16*Math.sin(t)};
+  }));
+  const box=parts.tracePart('box','小倒角盒',ring,size,{preSimplified:true});
+  assert.equal(parts.regularize(box,size).target,'rounded');
+  assert.equal(parts.regularize(box,size,{preserveOutline:true}).ok,false);
+});
+
 test('tracePart(preSimplified) 跳过二次简化保留共边精度，harmonizeStructure 限制极薄装饰条 3D 深度',()=>{
   const sz={width:1024,height:768};
   // 8 顶点圆角轮廓：preSimplified=true 应完整保留全部 8 个预简化节点，避免二次开放折线简化破坏共边

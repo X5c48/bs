@@ -8,7 +8,7 @@
 // 用法：
 //   node tools/run-rendered-lock-benchmark.cjs
 //   node tools/run-rendered-lock-benchmark.cjs --endpoint http://127.0.0.1:8188 --runs 1 --size 512
-//   node tools/run-rendered-lock-benchmark.cjs --out "d:/毕设/01_项目规划与文档/物映_真实出图一致性评测留档_2026-12-10"
+//   node tools/run-rendered-lock-benchmark.cjs --out "d:/毕设/06_物映测试与数据/02_端到端测试/2026-12-10_真实出图一致性评测留档"
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -27,7 +27,7 @@ function parseArgs(argv) {
     endpoint: process.env.COMFY_URL || 'http://127.0.0.1:8188',
     size: 512,
     runs: 1,
-    outDir: path.resolve(ROOT, '..', '01_项目规划与文档', '物映_真实出图一致性评测留档_2026-12-10'),
+    outDir: path.resolve(ROOT, '..', '06_物映测试与数据', '02_端到端测试', '2026-12-10_真实出图一致性评测留档'),
     views: 'front,mv30,mv330',
     checkpoint: '',
     controlnet: ''

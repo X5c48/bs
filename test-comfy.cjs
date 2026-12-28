@@ -764,3 +764,138 @@ test('Qwen-Image-2.1 双图参考：产品原图接 image_1，角度球三维结
   assert.deepEqual(graph['5'].inputs['images.image_2'], ['15', 0]);
   assert.equal(graph['9'].inputs.sigmas.split(',').length, 17);
 });
+
+test('Qwen fitted product uses one aligned reference for conditioning and low-noise sampling',()=>{
+  const {qwenWorkflow}=require('./dist/comfy.js');
+  const opts={reference:'camera.png',fittedSize:{width:1024,height:757}};
+  const g=qwenWorkflow(opts);
+  assert.equal(g[16].inputs.height,768);
+  const large=qwenWorkflow({...opts,fittedSize:{width:4096,height:4096}});
+  assert.equal(large[16].inputs.width,1024);
+  assert.equal(g[16].inputs.crop,'disabled');
+  assert.equal(g[5].inputs.resolution,0);
+  assert.deepEqual(g[5].inputs['images.image_1'],g[17].inputs.pixels);
+  assert.deepEqual(g[10].inputs.latent_image,['17',0]);
+  assert.equal(g[17].class_type,'VAEEncode');
+  const sigmas=g[9].inputs.sigmas.split(',').map(Number);
+  assert.ok(sigmas[0]<.4&&sigmas.at(-1)===0&&sigmas.every((n,i)=>!i||n<sigmas[i-1]));
+  for(const change of [{live:true},{reference:null},{reference2:'other.png'},{fittedSize:undefined}]){
+    const other=qwenWorkflow({...opts,...change});
+    assert.deepEqual(other[10].inputs.latent_image,['5',2]);
+    assert.equal(other[17],undefined);
+  }
+});
+
+test('Hunyuan3D workflow pads to square with lanczos and preserves aspect ratio with BiRefNet',()=>{
+  const {hunyuan3dWorkflow}=require('./dist/comfy.js');
+  const bare=hunyuan3dWorkflow({checkpoint:'hunyuan3d-dit-v2_fp16.safetensors',image:'prod.png'});
+  assert.equal(bare['24'].class_type,'ResizeAndPadImage');
+  assert.equal(bare['24'].inputs.target_width,1024);
+  assert.equal(bare['24'].inputs.target_height,1024);
+  assert.equal(bare['24'].inputs.padding_color,'white');
+  assert.equal(bare['24'].inputs.interpolation,'lanczos');
+  assert.equal(bare['3'].inputs.crop,'none');
+  assert.deepEqual(bare['3'].inputs.image,['24',0]);
+  const clean=hunyuan3dWorkflow({checkpoint:'hunyuan3d-dit-v2_fp16.safetensors',image:'prod.png',bgModel:'birefnet.safetensors'});
+  assert.deepEqual(clean['21'].inputs.image,['24',0]);
+  assert.equal(clean['23'].inputs.resize_source,false);
+  assert.deepEqual(clean['23'].inputs.source,['24',0]);
+  assert.deepEqual(clean['3'].inputs.image,['23',0]);
+});
+
+test('FLUX guideReference starts from clean noise latent to avoid grey clay residue on low-saturation products',()=>{
+  const {flux2KleinWorkflow}=require('./dist/comfy.js');
+  const g=flux2KleinWorkflow({checkpoint:'flux-2-klein-4b-fp8.safetensors',prompt:'',reference:'camera.png',guideReference:'clay3d.png',steps:4});
+  assert.equal(g['23'].class_type,'ReferenceLatent');
+  assert.deepEqual(g['12'].inputs.latent_image,['6',0]);
+  assert.equal(g['19'],undefined);
+  const anchored=flux2KleinWorkflow({checkpoint:'flux-2-klein-4b-fp8.safetensors',prompt:'',reference:'grip.png',steps:4,anchorSketch:true,fittedView:true});
+  assert.equal(anchored['19'].class_type,'SplitSigmas');
+  assert.deepEqual(anchored['12'].inputs.latent_image,['16',0]);
+});
+
+test('3D input frames off-centre products without cropping weak edges or changing proportions',()=>{
+  const {foregroundFrame}=require('./dist/comfy.js');
+  const data=new Uint8ClampedArray(200*100*4);
+  assert.equal(foregroundFrame(data,200,100),null);
+  for(let y=0;y<45;y++)for(let x=90;x<180;x++)data[4*(200*y+x)+3]=255;
+  data[4*(200*10+185)+3]=64;
+  const {x,y,side}=foregroundFrame(data,200,100);
+  assert.equal(side,Math.ceil(96/.86));
+  assert.ok(y<0&&y+side>=45&&x<90&&x+side>185);
+  assert.equal(foregroundFrame(data.fill(255),200,100),null);
+});
+
+test('Qwen frontLocalEdit maskReference wires SetLatentNoiseMask without low-sigma override',()=>{
+  const {qwenWorkflow}=require('./dist/comfy.js');
+  const g=qwenWorkflow({
+    checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors',
+    prompt:'keep body, blue handle',
+    reference:'edited.png',
+    maskReference:'mask.png',
+    fittedSize:{width:1024,height:757},
+    steps:16
+  });
+  assert.equal(g['16'].class_type,'ImageScale');
+  assert.equal(g['16'].inputs.crop,'disabled');
+  assert.equal(g['17'].class_type,'VAEEncode');
+  assert.equal(g['18'].class_type,'LoadImage');
+  assert.equal(g['18'].inputs.image,'mask.png');
+  assert.equal(g['19'].class_type,'ImageScale');
+  assert.equal(g['19'].inputs.width,g['16'].inputs.width);
+  assert.equal(g['19'].inputs.height,g['16'].inputs.height);
+  assert.equal(g['19'].inputs.crop,'disabled');
+  assert.equal(g['20'].class_type,'ImageToMask');
+  assert.equal(g['20'].inputs.channel,'red');
+  assert.equal(g['21'].class_type,'SetLatentNoiseMask');
+  assert.deepEqual(g['21'].inputs.samples,['17',0]);
+  assert.deepEqual(g['21'].inputs.mask,['20',0]);
+  assert.deepEqual(g['10'].inputs.latent_image,['21',0]);
+  assert.equal(g['9'].inputs.sigmas.split(',').length,17);
+  assert.equal(Number(g['9'].inputs.sigmas.split(',')[0]),1);
+});
+
+test('renderQwen uploads maskImage and rejects invalid mask blobs',async(t)=>{
+  const {renderQwen}=require('./dist/comfy.js');
+  const validPng=new Blob(['png'],{type:'image/png'});
+  await assert.rejects(renderQwen({
+    endpoint:'http://localhost:8188',
+    checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors',
+    prompt:'a lamp',
+    sourceImage:validPng,
+    maskImage:new Blob(['bad'],{type:'text/plain'})
+  }),/局部编辑蒙版/);
+  let submittedPrompt=null;
+  const uploaded=[];
+  t.mock.method(global,'fetch',async(url,init)=>{
+    const {pathname}=new URL(url);
+    if(pathname==='/upload/image'){
+      const data=await init.body.get('image').text();
+      uploaded.push(data);
+      return Response.json({name:data+'.png',type:'temp'});
+    }
+    if(pathname==='/prompt'){
+      submittedPrompt=JSON.parse(init.body).prompt;
+      return Response.json({prompt_id:'qwen-mask-1'});
+    }
+    if(pathname==='/history/qwen-mask-1'){
+      return Response.json({'qwen-mask-1':{outputs:{11:{images:[{filename:'out.png',type:'temp'}]}},status:{completed:true}}});
+    }
+    if(pathname==='/view') return new Response(resultImage);
+    assert.fail('Unexpected route '+pathname);
+  });
+  await renderQwen({
+    endpoint,
+    checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors',
+    prompt:'a lamp',
+    sourceImage:new Blob(['edited-src'],{type:'image/png'}),
+    maskImage:new Blob(['edit-mask'],{type:'image/png'}),
+    fittedSize:{width:1024,height:768},
+    seed:7,
+    steps:16
+  });
+  assert.deepEqual(uploaded,['edited-src','edit-mask']);
+  assert.equal(submittedPrompt['21'].class_type,'SetLatentNoiseMask');
+  assert.equal(submittedPrompt['18'].inputs.image,'edit-mask.png [temp]');
+  assert.deepEqual(submittedPrompt['10'].inputs.latent_image,['21',0]);
+});

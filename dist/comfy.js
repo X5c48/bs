@@ -34,13 +34,41 @@
   }
   loadProxyPreferred();
 
-  function canUseLocalProxy() {
+  function isLoopbackPage() {
     try {
       if (typeof window === 'undefined' || !window.location) return false;
-      return window.location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(window.location.hostname);
+      return ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
     } catch {
       return false;
     }
+  }
+
+  function canUseLocalProxy() {
+    try {
+      if (typeof window === 'undefined' || !window.location) return false;
+      return window.location.protocol === 'http:' || window.location.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  function isLoopbackTarget(base) {
+    try {
+      const u = new URL(base);
+      return ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  function shouldPreferProxy(base) {
+    if (!canUseLocalProxy()) return false;
+    return proxyPreferred.has(base) || (isLoopbackPage() && isLoopbackTarget(base) && base !== window.location.origin);
+  }
+
+  function mustUseProxy(base) {
+    if (!canUseLocalProxy() || isLoopbackPage()) return false;
+    return isLoopbackTarget(base);
   }
 
   function endpointBase(endpoint) {
@@ -86,7 +114,7 @@
   }
 
   async function request(base, path, signal, options = {}) {
-    const { image = false, empty = false, ...init } = options;
+    const { image = false, binary = false, empty = false, ...init } = options;
     const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     requestSignal.throwIfAborted();
@@ -97,9 +125,18 @@
       || res.status !== 404);
 
     const executeFetch = async () => {
-      if (allowProxy && proxyPreferred.has(base)) {
+      const forceProxy = mustUseProxy(base);
+      if (forceProxy) {
+        const proxied = await fetchViaProxy(base, path, requestSignal, init);
+        return { response: proxied, viaProxy: true };
+      }
+      const preferLocalProxy = shouldPreferProxy(base);
+      if (preferLocalProxy) {
         const proxied = await fetchViaProxy(base, path, requestSignal, init).catch(() => null);
-        if (isProxyHandled(proxied)) return { response: proxied, viaProxy: true };
+        if (isProxyHandled(proxied)) {
+          if (proxied.headers?.get?.('x-comfy-proxy-error') !== '1') rememberProxy(base);
+          return { response: proxied, viaProxy: true };
+        }
         forgetProxy(base);
       }
       try {
@@ -157,6 +194,11 @@
         );
       }
       if (empty) return;
+      if (binary) {
+        const buf = await response.arrayBuffer();
+        if (!buf.byteLength) throw new Error('ComfyUI 返回的二进制文件为空。');
+        return buf;
+      }
       if (image) {
         const blob = await response.blob();
         if (!blob.size || !blob.type.startsWith('image/')) {
@@ -374,7 +416,7 @@
     return { width: align8(fw * latentScale), height: align8(fh * latentScale) };
   }
 
-  function liveWorkflow({input,quality,checkpoint,controlnet,strength,prompt,negative='',inputImage,colorGuide,seed,latentWidth=640,latentHeight=512,finalWidth=1280,finalHeight=1024,tier='balanced',endPercent,controlStrength,denoiseOverride,sketchPreview}) {
+  function liveWorkflow({input,quality,checkpoint,controlnet,strength,prompt,negative='',inputImage,colorGuide,seed,latentWidth=640,latentHeight=512,finalWidth=1280,finalHeight=1024,tier='balanced',endPercent,controlStrength,denoiseOverride,sketchPreview,refinePreview=false}) {
     const node=(class_type,inputs)=>({class_type,inputs});
     const graph={
       1:node('CheckpointLoaderSimple',{ckpt_name:checkpoint})
@@ -439,7 +481,7 @@
       scheduler: fastDistilled ? profile.scheduler : turbo ? 'sgm_uniform' : (cyberRealistic || liveSample || (!turbo && !lcm)) ? 'karras' : 'normal'
     };
     graph[9]=node('KSampler',{...sample,latent_image:['8',0],denoise});
-    if(quality==='final'){
+    if(quality==='final'&&!refinePreview){
       const outW=Number.isFinite(finalWidth)&&finalWidth>=64?Math.max(64,Math.round(finalWidth/8)*8):1280;
       const outH=Number.isFinite(finalHeight)&&finalHeight>=64?Math.max(64,Math.round(finalHeight/8)*8):1024;
       if(cyberRealistic){
@@ -451,7 +493,7 @@
       }
       graph[13]=node('KSampler',{...sample,latent_image:['12',0],steps:turbo?10:lcm?12:24,denoise:cyberRealistic?.34:.32});
     }
-    graph[10]=node('VAEDecode',{samples:[quality==='final'?'13':'9',0],vae:['1',2]});
+    graph[10]=node('VAEDecode',{samples:[quality==='final'&&!refinePreview?'13':'9',0],vae:['1',2]});
     graph[SAVE_NODE_ID]=quality==='final'
       ?node('SaveImage',{images:['10',0],filename_prefix:'Wuying/hd'})
       :node('PreviewImage',{images:['10',0]});
@@ -630,8 +672,9 @@
         return true;
       };
 
-      const startProxy = allowProxy && proxyPreferred.has(base);
-      if (!connect(startProxy, allowProxy && !startProxy)) return null;
+      const forceProxy = mustUseProxy(base);
+      const startProxy = forceProxy || shouldPreferProxy(base);
+      if (!connect(startProxy, !forceProxy && allowProxy && !startProxy)) return null;
       sharedPreviewSockets.set(base, pool);
       entry = pool;
     }
@@ -855,7 +898,7 @@
     out[out.length - 1] = 0;
     return out.map(value => Math.round(value * 1e6) / 1e6).join(', ');
   }
-  function qwenWorkflow({ checkpoint, clip = 'qwen3vl_8b_int8_convrot.safetensors', vae = 'qwen_image_2.1_vae_bf16.safetensors', prompt, negative = '', reference, reference2, seed = 0, resolution = 1024, steps = 8, live = false }) {
+  function qwenWorkflow({ checkpoint, clip = 'qwen3vl_8b_int8_convrot.safetensors', vae = 'qwen_image_2.1_vae_bf16.safetensors', prompt, negative = '', reference, reference2, maskReference, seed = 0, resolution = 1024, steps = 8, live = false, fittedSize }) {
     const node = (class_type, inputs) => ({ class_type, inputs });
     const graph = {
       '1': node('UNETLoader', { unet_name: checkpoint, weight_dtype: 'default' }),
@@ -876,6 +919,30 @@
     if (reference) {
       graph['14'] = node('LoadImage', { image: reference });
       graph['5'].inputs['images.image_1'] = ['14', 0];
+      const hasFittedSize = [fittedSize?.width, fittedSize?.height].every(n => Number.isFinite(n) && n > 0);
+      // The encoder's third output is empty. Start from the same aligned
+      // RGB image used for vision conditioning on fitted product views or front local edits.
+      if (!live && !reference2 && (maskReference || hasFittedSize)) {
+        const refW = hasFittedSize ? fittedSize.width : resolution;
+        const refH = hasFittedSize ? fittedSize.height : resolution;
+        const scale = Math.min(1, resolution / Math.sqrt(refW * refH));
+        const align = n => Math.max(32, Math.min(4096, Math.round(n * scale / 32) * 32));
+        const w = align(refW), h = align(refH);
+        graph['16'] = node('ImageScale', { image: ['14', 0], width: w, height: h, upscale_method: 'lanczos', crop: 'disabled' });
+        graph['5'].inputs.resolution = 0;
+        graph['5'].inputs['images.image_1'] = ['16', 0];
+        graph['17'] = node('VAEEncode', { pixels: ['16', 0], vae: ['4', 0] });
+        if (maskReference) {
+          graph['18'] = node('LoadImage', { image: maskReference });
+          graph['19'] = node('ImageScale', { image: ['18', 0], width: w, height: h, upscale_method: 'bilinear', crop: 'disabled' });
+          graph['20'] = node('ImageToMask', { image: ['19', 0], channel: 'red' });
+          graph['21'] = node('SetLatentNoiseMask', { samples: ['17', 0], mask: ['20', 0] });
+          graph['10'].inputs.latent_image = ['21', 0];
+        } else {
+          graph['10'].inputs.latent_image = ['17', 0];
+          graph['9'].inputs.sigmas = '0.32, 0.24, 0.16, 0.08, 0';
+        }
+      }
     }
     if (reference2) {
       graph['15'] = node('LoadImage', { image: reference2 });
@@ -885,7 +952,7 @@
   }
 
   async function renderQwen(options) {
-    const { endpoint, checkpoint, prompt, negative = '', sourceImage, guideImage, images, slot, signal, onStatus } = options;
+    const { endpoint, checkpoint, prompt, negative = '', sourceImage, guideImage, maskImage, images, slot, signal, onStatus } = options;
     const primaryBlob = sourceImage || images?.image_1 || null;
     const secondaryBlob = guideImage || images?.image_2 || null;
     if (typeof endpoint !== 'string' || !endpoint.trim()) throw new Error('请先连接 ComfyUI。');
@@ -900,6 +967,9 @@
     if (secondaryBlob && !validQwenBlob(secondaryBlob)) {
       throw new Error('第二张结构参考图需要有效的图像数据（PNG/WebP/JPEG）。');
     }
+    if (maskImage && !validQwenBlob(maskImage)) {
+      throw new Error('局部编辑蒙版需要有效的图像数据（PNG/WebP/JPEG）。');
+    }
     const resolution = Number.isInteger(options.resolution) && options.resolution >= 256 && options.resolution <= 4096
       ? options.resolution : 1024;
     const seed = Number.isInteger(options.seed) && options.seed >= 0
@@ -907,13 +977,13 @@
     // 质量档加步是唯一还能挖的画质余量（Turbo 默认 8 步）；实时帧固定 8 步保响应。
     const steps = Number.isInteger(options.steps) && options.steps >= 4 && options.steps <= 24 ? options.steps : 8;
     return runWorkflow({
-      endpoint, inputBlob: primaryBlob, guideBlob: secondaryBlob, slot, signal, onStatus, onProgress: options.onProgress, pollInterval: options.cancelPending ? 300 : 600,
+      endpoint, inputBlob: primaryBlob, guideBlob: secondaryBlob, maskBlob: maskImage || null, slot, signal, onStatus, onProgress: options.onProgress, pollInterval: options.cancelPending ? 300 : 600,
       onPreview: options.onPreview,
       previewMethod: options.previewMethod || 'latent2rgb',
       timeoutMs: options.timeoutMs || (options.cancelPending ? LIVE_TIMEOUT_MS : undefined),
       // 实时通道（Qwen 慢速预览）需要取消挂起任务；默认保持旧行为。
       cancelPending: options.cancelPending === true,
-      build: (reference, reference2) => qwenWorkflow({ checkpoint: checkpoint.trim(), prompt, negative, reference, reference2, seed, resolution, steps, live: options.live === true || options.cancelPending === true })
+      build: (reference, reference2, maskReference) => qwenWorkflow({ checkpoint: checkpoint.trim(), prompt, negative, reference, reference2, maskReference, seed, resolution, steps, fittedSize:options.fittedSize, live: options.live === true || options.cancelPending === true })
     });
   }
 
@@ -929,10 +999,15 @@
     vae = 'flux2-vae.safetensors',
     prompt,
     reference,
+    guideReference,
+    maskReference,
     seed = 0,
     width = 768,
     height = 576,
     steps = 4,
+    anchorSketch = false,
+    grip = false,
+    fittedView = grip,
     live = false
   }) {
     const node = (class_type, inputs) => ({ class_type, inputs });
@@ -958,12 +1033,38 @@
     };
     if (reference) {
       graph['14'] = node('LoadImage', { image: reference });
-      graph['15'] = node('ImageScale', { image: ['14', 0], width: w, height: h, upscale_method: 'lanczos', crop: 'center' });
+      graph['15'] = node('ImageScale', { image: ['14', 0], width: w, height: h, upscale_method: 'lanczos', crop: (maskReference||(fittedView&&anchorSketch&&!guideReference))?'disabled':'center' });
       graph['16'] = node('VAEEncode', { pixels: ['15', 0], vae: ['3', 0] });
       graph['17'] = node('ReferenceLatent', { conditioning: ['4', 0], latent: ['16', 0] });
       graph['18'] = node('ReferenceLatent', { conditioning: ['5', 0], latent: ['16', 0] });
       graph['7'].inputs.positive = ['17', 0];
       graph['7'].inputs.negative = ['18', 0];
+      let guideLatentId = '16';
+      if (guideReference) {
+        graph['20'] = node('LoadImage', { image: guideReference });
+        graph['21'] = node('ImageScale', { image: ['20', 0], width: w, height: h, upscale_method: 'lanczos', crop: 'center' });
+        graph['22'] = node('VAEEncode', { pixels: ['21', 0], vae: ['3', 0] });
+        graph['23'] = node('ReferenceLatent', { conditioning: ['17', 0], latent: ['22', 0] });
+        graph['24'] = node('ReferenceLatent', { conditioning: ['18', 0], latent: ['22', 0] });
+        graph['7'].inputs.positive = ['23', 0];
+        graph['7'].inputs.negative = ['24', 0];
+        guideLatentId = '22';
+      }
+      if (maskReference) {
+        graph['30'] = node('LoadImage', { image: maskReference });
+        graph['31'] = node('ImageScale', { image: ['30', 0], width: w, height: h, upscale_method: 'bilinear', crop: 'disabled' });
+        graph['32'] = node('ImageToMask', { image: ['31', 0], channel: 'red' });
+        graph['33'] = node('SetLatentNoiseMask', { samples: [guideLatentId, 0], mask: ['32', 0] });
+        graph['12'].inputs.latent_image = ['33', 0];
+      } else if(anchorSketch){
+        // A fitted product already has its camera and finishes. Keep the low-noise tail only.
+        // 3D 灰白模引导（guideReference && !anchorSketch）仅走双 ReferenceLatent 控形与视角，从纯噪声起步去噪，避免低饱和产品残留灰白模底色。
+        const skip=fittedView&&!guideReference?steps*3:1;
+        graph['9'].inputs.steps=steps+skip;
+        graph['19']=node('SplitSigmas',{sigmas:['9',0],step:skip});
+        graph['12'].inputs.sigmas=['19',1];
+        graph['12'].inputs.latent_image=[guideLatentId,0];
+      }
     }
     return graph;
   }
@@ -977,12 +1078,12 @@
     let encoders = flux2ClipCache.get(base);
     if (!encoders) {
       try {
-        const list = await requestJson(base + '/models/text_encoders', { signal });
+        const list = await requestJson(base, '/models/text_encoders', { signal });
         if (Array.isArray(list) && list.length) {
           encoders = list.filter(x => typeof x === 'string');
           flux2ClipCache.set(base, encoders);
         }
-      } catch {}
+      } catch { signal?.throwIfAborted(); }
     }
     if (!encoders?.length) return fallback;
     if (encoders.includes(fallback)) return fallback;
@@ -993,11 +1094,11 @@
       const hit = encoders.find(n => re.test(n.split(/[\\/]/).at(-1)));
       if (hit) return hit;
     }
-    return fallback;
+    throw new Error('当前 ComfyUI 缺少 FLUX.2 Klein 对应的 Qwen 3 '+(is9b?'8B':'4B')+' 文本编码器，请检查 text_encoders 后重新加载页面。');
   }
 
   async function renderFlux2Klein(options) {
-    const { endpoint, checkpoint, prompt, sourceImage, slot, signal, onStatus } = options;
+    const { endpoint, checkpoint, prompt, sourceImage, guideImage, maskImage, slot, signal, onStatus } = options;
     if (typeof endpoint !== 'string' || !endpoint.trim()) throw new Error('请先连接 ComfyUI。');
     if (typeof checkpoint !== 'string' || !/^flux[-_ ]?2[-_ ]?klein/i.test(checkpoint.trim())) {
       throw new Error('请选择 FLUX.2 Klein 系列模型。');
@@ -1005,6 +1106,8 @@
     if (typeof prompt !== 'string' || !prompt.trim()) throw new Error('请先输入画面描述。');
     const validBlob = blob => blob instanceof Blob && blob.size > 0 && ['image/png', 'image/webp', 'image/jpeg'].includes(blob.type);
     if (sourceImage && !validBlob(sourceImage)) throw new Error('参考图需要有效的图像数据（PNG/WebP/JPEG）。');
+    if (guideImage && !validBlob(guideImage)) throw new Error('机位白模引导图需要有效的图像数据（PNG/WebP/JPEG）。');
+    if (maskImage && !validBlob(maskImage)) throw new Error('局部编辑蒙版需要有效的图像数据（PNG/WebP/JPEG）。');
     const width = Number.isInteger(options.width) && options.width >= 256 ? options.width : 768;
     const height = Number.isInteger(options.height) && options.height >= 256 ? options.height : 576;
     const seed = Number.isInteger(options.seed) && options.seed >= 0 ? options.seed : crypto.getRandomValues(new Uint32Array(1))[0];
@@ -1013,6 +1116,8 @@
     return runWorkflow({
       endpoint,
       inputBlob: sourceImage || null,
+      guideBlob: guideImage || null,
+      maskBlob: maskImage || null,
       slot,
       signal,
       onStatus,
@@ -1022,14 +1127,185 @@
       pollInterval: options.cancelPending ? 180 : 450,
       timeoutMs: options.timeoutMs || (options.cancelPending ? LIVE_TIMEOUT_MS : undefined),
       cancelPending: options.cancelPending === true,
-      build: reference => flux2KleinWorkflow({
+      build: (reference, guideReference, maskReference) => flux2KleinWorkflow({
         checkpoint: checkpoint.trim(),
         clip: resolvedClip,
         ...(options.vae ? { vae: options.vae } : {}),
-        prompt, reference, seed, width, height, steps,
+        prompt, reference, guideReference, maskReference, seed, width, height, steps, anchorSketch: options.anchorSketch === true, fittedView: options.fittedView === true || options.grip === true,
         live: options.live === true || options.cancelPending === true
       })
     });
+  }
+
+  function hunyuan3dWorkflow({ checkpoint, image, bgModel = '', seed = 42, steps = 16, cfg = 5.5, octreeResolution = 256 }) {
+    const node = (class_type, inputs) => ({ class_type, inputs });
+    const graph = {
+      '1': node('ImageOnlyCheckpointLoader', { ckpt_name: checkpoint }),
+      '2': node('LoadImage', { image }),
+      // 等比缩放并白底居中留白到 1024×1024（Lanczos 清晰放大低分图），严格保持原产品长宽比与弧度，避免非方形图被拉伸或边缘部件被裁切。
+      '24': node('ResizeAndPadImage', { image: ['2', 0], target_width: 1024, target_height: 1024, padding_color: 'white', interpolation: 'lanczos' }),
+      '3': node('CLIPVisionEncode', { clip_vision: ['1', 1], image: ['24', 0], crop: 'none' }),
+      '4': node('Hunyuan3Dv2Conditioning', { clip_vision_output: ['3', 0] }),
+      '5': node('EmptyLatentHunyuan3Dv2', { resolution: 3072, batch_size: 1 }),
+      '6': node('ModelSamplingAuraFlow', { model: ['1', 0], shift: 1.0 }),
+      '7': node('KSampler', {
+        model: ['6', 0], positive: ['4', 0], negative: ['4', 1], latent_image: ['5', 0],
+        seed, steps, cfg, sampler_name: 'euler', scheduler: 'normal', denoise: 1.0
+      }),
+      '8': node('VAEDecodeHunyuan3D', { samples: ['7', 0], vae: ['1', 2], num_chunks: 8000, octree_resolution: octreeResolution }),
+      '9': node('VoxelToMesh', { voxel: ['8', 0], algorithm: 'surface net', threshold: 0.6 }),
+      '10': node('SaveGLB', { mesh: ['9', 0], filename_prefix: 'Wuying/mesh3d' })
+    };
+    if (bgModel) {
+      // 先用 BiRefNet 抠出主体并铺在纯白 1024×1024 底上（resize_source=false 严格保比例），消除影棚地面投影被 3D 建出薄片残影的问题。
+      graph['20'] = node('LoadBackgroundRemovalModel', { bg_removal_name: bgModel });
+      graph['21'] = node('RemoveBackground', { image: ['24', 0], bg_removal_model: ['20', 0] });
+      graph['22'] = node('EmptyImage', { width: 1024, height: 1024, batch_size: 1, color: 16777215 });
+      graph['23'] = node('ImageCompositeMasked', { destination: ['22', 0], source: ['24', 0], x: 0, y: 0, resize_source: false, mask: ['21', 0] });
+      graph['3'].inputs.image = ['23', 0];
+    }
+    return graph;
+  }
+
+  async function detectBgRemovalModel(endpoint, signal) {
+    const base = endpointBase(endpoint);
+    const list = await requestJson(base, '/models/background_removal', { signal }).catch(() => []);
+    if (!Array.isArray(list)) return '';
+    return list.find(n => typeof n === 'string' && /birefnet/i.test(n)) || list.find(n => typeof n === 'string' && n.trim()) || '';
+  }
+
+  async function detectHunyuan3DCheckpoint(endpoint, signal) {
+    const base = endpointBase(endpoint);
+    const list = await requestJson(base, '/models/checkpoints', { signal }).catch(() => []);
+    if (!Array.isArray(list)) return null;
+    const prefs = [/hunyuan3d.*v2.*fp16/i, /hunyuan_3d_v2\.1/i, /hunyuan3d/i];
+    for (const re of prefs) {
+      const hit = list.find(n => typeof n === 'string' && re.test(n));
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  // Keep the product large in the vision encoder, regardless of the
+  // photograph's margins. Weak mask edges still count towards the crop.
+  function foregroundFrame(data,width,height){
+    let x0=width,y0=height,x1=-1,y1=-1,count=0;
+    for(let i=3;i<data.length;i+=4){
+      if(data[i]<48)continue;
+      const index=(i-3)/4,x=index%width,y=Math.floor(index/width);
+      x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
+      if(data[i]>=128)count++;
+    }
+    if(count<width*height*.015||count>width*height*.94)return null;
+    const side=Math.ceil(Math.max(x1-x0+1,y1-y0+1)/.86);
+    return {x:Math.round((x0+x1+1-side)/2),y:Math.round((y0+y1+1-side)/2),side};
+  }
+
+  async function frameProduct(sourceImage,endpoint,signal,foreground){
+    const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
+    async function load(blob,limit){
+      const image=await createImageBitmap(blob);
+      try{
+        const scale=Math.min(1,limit/Math.max(image.width,image.height));
+        canvas.width=Math.max(1,Math.round(image.width*scale));
+        canvas.height=Math.max(1,Math.round(image.height*scale));
+        ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      }finally{image.close()}
+      return foregroundFrame(ctx.getImageData(0,0,canvas.width,canvas.height).data,canvas.width,canvas.height);
+    }
+    const png=c=>new Promise(resolve=>c.toBlob(resolve,'image/png'));
+    let frame=await load(foreground||sourceImage,1536);
+    if(!frame&&!foreground){
+      const {blob}=await runImageTool({kind:'cutout',endpoint,sourceImage:await png(canvas),
+        signal,slot:'reconstruct-mask-'+crypto.randomUUID()});
+      frame=await load(blob,1536);
+    }
+    if(!frame)return null;
+    const square=document.createElement('canvas');
+    square.width=square.height=frame.side;
+    const dst=square.getContext('2d');
+    dst.fillStyle='#fff';dst.fillRect(0,0,frame.side,frame.side);
+    dst.drawImage(canvas,-frame.x,-frame.y);
+    const sample=document.createElement('canvas');
+    sample.width=sample.height=256;
+    const thumb=sample.getContext('2d');
+    thumb.drawImage(canvas,-frame.x*256/frame.side,-frame.y*256/frame.side,
+      canvas.width*256/frame.side,canvas.height*256/frame.side);
+    const blob=await png(square);
+    return blob?{blob,mask:thumb.getImageData(0,0,256,256)}:null;
+  }
+
+  async function reconstructHunyuan3D(options) {
+    const { endpoint, sourceImage, checkpoint, seed = 42, steps = 16, cfg = 5.5, octreeResolution = 256, signal, onStatus } = options || {};
+    signal?.throwIfAborted();
+    if (typeof endpoint !== 'string' || !endpoint.trim()) throw new Error('请先连接 ComfyUI。');
+    if (!(sourceImage instanceof Blob) || !sourceImage.size) throw new Error('缺少可用于 3D 重建的图像。');
+    const base = endpointBase(endpoint);
+    const ckpt = checkpoint || await detectHunyuan3DCheckpoint(endpoint, signal);
+    if (!ckpt) throw new Error('本机 ComfyUI 未安装 Hunyuan3D-2 单图 3D 重建模型。');
+    const deadline = AbortSignal.timeout(180000);
+    const genSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    let framed=null;
+    if(options.removeBg!==false&&typeof document!=='undefined'&&typeof createImageBitmap==='function'){
+      onStatus?.('正在核对前景并居中主体，保留边缘细节…');
+      framed=await frameProduct(sourceImage,endpoint,genSignal,options.foreground).catch(()=>null);
+      genSignal.throwIfAborted();
+    }
+    onStatus?.('正在上传产品图进行单图 3D 重建…');
+    const random = crypto.getRandomValues(new Uint32Array(2));
+    const ext = framed ? '.png' : sourceImage.type === 'image/jpeg' ? '.jpg' : sourceImage.type === 'image/webp' ? '.webp' : '.png';
+    const upload = new FormData();
+    upload.set('image', framed?.blob||sourceImage, 'wuying-3d-' + random[0] + '-' + random[1] + ext);
+    upload.set('type', 'input');
+    upload.set('overwrite', 'false');
+    const uploaded = await request(base, '/upload/image', genSignal, { method: 'POST', body: upload });
+    if (typeof uploaded?.name !== 'string' || !uploaded.name) throw new Error('上传 3D 重建图像失败。');
+    const imageName = uploaded.subfolder ? uploaded.subfolder + '/' + uploaded.name : uploaded.name;
+    const bgModel = framed||options.removeBg === false ? '' : await detectBgRemovalModel(endpoint, genSignal).catch(() => '');
+    onStatus?.(bgModel ? '正在 BiRefNet 抠图并运行 Hunyuan3D-2 生成真实 3D 白模…' : '正在运行 Hunyuan3D-2 生成真实 3D 白模…');
+    const graph = hunyuan3dWorkflow({ checkpoint: ckpt, image: imageName, bgModel, seed, steps, cfg, octreeResolution });
+    const queued = await request(base, '/prompt', genSignal, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: graph })
+    });
+    const promptId = queued?.prompt_id;
+    if (typeof promptId !== 'string' || !promptId) throw new Error('提交 3D 重建任务失败。');
+    let glbMeta = null;
+    while (!glbMeta) {
+      genSignal.throwIfAborted();
+      await new Promise(r => setTimeout(r, 700));
+      const hist = await requestJson(base, '/history/' + encodeURIComponent(promptId), { signal: genSignal }).catch(() => null);
+      const entry = hist?.[promptId];
+      if (!entry) continue;
+      if (entry.status?.status_str === 'error') {
+        throw new Error('Hunyuan3D-2 3D 重建执行失败。');
+      }
+      const outs = entry.outputs || {};
+      for (const nodeOut of Object.values(outs)) {
+        if (!nodeOut || typeof nodeOut !== 'object') continue;
+        for (const val of Object.values(nodeOut)) {
+          if (Array.isArray(val)) {
+            const hit = val.find(item => item && typeof item.filename === 'string' && /\.glb$/i.test(item.filename));
+            if (hit) { glbMeta = hit; break; }
+          }
+        }
+        if (glbMeta) break;
+      }
+      if (!glbMeta && entry.status?.completed) {
+        throw new Error('Hunyuan3D-2 未输出 GLB 网格文件。');
+      }
+    }
+    onStatus?.('正在载入真实 3D 网格…');
+    const viewPath = '/view?filename=' + encodeURIComponent(glbMeta.filename)
+      + '&subfolder=' + encodeURIComponent(glbMeta.subfolder || '')
+      + '&type=' + encodeURIComponent(glbMeta.type || 'output');
+    const glb = await request(base, viewPath, genSignal, { binary: true });
+    if (!glb?.byteLength) throw new Error('3D 网格文件为空。');
+    if(framed?.mask){
+      onStatus?.('正在比对原图轮廓与模型朝向…');
+      const {orientReconstruction}=await import('./product-glb.js');
+      return {glb:orientReconstruction(glb,framed.mask),checkpoint:ckpt,filename:glbMeta.filename};
+    }
+    return { glb, checkpoint: ckpt, filename: glbMeta.filename };
   }
 
   // guide + controlnet：情境渲染时用草图约束选区内的造型（Scribble 需黑底白线，故反相）。
@@ -1151,7 +1427,7 @@
       pollInterval:600,build:image=>imageToolWorkflow({kind,image,model,size})});
   }
 
-  const api = { endpointBase, requestJson, testConnection, testKreaConnection, generate, renderLive, renderQwen, renderFlux2Klein, renderKrea, renderRegion, liveWorkflow, distilledProfile, liveLatentSize, qwenWorkflow, flux2KleinWorkflow, kreaWorkflow, runImageTool, workflow };
+  const api = { foregroundFrame, endpointBase, requestJson, testConnection, testKreaConnection, generate, renderLive, renderQwen, renderFlux2Klein, renderKrea, renderRegion, liveWorkflow, distilledProfile, liveLatentSize, qwenWorkflow, flux2KleinWorkflow, hunyuan3dWorkflow, detectHunyuan3DCheckpoint, reconstructHunyuan3D, kreaWorkflow, runImageTool, workflow };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (typeof window !== 'undefined') window.WuyingComfy = api;
 }());

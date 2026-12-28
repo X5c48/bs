@@ -32,6 +32,40 @@ function memoryStore(doc,blobs){
 
 const id=()=>crypto.randomUUID();
 
+test('final render persists one identifiable result or a retryable interruption', async () => {
+  const {flow,calls}=load(new Blob(['approved clay']));
+  const sourceId=id(), moldId=id(), first=id(), second=id(), geometry='confirmed geometry';
+  const doc={
+    assets:{
+      [sourceId]:{id:sourceId,render:{mold:{assetId:moldId},finalAttempt:{id:first,status:'running',description:'哑光黑',moldId,geometry}}},
+      [moldId]:{id:moldId,name:'白模',width:64,height:48,x:80,y:80,layers:[{blobId:id(),visible:true}]}
+    },
+    blocks:{}, jobs:{}
+  };
+  const store=memoryStore(doc,new Map());
+  const request={kind:'render',sourceId:moldId,prompt:'哑光黑',endpoint:'http://localhost:8188',checkpoint:'model',finalRender:true};
+  const failed=await flow.run(store,request,{jobId:first});
+  assert.equal(failed.id,first);
+  assert.equal(calls.length,1);
+  doc.jobs[first].outputs=[];
+  doc.jobs[first].status='running';
+  flow.settleFinalRender(doc,sourceId,first,geometry,{status:'interrupted',error:'页面已离开'});
+  assert.equal(doc.assets[sourceId].render.finalAttempt.status,'interrupted');
+  assert.equal(doc.assets[sourceId].render.finalAttempt.description,'哑光黑');
+  assert.equal(doc.jobs[first].status,'canceled');
+  doc.assets[sourceId].render.finalAttempt={id:second,status:'running',description:'哑光黑',moldId,geometry};
+  const retried=await flow.run(store,{...request,rerunOf:first},{jobId:second});
+  assert.equal(retried.inputBlobId,failed.inputBlobId);
+  assert.equal(retried.outputs.length,1);
+  doc.jobs[second].status='running';
+  flow.settleFinalRender(doc,sourceId,second,geometry,{status:'interrupted',error:'页面已离开'});
+  flow.settleFinalRender(doc,sourceId,second,geometry,{status:'interrupted',error:'页面已离开'});
+  assert.equal(doc.assets[sourceId].render.finalAttempt.status,'done');
+  assert.equal(doc.jobs[second].status,'done');
+  assert.equal(doc.assets[sourceId].render.final.assetId,retried.outputs[0].id);
+  assert.equal(Object.values(doc.assets).filter(asset=>asset.jobId===second).length,1);
+});
+
 test('structured clay uses a frozen part projection and tells final rendering to preserve it',async()=>{
   const {flow,calls,window}=load(new Blob(['sketch'],{type:'image/png'}));
   const clay=new Blob(['clay projection'],{type:'image/png'});
@@ -59,6 +93,12 @@ test('structured clay uses a frozen part projection and tells final rendering to
   assert.equal(calls.at(-1).preserveMold,true);
   assert.equal(calls.at(-1).source,clay);
   assert.equal(final.settings.preserveMold,true);
+  const tinted=await flow.run(store,{sourceId:mold.outputs[0].id,kind:'render',prompt:'海蓝色',
+    finishes:[{id:'base',color:'#0077be',material:'塑料'}],
+    endpoint:'http://localhost:8188',checkpoint:'local-model',finalRender:true,preserveMold:true});
+  assert.equal(tinted.settings.finishes[0].material,'塑料');
+  assert.deepEqual(projections.at(-1).slice(3,5),[15,5]);
+  assert.deepEqual(Array.from(projections.at(-1)[5][0]),[0,119,190]);
   await flow.run(store,{rerunOf:final.id,endpoint:'http://localhost:8188',checkpoint:'local-model'});
   assert.equal(calls.at(-1).preserveMold,true);
 });
@@ -776,7 +816,7 @@ function renderHarness({controlnets}={}){
   const document={
     createElement:tag=>{
       if(tag!=='canvas') throw new Error('unexpected '+tag);
-      const canvas={width:0,height:0,getContext:()=>context2d(),toBlob:cb=>cb(png())};
+      const canvas={width:0,height:0,getContext:()=>({...context2d(),canvas}),toBlob:cb=>cb(png())};
       canvases.push(canvas);
       return canvas;
     }
@@ -951,4 +991,349 @@ test('Apilio delivery and replay override the local preview provider', async()=>
   assert.equal(job.settings.delivery,'apilio');
   assert.deepEqual(selected,[profileId,profileId]);
   assert.deepEqual(calls.map(c=>c.provider),['imageapi','imageapi']);
+});
+
+test('An approved grip uses the product drawing even when a previous reconstruction is cached',async()=>{
+  const {window,flow,calls}=load();
+  const sourceId=id(),meshId=id(),productCamera={azimuth:32,elevation:18};
+  const source=new Blob(['drawing'],{type:'image/png'});
+  const draft={revision:'r1',parts:[{id:'body'}],mesh3d:{blobId:meshId}};
+  const mold={assetId:id(),confirmedAt:1,angles:productCamera,clay:{assembly:'grip'}};
+  const store=memoryStore({assets:{[sourceId]:{id:sourceId,width:640,height:480,layers:[],draft,render:{mold}}},jobs:{},blocks:{}},
+    new Map([[meshId,new Blob(['old mesh'])]]));
+  let renders=0;
+  window.WuyingClay={renderGlb:async()=>{renders++;return null}};
+  window.WuyingProductInput={prepare:async()=>source};
+  await flow.run(store,{kind:'render',sourceId,finalRender:true,productRevision:'r1',productCamera,provider:'comfy',
+    checkpoint:'flux-2-klein-4b-fp8.safetensors',endpoint:'http://localhost:8188',prompt:'Wearable controller',resolution:'1k'});
+  assert.equal(renders,0);
+  assert.equal(calls[0].source,source);
+  assert.equal(calls[0].guideImage,undefined);
+});
+
+test('Product camera uses edited original pixels and freezes the source for both local and API retries',async()=>{
+  for(const provider of ['comfy','imageapi']){
+    const {window,flow,calls}=load();
+    const sourceId=id(),moldId=id(),source=new Blob(['edited artwork'],{type:'image/png'});
+    const draft={revision:'r1',parts:[{id:'p'}]};
+    const productCamera={azimuth:328,elevation:18};
+    const doc={assets:{[sourceId]:{id:sourceId,width:640,height:480,layers:[],draft,render:{mold:{assetId:moldId,confirmedAt:1,angles:productCamera}}}},jobs:{},blocks:{}};
+    const store=memoryStore(doc,new Map());
+    window.WuyingClay={render(){throw Error('Unexpected clay projection')}};
+    window.WuyingProductInput={prepare:async (asset,store,camera,meta)=>{assert.equal(asset.id,sourceId);meta.anchorSketch=true;meta.fittedView=true;return source}};
+    const request={kind:'render',sourceId,finalRender:true,productRevision:'r1',productCamera,provider,
+      checkpoint:'flux-2-klein-4b-fp8.safetensors',endpoint:'http://localhost:8188',apiProfileId:'cloud-1',prompt:'Use the chosen camera',resolution:'1k'};
+    const job=await flow.run(store,request);
+    assert.equal(await store.getBlob(job.inputBlobId),source);
+    assert.equal(job.settings.productCamera.azimuth,328);
+    assert.equal(job.settings.preserveMold,undefined);
+    assert.equal(job.finishMask,undefined);
+    window.WuyingProductInput.prepare=()=>{throw Error('Retry cannot read live artwork')};
+    doc.assets[sourceId].draft.revision='r2';
+    await flow.run(store,{...request,rerunOf:job.id});
+    assert.equal(calls.length,2);
+    for(const call of calls){
+      assert.equal(call.source,source);
+      assert.equal(call.productCamera.elevation,18);
+      assert.equal(call.fittedView,true);
+      assert.equal(call.references.length,0);
+      assert.equal(call.preserveMold,undefined);
+      assert.equal(call.structureImage,undefined);
+      assert.equal(call.depthImage,undefined);
+    }
+    await assert.rejects(flow.run(store,request),/造型已更新/);
+  }
+});
+
+test('实时渲染撤回到正在出图的版本时取消排队中的旧改动',async()=>{
+  const window={};
+  vm.runInNewContext(fs.readFileSync(__dirname+'/dist/workspace-render.js','utf8'),{window,AbortController,setTimeout,clearTimeout,structuredClone});
+  const {createLatestPreview,liveSnapshot}=window.WuyingWorkspaceRender;
+  let done;
+  const seen=[],started=[];
+  const live=createLatestPreview({debounce:0,keepRunning:true,signature:v=>v,
+    render:v=>new Promise(ok=>{started.push(v);done=ok}),onState:s=>{if(s.result)seen.push(s.result)}});
+  live.schedule('a');
+  await new Promise(ok=>setTimeout(ok,20));
+  live.schedule('b');live.schedule('a');done('A');
+  await new Promise(ok=>setTimeout(ok,20));
+  assert.deepEqual(started,['a']);assert.deepEqual(seen,['A']);
+  const doc={layers:[{kind:'ink',strokes:[]}],draft:{reference:{blobId:'x'},parts:[{}]},render:{history:[{}]}};
+  const snapshot=liveSnapshot(doc);
+  assert.equal(snapshot.draft.reference.blobId,'x');
+  assert.equal(snapshot.render,undefined);
+  assert.equal(snapshot.draft.parts,undefined);
+  assert.notEqual(snapshot.layers,doc.layers);
+});
+
+test('正视局部编辑按原输入重跑冻结并复用原图与蒙版快照（含链式重跑与缺失拒绝）',async()=>{
+  for(const provider of ['comfy','imageapi']){
+    const {window,flow,calls}=load();
+    const sourceId=id(),moldId=id();
+    const source=new Blob(['edited-front'],{type:'image/png'});
+    const originalImage=new Blob(['orig-front'],{type:'image/png'});
+    const editMask=new Blob(['mask-front'],{type:'image/png'});
+    const draft={revision:'r1',parts:[{id:'p',locked:false},{id:'body',locked:true}]};
+    const productCamera={azimuth:0,elevation:0};
+    const doc={assets:{[sourceId]:{id:sourceId,width:640,height:480,layers:[],draft,render:{mold:{assetId:moldId,confirmedAt:1,angles:productCamera}}}},jobs:{},blocks:{}};
+    const blobs=new Map();
+    const store=memoryStore(doc,blobs);
+    window.WuyingProductInput={prepare:async (asset,s,camera,meta)=>{
+      assert.equal(asset.id,sourceId);
+      meta.frontLocalEdit=true;
+      meta.originalImage=originalImage;
+      meta.editMask=editMask;
+      meta.fittedView=false;
+      meta.anchorSketch=false;
+      return source;
+    }};
+    const request={kind:'render',sourceId,finalRender:true,productRevision:'r1',productCamera,provider,
+      checkpoint:'flux-2-klein-4b-fp8.safetensors',endpoint:'http://localhost:8188',apiProfileId:'cloud-1',prompt:'Blue handle only',resolution:'1k'};
+    const first=await flow.run(store,request);
+    assert.ok(first.frontLocalEdit?.originalBlobId&&first.frontLocalEdit?.maskBlobId);
+    assert.equal(first.frontLocalEdit.inputBlobId,first.inputBlobId);
+    assert.equal(await store.getBlob(first.frontLocalEdit.originalBlobId),originalImage);
+    assert.equal(await store.getBlob(first.frontLocalEdit.maskBlobId),editMask);
+    // 改稿后重跑：不能再读实时稿，必须沿用首次冻结的原图与蒙版快照
+    window.WuyingProductInput.prepare=()=>{throw Error('Retry cannot read live artwork')};
+    doc.assets[sourceId].draft.revision='r2';
+    const rerun=await flow.run(store,{...request,rerunOf:first.id});
+    assert.deepEqual(rerun.frontLocalEdit,first.frontLocalEdit);
+    const chained=await flow.run(store,{...request,rerunOf:rerun.id});
+    assert.deepEqual(chained.frontLocalEdit,first.frontLocalEdit);
+    assert.equal(calls.length,3);
+    for(const call of calls){
+      assert.equal(call.source,source);
+      assert.equal(call.frontLocalEdit,true);
+      assert.equal(call.originalImage,originalImage);
+      assert.equal(call.editMask,editMask);
+    }
+    // 快照缺失时明确拒绝，不静默丢失局部保护
+    blobs.delete(first.frontLocalEdit.maskBlobId);
+    await assert.rejects(flow.run(store,{...request,rerunOf:first.id}),/局部保护快照已丢失/);
+  }
+});
+
+test('统一不同生成模型（FLUX / Qwen / SD1.5 / API / API回落Qwen）的正视局部保护与原图合成',async()=>{
+  function makePixelBlob(pixels){
+    return new Blob([Uint8Array.from(pixels)],{type:'image/png'});
+  }
+  function createMockCanvasEnv(){
+    const canvases=new WeakMap();
+    function makeCtx(canvas){
+      let data=new Uint8ClampedArray(canvas.width*canvas.height*4);
+      const ensure=()=>{
+        const len=Math.max(0,canvas.width*canvas.height*4);
+        if(data.length!==len) data=new Uint8ClampedArray(len);
+      };
+      return {
+        canvas,
+        drawImage(src){
+          ensure();
+          const srcData=src._pixels||canvases.get(src)?.getData();
+          if(!srcData) return;
+          for(let i=0;i<data.length;i+=4){
+            const sr=srcData[i],sg=srcData[i+1],sb=srcData[i+2],sa=(srcData[i+3]??255)/255;
+            data[i]=Math.round(sr*sa+data[i]*(1-sa));
+            data[i+1]=Math.round(sg*sa+data[i+1]*(1-sa));
+            data[i+2]=Math.round(sb*sa+data[i+2]*(1-sa));
+            data[i+3]=255;
+          }
+        },
+        getImageData(){ ensure(); return {width:canvas.width,height:canvas.height,data:new Uint8ClampedArray(data)}; },
+        putImageData(img){ ensure(); data.set(img.data); },
+        getData(){ ensure(); return data; }
+      };
+    }
+    const document={
+      createElement(tag){
+        assert.equal(tag,'canvas');
+        const canvas={width:2,height:1,getContext(){return ctx;},toBlob(cb){cb(makePixelBlob(ctx.getData()));}};
+        const ctx=makeCtx(canvas);
+        canvases.set(canvas,ctx);
+        return canvas;
+      }
+    };
+    const createImageBitmap=async blob=>{
+      const bytes=new Uint8ClampedArray(await blob.arrayBuffer());
+      return {width:2,height:1,_pixels:bytes,close(){}};
+    };
+    return {document,createImageBitmap};
+  }
+  const origBlob=makePixelBlob([10,20,30,255, 40,50,60,255]);
+  const genBlob=makePixelBlob([200,210,220,255, 111,122,133,255]);
+  const maskBlob=makePixelBlob([0,0,0,255, 255,255,255,255]);
+  const expected=[10,20,30,255, 111,122,133,255];
+
+  const {document,createImageBitmap}=createMockCanvasEnv();
+  const calls={flux:[],qwen:[],region:[],api:[]};
+  let failApi=false;
+  const window={
+    WuyingImageSelection:{enough:()=>true},
+    WuyingPlatformApi:{
+      request:async(path,body)=>{
+        calls.api.push({path,body});
+        if(failApi) throw new Error('cloud offline');
+        return genBlob;
+      }
+    },
+    WuyingComfy:{
+      renderFlux2Klein:async o=>{calls.flux.push(o);return {blob:genBlob};},
+      renderQwen:async o=>{calls.qwen.push(o);return {blob:genBlob};},
+      renderRegion:async o=>{calls.region.push(o);return {blob:genBlob};},
+      renderLive:async()=>{throw Error('SD1.5 frontLocalEdit should use renderRegion');}
+    }
+  };
+  const FileReader=class{
+    readAsDataURL(){this.result='data:image/png;base64,AA==';this.onload();}
+  };
+  vm.runInNewContext(fs.readFileSync(__dirname+'/dist/workspace-render.js','utf8'),{
+    window,document,createImageBitmap,Blob,FileReader,AbortController,setTimeout,clearTimeout,structuredClone,Uint8ClampedArray
+  });
+  const base={
+    kind:'render',source:makePixelBlob([10,20,30,255, 90,100,110,255]),
+    prompt:'Blue handle only',productCamera:{azimuth:0,elevation:0},
+    frontLocalEdit:true,originalImage:origBlob,editMask:maskBlob,
+    size:{width:2,height:1},endpoint:'http://127.0.0.1:8188',seed:12
+  };
+  const readBytes=async blob=>Array.from(new Uint8Array(await blob.arrayBuffer()));
+
+  // 1. FLUX.2 Klein
+  const fluxOut=await window.WuyingWorkspaceRender.generate({...base,provider:'comfy',checkpoint:'flux-2-klein-4b-fp8.safetensors'});
+  assert.equal(calls.flux.length,1);
+  assert.equal(calls.flux[0].maskImage,maskBlob);
+  assert.deepEqual(await readBytes(fluxOut),expected);
+
+  // 2. Qwen-Image-2.1
+  const qwenOut=await window.WuyingWorkspaceRender.generate({...base,provider:'comfy',checkpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors'});
+  assert.equal(calls.qwen.length,1);
+  assert.equal(calls.qwen[0].maskImage,maskBlob);
+  assert.deepEqual(calls.qwen[0].fittedSize,{width:2,height:1});
+  assert.deepEqual(await readBytes(qwenOut),expected);
+
+  // 3. SD 1.5
+  const sdOut=await window.WuyingWorkspaceRender.generate({...base,provider:'comfy',checkpoint:'v1-5-pruned-emaonly.safetensors'});
+  assert.equal(calls.region.length,1);
+  assert.equal(calls.region[0].maskImage,maskBlob);
+  assert.equal(calls.region[0].sourceImage,base.source);
+  assert.deepEqual(await readBytes(sdOut),expected);
+
+  // 4. Image API (Cloud)
+  const apiOut=await window.WuyingWorkspaceRender.generate({...base,provider:'imageapi',apiProfile:{id:'p1',revision:1,name:'Cloud',model:'m1'}});
+  assert.equal(calls.api.length,1);
+  assert.deepEqual(await readBytes(apiOut),expected);
+
+  // 5. Image API fallback to local Qwen
+  failApi=true;
+  const fallbackOut=await window.WuyingWorkspaceRender.generate({
+    ...base,provider:'imageapi',apiProfile:{id:'p1',revision:1,name:'Cloud',model:'m1'},
+    fallbackCheckpoint:'qwen_image_2.1_turbo_int8_convrot.safetensors',fallbackEndpoint:'http://127.0.0.1:8188'
+  });
+  assert.equal(calls.qwen.length,2);
+  assert.equal(calls.qwen[1].maskImage,maskBlob);
+  assert.deepEqual(calls.qwen[1].fittedSize,{width:2,height:1});
+  assert.deepEqual(await readBytes(fallbackOut),expected);
+});
+
+test('旧项目正视记录重跑：造型未变时自动补建并冻结局部保护快照，造型已变时明确拒绝',async()=>{
+  const {window,flow,calls}=load();
+  const sourceId=id(),moldId=id(),legacyJobId=id(),legacyInputId=id();
+  const legacySource=new Blob(['legacy-edited'],{type:'image/png'});
+  const recoveredOrig=new Blob(['legacy-orig'],{type:'image/png'});
+  const recoveredMask=new Blob(['legacy-mask'],{type:'image/png'});
+  const productCamera={azimuth:0,elevation:0};
+  const doc={
+    assets:{[sourceId]:{id:sourceId,width:640,height:480,layers:[],draft:{revision:'r1',parts:[{id:'p',locked:false},{id:'b',locked:true}]},
+      render:{mold:{assetId:moldId,confirmedAt:1,angles:productCamera}}}},
+    jobs:{[legacyJobId]:{
+      id:legacyJobId,kind:'render',sourceId,sourceName:'旧水壶',inputBlobId:legacyInputId,draftRevision:'r1',
+      prompt:'Blue handle',selection:[],references:[],outputs:[],createdAt:1,status:'done',
+      settings:{provider:'comfy',endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors',
+        finalRender:true,productCamera,width:640,height:480,finishes:[{id:'p',color:'#3264c8'}]}
+      // 注意：故意不带 frontLocalEdit，模拟旧项目记录
+    }},
+    blocks:{}
+  };
+  const blobs=new Map([[legacyInputId,legacySource]]);
+  const store=memoryStore(doc,blobs);
+  let prepareCalls=0;
+  window.WuyingProductInput={
+    isFrontCamera:cam=>Math.abs(cam.azimuth)<1&&Math.abs(cam.elevation)<1,
+    prepare:async(asset,s,cam,meta)=>{
+      prepareCalls++;
+      meta.frontLocalEdit=true;
+      meta.originalImage=recoveredOrig;
+      meta.editMask=recoveredMask;
+      return new Blob(['should-not-replace-source'],{type:'image/png'});
+    }
+  };
+  // 1) 造型未变：补建并冻结局部保护快照，但生成输入仍复用旧的 legacySource
+  const rerun=await flow.run(store,{rerunOf:legacyJobId,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'});
+  assert.equal(prepareCalls,1);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].source,legacySource);
+  assert.equal(calls[0].frontLocalEdit,true);
+  assert.equal(calls[0].originalImage,recoveredOrig);
+  assert.equal(calls[0].editMask,recoveredMask);
+  assert.ok(rerun.frontLocalEdit?.originalBlobId&&rerun.frontLocalEdit?.maskBlobId);
+  assert.equal(await store.getBlob(rerun.frontLocalEdit.originalBlobId),recoveredOrig);
+  assert.equal(await store.getBlob(rerun.frontLocalEdit.maskBlobId),recoveredMask);
+
+  // 2) 改稿后重跑“已补建快照的新任务”：无需再调 prepare，直接复用冻结快照
+  doc.assets[sourceId].draft.revision='r2';
+  window.WuyingProductInput.prepare=()=>{throw Error('已冻结快照不应再读取实时稿')};
+  const chained=await flow.run(store,{rerunOf:rerun.id,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'});
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].originalImage,recoveredOrig);
+  assert.equal(calls[1].editMask,recoveredMask);
+  assert.deepEqual(chained.frontLocalEdit,rerun.frontLocalEdit);
+
+  // 3) 改稿后直接重跑“仍无快照的旧任务”：拒绝猜测旧范围
+  await assert.rejects(
+    flow.run(store,{rerunOf:legacyJobId,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'}),
+    /旧版正视记录未保存局部保护快照/
+  );
+
+  // 4) 改稿后即使当前部件被清空（r1 -> r2 且 parts=[]），也不能静默无蒙版重跑
+  doc.assets[sourceId].draft.parts=[];
+  await assert.rejects(
+    flow.run(store,{rerunOf:legacyJobId,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'}),
+    /旧版正视记录未保存局部保护快照/
+  );
+
+  // 5) 原任务缺少 draftRevision 但当前有部件时，不能盲目用当前稿补建
+  const noRevJobId=id();
+  doc.jobs[noRevJobId]={...doc.jobs[legacyJobId],id:noRevJobId,draftRevision:undefined};
+  doc.assets[sourceId].draft.parts=[{id:'p',locked:false}];
+  await assert.rejects(
+    flow.run(store,{rerunOf:noRevJobId,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'}),
+    /缺少造型版本或局部保护快照/
+  );
+
+  // 6) 普通非局部历史正视任务（无 draftRevision、无 finishes、无 parts）仍可正常重跑
+  const plainJobId=id();
+  doc.jobs[plainJobId]={
+    ...doc.jobs[legacyJobId],id:plainJobId,draftRevision:undefined,
+    settings:{...doc.jobs[legacyJobId].settings,finishes:[]}
+  };
+  doc.assets[sourceId].draft={revision:'r2',parts:[]};
+  const plainRerun=await flow.run(store,{rerunOf:plainJobId,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'});
+  assert.equal(plainRerun.rerunOf,plainJobId);
+  assert.equal(calls.length,3);
+  assert.equal(calls[2].source,legacySource);
+
+  // 7) 修订号同为 r1 但旧色板目标 p 已被换成 z 时，拒绝重跑
+  doc.assets[sourceId].draft={revision:'r1',parts:[{id:'z',locked:false}]};
+  await assert.rejects(
+    flow.run(store,{rerunOf:legacyJobId,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'}),
+    /部件与当前草稿不匹配/
+  );
+
+  // 8) 补建未返回蒙版但存在锁定或色板保护需求时，拦截无保护重跑
+  doc.assets[sourceId].draft={revision:'r1',parts:[{id:'p',locked:false}]};
+  window.WuyingProductInput.prepare=async()=>new Blob(['no-mask'],{type:'image/png'});
+  await assert.rejects(
+    flow.run(store,{rerunOf:legacyJobId,endpoint:'http://localhost:8188',checkpoint:'flux-2-klein-4b-fp8.safetensors'}),
+    /未能补建局部保护蒙版/
+  );
 });

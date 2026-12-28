@@ -239,6 +239,140 @@
     return d + ' Z';
   }
 
+  function outlinePointsOf(outline, box) {
+    const nodes = outline?.nodes;
+    if (Array.isArray(nodes) && nodes.length >= 3) {
+      return nodes.map(n => n.point).filter(p => p && Number.isFinite(p.x) && Number.isFinite(p.y));
+    }
+    if (!box) return [];
+    return [
+      { x: box.x, y: box.y },
+      { x: box.x + box.width, y: box.y },
+      { x: box.x + box.width, y: box.y + box.height },
+      { x: box.x, y: box.y + box.height }
+    ];
+  }
+
+  // 提取结构投影特征（轴心、开口间隙、底座基准与轮廓前后轮廓带），避免侧视/俯视退化为单个纯矩形
+  function extractViewFeatures(parts) {
+    const list = Array.isArray(parts) ? parts.filter(p => p?.box) : [];
+    if (!list.length) return { axes: [], bases: [], openings: [], profiles: new Map(), baseLineY: 0 };
+    const minX = Math.min(...list.map(p => p.box.x));
+    const maxX = Math.max(...list.map(p => p.box.x + p.box.width));
+    const minY = Math.min(...list.map(p => p.box.y));
+    const maxY = Math.max(...list.map(p => p.box.y + p.box.height));
+    const spanX = Math.max(1, maxX - minX);
+    const spanY = Math.max(1, maxY - minY);
+    const totalArea = spanX * spanY;
+
+    const axisRe = /轴|铰|枢|销|转轴|hinge|axis|pivot|shaft/i;
+    const baseRe = /底|座|脚|垫|托|base|foot|pad|stand/i;
+
+    const bases = [];
+    const axes = [];
+    const profiles = new Map();
+
+    for (const part of list) {
+      const b = part.box;
+      const name = String(part.name || '');
+      const bottomDist = maxY - (b.y + b.height);
+      const isBase = baseRe.test(name) || (bottomDist <= spanY * 0.12 && b.width >= spanX * 0.25);
+      if (isBase) {
+        bases.push({
+          partId: part.id,
+          name: name || part.id,
+          x: round(b.x),
+          y: round(b.y),
+          width: round(b.width),
+          height: round(b.height),
+          z: round(part.z),
+          depth: round(part.depth),
+          bottomY: round(b.y + b.height)
+        });
+      }
+      const areaRatio = (b.width * b.height) / totalArea;
+      const aspect = Math.max(b.width, b.height) / Math.max(1, Math.min(b.width, b.height));
+      const isAxis = axisRe.test(name) || (!isBase && areaRatio > 0.002 && areaRatio <= 0.085 && aspect <= 1.85);
+      if (isAxis) {
+        axes.push({
+          partId: part.id,
+          name: name || part.id,
+          cx: round(b.x + b.width / 2),
+          cy: round(b.y + b.height / 2),
+          cz: round(part.z),
+          radius: round(Math.max(4, Math.min(b.width, b.height) * 0.35))
+        });
+      }
+      // 采样部件在左/右半区（前/后端）的竖向高度分布，在侧视图绘制台阶/收口辅助轮廓线
+      const pts = outlinePointsOf(part.outline, b);
+      const midX = b.x + b.width / 2;
+      const leftPts = pts.filter(p => p.x <= midX + b.width * 0.12);
+      const rightPts = pts.filter(p => p.x >= midX - b.width * 0.12);
+      if (leftPts.length >= 2 && rightPts.length >= 2) {
+        const lMin = Math.min(...leftPts.map(p => p.y));
+        const lMax = Math.max(...leftPts.map(p => p.y));
+        const rMin = Math.min(...rightPts.map(p => p.y));
+        const rMax = Math.max(...rightPts.map(p => p.y));
+        const topStep = Math.abs(lMin - rMin);
+        const botStep = Math.abs(lMax - rMax);
+        if (topStep >= Math.max(4, b.height * 0.12) || botStep >= Math.max(4, b.height * 0.12)) {
+          profiles.set(part.id, {
+            frontMinY: round(lMin),
+            frontMaxY: round(lMax),
+            rearMinY: round(rMin),
+            rearMaxY: round(rMax),
+            stepY: round(botStep >= topStep ? Math.min(lMax, rMax) : Math.max(lMin, rMin))
+          });
+        }
+      }
+    }
+
+    // 开口间隙检测：查找在水平方向重合、竖直方向存在净空开口的上下部件对（如上压盖与底座之间的开口）
+    const openings = [];
+    const sortedByY = [...list].sort((a, b) => a.box.y - b.box.y);
+    for (let i = 0; i < sortedByY.length; i += 1) {
+      for (let j = i + 1; j < sortedByY.length; j += 1) {
+        const upper = sortedByY[i], lower = sortedByY[j];
+        const gapY0 = upper.box.y + upper.box.height;
+        const gapY1 = lower.box.y;
+        const gapH = gapY1 - gapY0;
+        if (gapH < Math.max(4, spanY * 0.025) || gapH > spanY * 0.55) continue;
+        const ovX0 = Math.max(upper.box.x, lower.box.x);
+        const ovX1 = Math.min(upper.box.x + upper.box.width, lower.box.x + lower.box.width);
+        const minW = Math.min(upper.box.width, lower.box.width);
+        if (ovX1 - ovX0 < Math.max(8, minW * 0.25)) continue;
+        const blocked = list.some(other => {
+          if (other.id === upper.id || other.id === lower.id) return false;
+          const ob = other.box;
+          const oy = Math.min(gapY1, ob.y + ob.height) - Math.max(gapY0, ob.y);
+          const ox = Math.min(ovX1, ob.x + ob.width) - Math.max(ovX0, ob.x);
+          return oy > gapH * 0.55 && ox > (ovX1 - ovX0) * 0.6;
+        });
+        if (!blocked) {
+          openings.push({
+            upperId: upper.id,
+            lowerId: lower.id,
+            x0: round(ovX0),
+            x1: round(ovX1),
+            y0: round(gapY0),
+            y1: round(gapY1),
+            height: round(gapH),
+            zMin: round(Math.min(upper.z - upper.depth / 2, lower.z - lower.depth / 2)),
+            zMax: round(Math.max(upper.z + upper.depth / 2, lower.z + lower.depth / 2))
+          });
+        }
+      }
+    }
+
+    return {
+      axes,
+      bases,
+      openings: openings.slice(0, 3),
+      profiles,
+      baseLineY: round(maxY)
+    };
+  }
+
   // 生成标准四格工程三视图 SVG（左上正视 / 右上侧视 / 左下俯视 / 右下工程图签与对齐校验）
   function buildOrthoSvg(snapshot, options = {}) {
     const width = Math.max(800, Math.round(Number(options.width) || 1600));
@@ -246,11 +380,14 @@
     const sideView = options.sideView === 'right' ? 'right' : 'left';
     const showDimensions = options.dimensions !== false;
     const showGuides = options.guides !== false;
+    const selectedPartId = options.selectedPartId ? String(options.selectedPartId) : '';
     const title = String(options.title || '物映标准三视图').trim();
     const brief = String(options.brief || '').trim();
     const info = analyzeSnapshot(snapshot, { sideView });
     const { x, y, z } = info.bounds;
     const parts = info.parts;
+    const features = extractViewFeatures(parts);
+    const indexById = new Map(parts.map((p, idx) => [p.id, idx + 1]));
 
     const pad = 42;
     const gap = 22;
@@ -262,9 +399,9 @@
     const scale = Math.min((cellW - innerPad * 2) / maxWorldW, (cellH - innerPad * 2) / maxWorldH);
 
     const cells = {
-      front: { x: pad, y: pad, w: cellW, h: cellH, title: '正视图 FRONT' },
-      side: { x: pad + cellW + gap, y: pad, w: cellW, h: cellH, title: sideView === 'right' ? '右视图 RIGHT' : '左视图 LEFT' },
-      top: { x: pad, y: pad + cellH + gap, w: cellW, h: cellH, title: '俯视图 TOP' },
+      front: { x: pad, y: pad, w: cellW, h: cellH, title: '正视图 FRONT · 确认轮廓', inferred: false },
+      side: { x: pad + cellW + gap, y: pad, w: cellW, h: cellH, title: sideView === 'right' ? '右视图 RIGHT · 深度推测面' : '左视图 LEFT · 深度推测面', inferred: true },
+      top: { x: pad, y: pad + cellH + gap, w: cellW, h: cellH, title: '俯视图 TOP · 深度推测面', inferred: true },
       meta: { x: pad + cellW + gap, y: pad + cellH + gap, w: cellW, h: cellH }
     };
 
@@ -275,31 +412,146 @@
     const topCx = frontCx;  // 正视宽 = 俯视宽，严格同列对齐
     const topCy = cells.top.y + cellH / 2 + 8;
 
+    const invScale = 1 / Math.max(scale, 1e-4);
+    const dashInferred = `${round(5 * invScale, 2)} ${round(3 * invScale, 2)}`;
+    const dashStep = `${round(3.5 * invScale, 2)} ${round(2.5 * invScale, 2)}`;
+    const dashCenter = `${round(10 * invScale, 2)} ${round(4 * invScale, 2)} ${round(2 * invScale, 2)} ${round(4 * invScale, 2)}`;
+    const badgeFont = round(10.5 * invScale, 2);
+    const badgeR = round(8.5 * invScale, 2);
+
     const drawPart = (part, view) => {
-      const stroke = part.locked ? '#2f4fd8' : '#24262e';
-      const fill = part.locked ? '#eef2ff' : '#f4f4f6';
-      const sw = round((part.locked ? 2.1 : 1.5) / scale, 3);
+      const isSelected = !!selectedPartId && part.id === selectedPartId;
+      const isInferred = view !== 'front';
+      const stroke = isSelected ? '#6d5ef7' : part.locked ? '#2f4fd8' : isInferred ? '#4b5568' : '#24262e';
+      const fill = isSelected
+        ? '#e9e5ff'
+        : part.color && /^#[0-9a-fA-F]{6}$/.test(part.color)
+          ? part.color
+          : part.locked
+            ? '#eef2ff'
+            : isInferred
+              ? '#eef1f7'
+              : '#f4f4f6';
+      const fillOpacity = isInferred ? (isSelected ? '0.78' : '0.58') : (isSelected ? '0.92' : '0.84');
+      const sw = round((isSelected ? 2.8 : part.locked ? 2.1 : 1.5) * invScale, 3);
+      const dashAttr = isInferred && !part.locked && !isSelected ? ` stroke-dasharray="${dashInferred}"` : '';
+      const hatchId = isSelected ? 'orthoSelectedHatch' : part.locked ? 'orthoLockedHatch' : 'orthoInferredHatch';
+      const idx = indexById.get(part.id) || 1;
+      const tip = `${idx}. ${part.name || part.id} · W ${Math.round(part.box.width)} × H ${Math.round(part.box.height)} × 厚 ${Math.round(part.depth)} px${isInferred ? '（深度推测面）' : '（确认轮廓）'}${part.locked ? ' · 已锁定' : ''}`;
+      const attrs = `class="ortho-part${isSelected ? ' is-selected' : ''}" data-part-id="${escapeXml(part.id)}" data-part-name="${escapeXml(part.name || part.id)}" data-view="${view}" data-inferred="${isInferred}" data-locked="${!!part.locked}" data-selected="${isSelected}" style="cursor:pointer"`;
+
       if (view === 'front') {
         const d = outlinePathD(part.outline);
-        return `<path d="${d}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round"/>`;
+        const cx = round(part.box.x + part.box.width / 2);
+        const cy = round(part.box.y + part.box.height / 2);
+        return `<g ${attrs}><title>${escapeXml(tip)}</title>` +
+          `<path d="${d}" fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round"/>` +
+          `<circle cx="${cx}" cy="${cy}" r="${badgeR}" fill="${isSelected ? '#6d5ef7' : part.locked ? '#2f4fd8' : '#323846'}" fill-opacity="0.82"/>` +
+          `<text x="${cx}" y="${round(cy + badgeFont * 0.35)}" text-anchor="middle" fill="#ffffff" font-size="${badgeFont}" font-weight="700" font-family="sans-serif">${idx}</text></g>`;
       }
       if (view === 'side') {
         const rx = sideView === 'right' ? -(part.z + part.depth / 2) : (part.z - part.depth / 2);
-        return `<rect x="${round(rx)}" y="${round(part.box.y)}" width="${round(part.depth)}" height="${round(part.box.height)}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round"/>`;
+        const ry = part.box.y;
+        const rw = part.depth;
+        const rh = part.box.height;
+        const profile = features.profiles.get(part.id);
+        const stepLine = profile
+          ? `<line x1="${round(rx)}" y1="${profile.stepY}" x2="${round(rx + rw)}" y2="${profile.stepY}" stroke="${stroke}" stroke-width="${round(1 * invScale, 3)}" stroke-dasharray="${dashStep}" stroke-opacity="0.72"/>`
+          : '';
+        const cx = round(rx + rw / 2);
+        const cy = round(ry + rh / 2);
+        return `<g ${attrs}><title>${escapeXml(tip)}</title>` +
+          `<rect x="${round(rx)}" y="${round(ry)}" width="${round(rw)}" height="${round(rh)}" fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="${sw}"${dashAttr} stroke-linejoin="round"/>` +
+          `<rect x="${round(rx)}" y="${round(ry)}" width="${round(rw)}" height="${round(rh)}" fill="url(#${hatchId})" pointer-events="none"/>` +
+          stepLine +
+          `<circle cx="${cx}" cy="${cy}" r="${round(badgeR * 0.88)}" fill="${isSelected ? '#6d5ef7' : part.locked ? '#2f4fd8' : '#4a5568'}" fill-opacity="0.82"/>` +
+          `<text x="${cx}" y="${round(cy + badgeFont * 0.32)}" text-anchor="middle" fill="#ffffff" font-size="${round(badgeFont * 0.9)}" font-weight="700" font-family="sans-serif">${idx}</text></g>`;
       }
-      return `<rect x="${round(part.box.x)}" y="${round(part.z - part.depth / 2)}" width="${round(part.box.width)}" height="${round(part.depth)}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round"/>`;
+      const tx = part.box.x;
+      const ty = part.z - part.depth / 2;
+      const tw = part.box.width;
+      const th = part.depth;
+      const cx = round(tx + tw / 2);
+      const cy = round(ty + th / 2);
+      return `<g ${attrs}><title>${escapeXml(tip)}</title>` +
+        `<rect x="${round(tx)}" y="${round(ty)}" width="${round(tw)}" height="${round(th)}" fill="${fill}" fill-opacity="${fillOpacity}" stroke="${stroke}" stroke-width="${sw}"${dashAttr} stroke-linejoin="round"/>` +
+        `<rect x="${round(tx)}" y="${round(ty)}" width="${round(tw)}" height="${round(th)}" fill="url(#${hatchId})" pointer-events="none"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="${round(badgeR * 0.88)}" fill="${isSelected ? '#6d5ef7' : part.locked ? '#2f4fd8' : '#4a5568'}" fill-opacity="0.82"/>` +
+        `<text x="${cx}" y="${round(cy + badgeFont * 0.32)}" text-anchor="middle" fill="#ffffff" font-size="${round(badgeFont * 0.9)}" font-weight="700" font-family="sans-serif">${idx}</text></g>`;
     };
 
     const sortedFor = view => [...parts].sort((a, b) => {
+      if (selectedPartId) {
+        if (a.id === selectedPartId) return 1;
+        if (b.id === selectedPartId) return -1;
+      }
       const key = p => view === 'front' ? p.z + p.depth / 2 : view === 'side' ? (sideView === 'right' ? p.box.x : -p.box.x) : -p.box.y;
       return key(a) - key(b);
     });
 
-    const frontSvg = sortedFor('front').map(p => drawPart(p, 'front')).join('');
-    const sideSvg = sortedFor('side').map(p => drawPart(p, 'side')).join('');
-    const topSvg = sortedFor('top').map(p => drawPart(p, 'top')).join('');
+    // 轴心、开口、底座结构投影叠加层（位于世界坐标系内）
+    const featureOverlay = view => {
+      if (!parts.length) return '';
+      const els = [];
+      const thin = round(1.1 * invScale, 3);
+      const labelFs = round(10 * invScale, 2);
+      const sideXOf = zVal => sideView === 'right' ? -zVal : zVal;
+      // 1) 底座基准投影
+      if (features.bases.length) {
+        if (view === 'front') {
+          els.push(`<line class="ortho-base-datum" x1="${round(x.min - 12 * invScale)}" y1="${features.baseLineY}" x2="${round(x.max + 12 * invScale)}" y2="${features.baseLineY}" stroke="#1f8a5b" stroke-width="${round(1.4 * invScale, 3)}" stroke-dasharray="${dashStep}"/>`);
+          els.push(`<text x="${round(x.max + 6 * invScale)}" y="${round(features.baseLineY - 4 * invScale)}" fill="#1f8a5b" font-size="${labelFs}" font-weight="600" font-family="sans-serif">底座基准</text>`);
+        } else if (view === 'side') {
+          const z0 = Math.min(sideXOf(z.min), sideXOf(z.max));
+          const z1 = Math.max(sideXOf(z.min), sideXOf(z.max));
+          els.push(`<line class="ortho-base-datum" x1="${round(z0 - 12 * invScale)}" y1="${features.baseLineY}" x2="${round(z1 + 12 * invScale)}" y2="${features.baseLineY}" stroke="#1f8a5b" stroke-width="${round(1.4 * invScale, 3)}" stroke-dasharray="${dashStep}"/>`);
+          els.push(`<text x="${round(z1 + 4 * invScale)}" y="${round(features.baseLineY - 4 * invScale)}" fill="#1f8a5b" font-size="${labelFs}" font-weight="600" font-family="sans-serif">底座</text>`);
+        } else {
+          for (const b of features.bases) {
+            els.push(`<rect class="ortho-base-footprint" x="${b.x}" y="${round(b.z - b.depth / 2)}" width="${b.width}" height="${b.depth}" fill="none" stroke="#1f8a5b" stroke-width="${round(1.5 * invScale, 3)}" stroke-dasharray="${dashInferred}" pointer-events="none"/>`);
+          }
+        }
+      }
+      // 2) 中心轴线与检测到的轴心投影
+      if (view === 'front') {
+        els.push(`<line class="ortho-axis-line" x1="${x.center}" y1="${round(y.min - 10 * invScale)}" x2="${x.center}" y2="${round(y.max + 10 * invScale)}" stroke="#7c8599" stroke-width="${thin}" stroke-dasharray="${dashCenter}" opacity="0.65" pointer-events="none"/>`);
+      } else if (view === 'side') {
+        const sc = sideXOf(z.center);
+        els.push(`<line class="ortho-axis-line" x1="${sc}" y1="${round(y.min - 10 * invScale)}" x2="${sc}" y2="${round(y.max + 10 * invScale)}" stroke="#7c8599" stroke-width="${thin}" stroke-dasharray="${dashCenter}" opacity="0.65" pointer-events="none"/>`);
+      } else {
+        els.push(`<line class="ortho-axis-line" x1="${round(x.min - 10 * invScale)}" y1="${z.center}" x2="${round(x.max + 10 * invScale)}" y2="${z.center}" stroke="#7c8599" stroke-width="${thin}" stroke-dasharray="${dashCenter}" opacity="0.65" pointer-events="none"/>`);
+      }
+      for (const ax of features.axes) {
+        const cross = round(8 * invScale, 2);
+        if (view === 'front') {
+          els.push(`<g class="ortho-axis-mark" data-part-id="${escapeXml(ax.partId)}" stroke="#d97706" stroke-width="${round(1.3 * invScale, 3)}" pointer-events="none"><line x1="${round(ax.cx - cross)}" y1="${ax.cy}" x2="${round(ax.cx + cross)}" y2="${ax.cy}"/><line x1="${ax.cx}" y1="${round(ax.cy - cross)}" x2="${ax.cx}" y2="${round(ax.cy + cross)}"/><circle cx="${ax.cx}" cy="${ax.cy}" r="${round(3.5 * invScale, 2)}" fill="none"/></g>`);
+        } else if (view === 'side') {
+          const sx = sideXOf(ax.cz);
+          els.push(`<g class="ortho-axis-mark" data-part-id="${escapeXml(ax.partId)}" stroke="#d97706" stroke-width="${round(1.3 * invScale, 3)}" pointer-events="none"><line x1="${round(sx - cross)}" y1="${ax.cy}" x2="${round(sx + cross)}" y2="${ax.cy}"/><circle cx="${sx}" cy="${ax.cy}" r="${round(3.5 * invScale, 2)}" fill="none"/><text x="${round(sx + cross + 3 * invScale)}" y="${round(ax.cy + labelFs * 0.35)}" stroke="none" fill="#b45309" font-size="${labelFs}" font-weight="600" font-family="sans-serif">轴心</text></g>`);
+        } else {
+          els.push(`<g class="ortho-axis-mark" data-part-id="${escapeXml(ax.partId)}" stroke="#d97706" stroke-width="${round(1.3 * invScale, 3)}" pointer-events="none"><line x1="${ax.cx}" y1="${round(ax.cz - cross)}" x2="${ax.cx}" y2="${round(ax.cz + cross)}"/><circle cx="${ax.cx}" cy="${ax.cz}" r="${round(3.5 * invScale, 2)}" fill="none"/></g>`);
+        }
+      }
+      // 3) 开口间隙投影（正视 + 侧视）
+      for (const op of features.openings) {
+        const midY = round((op.y0 + op.y1) / 2);
+        if (view === 'front') {
+          const mx = round((op.x0 + op.x1) / 2);
+          els.push(`<g class="ortho-opening-mark" pointer-events="none"><rect x="${op.x0}" y="${op.y0}" width="${round(op.x1 - op.x0)}" height="${op.height}" fill="#f59e0b" fill-opacity="0.1" stroke="#d97706" stroke-width="${thin}" stroke-dasharray="${dashStep}"/><text x="${mx}" y="${round(midY + labelFs * 0.35)}" text-anchor="middle" fill="#b45309" font-size="${labelFs}" font-weight="600" font-family="sans-serif">开口 ${Math.round(op.height)}</text></g>`);
+        } else if (view === 'side') {
+          const z0 = Math.min(sideXOf(op.zMin), sideXOf(op.zMax));
+          const z1 = Math.max(sideXOf(op.zMin), sideXOf(op.zMax));
+          els.push(`<g class="ortho-opening-mark" pointer-events="none"><rect x="${round(z0)}" y="${op.y0}" width="${round(Math.max(4, z1 - z0))}" height="${op.height}" fill="#f59e0b" fill-opacity="0.12" stroke="#d97706" stroke-width="${thin}" stroke-dasharray="${dashStep}"/><text x="${round((z0 + z1) / 2)}" y="${round(midY + labelFs * 0.35)}" text-anchor="middle" fill="#b45309" font-size="${labelFs}" font-weight="600" font-family="sans-serif">开口</text></g>`);
+        }
+      }
+      return `<g class="ortho-features ortho-features-${view}">${els.join('')}</g>`;
+    };
 
-    // 投影对齐虚线（正视↔侧视水平对齐，正视↔俯视竖直对齐）
+    const frontSvg = sortedFor('front').map(p => drawPart(p, 'front')).join('') + featureOverlay('front');
+    const sideSvg = sortedFor('side').map(p => drawPart(p, 'side')).join('') + featureOverlay('side');
+    const topSvg = sortedFor('top').map(p => drawPart(p, 'top')).join('') + featureOverlay('top');
+
+    // 投影对齐虚线（正视↔侧视水平对齐，正视↔俯视竖直对齐）+ 选中部件跨视图联动投影线
     const guides = [];
     if (showGuides && parts.length) {
       const fTop = round(frontCy - (y.span / 2) * scale);
@@ -314,6 +566,20 @@
       guides.push(`<line x1="${fLeft}" y1="${fBot}" x2="${sRight}" y2="${fBot}" stroke="#9ca3b8" stroke-width="1" stroke-dasharray="5 5"/>`);
       guides.push(`<line x1="${fLeft}" y1="${fTop}" x2="${fLeft}" y2="${tBot}" stroke="#9ca3b8" stroke-width="1" stroke-dasharray="5 5"/>`);
       guides.push(`<line x1="${fRight}" y1="${fTop}" x2="${fRight}" y2="${tBot}" stroke="#9ca3b8" stroke-width="1" stroke-dasharray="5 5"/>`);
+
+      if (selectedPartId) {
+        const sp = parts.find(p => p.id === selectedPartId);
+        if (sp) {
+          const pTop = round(frontCy + (sp.box.y - y.center) * scale);
+          const pBot = round(frontCy + (sp.box.y + sp.box.height - y.center) * scale);
+          const pLeft = round(frontCx + (sp.box.x - x.center) * scale);
+          const pRight = round(frontCx + (sp.box.x + sp.box.width - x.center) * scale);
+          guides.push(`<line class="ortho-part-align" x1="${pLeft}" y1="${pTop}" x2="${sRight}" y2="${pTop}" stroke="#6d5ef7" stroke-width="1.35" stroke-dasharray="4 3"/>`);
+          guides.push(`<line class="ortho-part-align" x1="${pLeft}" y1="${pBot}" x2="${sRight}" y2="${pBot}" stroke="#6d5ef7" stroke-width="1.35" stroke-dasharray="4 3"/>`);
+          guides.push(`<line class="ortho-part-align" x1="${pLeft}" y1="${pTop}" x2="${pLeft}" y2="${tBot}" stroke="#6d5ef7" stroke-width="1.35" stroke-dasharray="4 3"/>`);
+          guides.push(`<line class="ortho-part-align" x1="${pRight}" y1="${pTop}" x2="${pRight}" y2="${tBot}" stroke="#6d5ef7" stroke-width="1.35" stroke-dasharray="4 3"/>`);
+        }
+      }
 
       if (showDimensions) {
         const dim = (x1, y1, x2, y2, label, tx, ty) =>
@@ -339,31 +605,63 @@
 
     const meta = cells.meta;
     const lockedNames = parts.filter(p => p.locked).map(p => p.name || p.id);
+    const activePart = selectedPartId ? parts.find(p => p.id === selectedPartId) : null;
+    const featureSummary = [
+      `轴心 ${features.axes.length}`,
+      `开口 ${features.openings.length}`,
+      `底座 ${features.bases.length}`
+    ].join(' · ');
+    const legendItems = parts.slice(0, 6).map((p, idx) => {
+      const isSel = p.id === selectedPartId;
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const lx = meta.x + 24 + col * Math.floor((meta.w - 48) / 2);
+      const ly = meta.y + 376 + row * 24;
+      const label = `${idx + 1}. ${String(p.name || p.id).slice(0, 12)}（厚 ${Math.round(p.depth)}）`;
+      return `<g class="ortho-part ortho-legend-item" data-part-id="${escapeXml(p.id)}" data-part-name="${escapeXml(p.name || p.id)}" data-selected="${isSel}" style="cursor:pointer">` +
+        `<rect x="${lx - 4}" y="${ly - 14}" width="${Math.floor((meta.w - 56) / 2)}" height="20" rx="4" fill="${isSel ? '#ece9ff' : 'transparent'}" stroke="${isSel ? '#6d5ef7' : 'none'}"/>` +
+        `<text x="${lx + 2}" y="${ly}" fill="${isSel ? '#4c3ce0' : p.locked ? '#2f4fd8' : '#3d4252'}" font-size="11.5" font-weight="${isSel ? '700' : '500'}" font-family="sans-serif">${escapeXml(label)}</text></g>`;
+    }).join('');
+
     const metaSvg = [
       `<rect x="${meta.x}" y="${meta.y}" width="${meta.w}" height="${meta.h}" rx="8" fill="#fafafd" stroke="#d4d7e2" stroke-width="1.2"/>`,
-      `<text x="${meta.x + 24}" y="${meta.y + 40}" fill="#1b1d24" font-size="18" font-weight="700" font-family="sans-serif">${escapeXml(title)}</text>`,
-      brief ? `<text x="${meta.x + 24}" y="${meta.y + 66}" fill="#5b6070" font-size="13" font-family="sans-serif">产品方向：${escapeXml(brief.slice(0, 44))}</text>` : '',
-      `<line x1="${meta.x + 24}" y1="${meta.y + 84}" x2="${meta.x + meta.w - 24}" y2="${meta.y + 84}" stroke="#e2e5ef" stroke-width="1"/>`,
-      `<text x="${meta.x + 24}" y="${meta.y + 114}" fill="#2b2e3a" font-size="13" font-weight="600" font-family="sans-serif">包围盒尺寸（共享世界坐标）</text>`,
-      `<text x="${meta.x + 24}" y="${meta.y + 138}" fill="#4a4f61" font-size="13" font-family="monospace">W ${Math.round(x.span)} × H ${Math.round(y.span)} × D ${Math.round(z.span)} px</text>`,
-      `<text x="${meta.x + 24}" y="${meta.y + 172}" fill="${alignColor}" font-size="13" font-weight="600" font-family="sans-serif">${escapeXml(alignText)}</text>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 38}" fill="#1b1d24" font-size="18" font-weight="700" font-family="sans-serif">${escapeXml(title)}</text>`,
+      brief ? `<text x="${meta.x + 24}" y="${meta.y + 62}" fill="#5b6070" font-size="12.5" font-family="sans-serif">产品方向：${escapeXml(brief.slice(0, 44))}</text>` : '',
+      `<line x1="${meta.x + 24}" y1="${meta.y + 76}" x2="${meta.x + meta.w - 24}" y2="${meta.y + 76}" stroke="#e2e5ef" stroke-width="1"/>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 102}" fill="#2b2e3a" font-size="13" font-weight="600" font-family="sans-serif">包围盒尺寸（共享世界坐标）</text>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 124}" fill="#4a4f61" font-size="13" font-family="monospace">W ${Math.round(x.span)} × H ${Math.round(y.span)} × D ${Math.round(z.span)} px</text>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 154}" fill="${alignColor}" font-size="13" font-weight="600" font-family="sans-serif">${escapeXml(alignText)}</text>`,
       ...info.alignment.checks.map((c, idx) =>
-        `<text x="${meta.x + 24}" y="${meta.y + 196 + idx * 20}" fill="${c.warn ? '#b7791f' : '#5b6070'}" font-size="12" font-family="sans-serif">· ${escapeXml(c.label)}：${Math.round(c.a)} / ${Math.round(c.b)}（偏差 ${(c.ratio * 100).toFixed(1)}%）</text>`
+        `<text x="${meta.x + 24}" y="${meta.y + 176 + idx * 19}" fill="${c.warn ? '#b7791f' : '#5b6070'}" font-size="12" font-family="sans-serif">· ${escapeXml(c.label)}：${Math.round(c.a)} / ${Math.round(c.b)}（偏差 ${(c.ratio * 100).toFixed(1)}%）</text>`
       ),
-      `<text x="${meta.x + 24}" y="${meta.y + 274}" fill="#2f4fd8" font-size="13" font-weight="600" font-family="sans-serif">锁定部件：${info.lockedCount} / ${parts.length}</text>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 246}" fill="#2f4fd8" font-size="12.5" font-weight="600" font-family="sans-serif">锁定部件：${info.lockedCount} / ${parts.length}</text>`,
       lockedNames.length
-        ? `<text x="${meta.x + 24}" y="${meta.y + 296}" fill="#4a4f61" font-size="12" font-family="sans-serif">${escapeXml(lockedNames.slice(0, 6).join('、') + (lockedNames.length > 6 ? ' 等' : ''))}</text>`
-        : `<text x="${meta.x + 24}" y="${meta.y + 296}" fill="#7c8194" font-size="12" font-family="sans-serif">暂无锁定部件（靛蓝实线表示锁定部件）</text>`,
-      `<text x="${meta.x + 24}" y="${meta.y + meta.h - 22}" fill="#7c8194" font-size="11" font-family="sans-serif">投影标准：${sideView === 'right' ? '右视图投影' : '国标第一角投影（左视）'} · 物映 Wuying</text>`
+        ? `<text x="${meta.x + 24}" y="${meta.y + 266}" fill="#4a4f61" font-size="11.5" font-family="sans-serif">${escapeXml(lockedNames.slice(0, 6).join('、') + (lockedNames.length > 6 ? ' 等' : ''))}</text>`
+        : `<text x="${meta.x + 24}" y="${meta.y + 266}" fill="#7c8194" font-size="11.5" font-family="sans-serif">暂无锁定部件（靛蓝实线表示锁定部件）</text>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 294}" fill="#374151" font-size="12" font-weight="600" font-family="sans-serif">图例说明：斜纹虚框 = 深度推测面 · 橘色标 = 轴心/开口 · 绿色线 = 底座基准</text>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 314}" fill="#5b6070" font-size="11.5" font-family="sans-serif">结构核对：${escapeXml(featureSummary)}${activePart ? ` · 当前联动：${escapeXml(activePart.name || activePart.id)}（W${Math.round(activePart.box.width)}×H${Math.round(activePart.box.height)}×D${Math.round(activePart.depth)}）` : ' · 点击任意视图部件可跨视图联动选中'}</text>`,
+      `<text x="${meta.x + 24}" y="${meta.y + 346}" fill="#2b2e3a" font-size="12" font-weight="600" font-family="sans-serif">部件投影索引（点击联动高亮）</text>`,
+      legendItems,
+      `<text x="${meta.x + 24}" y="${meta.y + meta.h - 20}" fill="#7c8194" font-size="11" font-family="sans-serif">投影标准：${sideView === 'right' ? '右视图投影' : '国标第一角投影（左视）'} · 物映 Wuying</text>`
     ].join('');
 
     const frameRect = c =>
       `<rect x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}" rx="8" fill="#ffffff" stroke="#d4d7e2" stroke-width="1.2"/>` +
-      `<text x="${c.x + 16}" y="${c.y + 26}" fill="#686d80" font-size="12" font-weight="600" font-family="sans-serif">${c.title}</text>`;
+      `<text x="${c.x + 16}" y="${c.y + 26}" fill="#686d80" font-size="12" font-weight="600" font-family="sans-serif">${c.title}</text>` +
+      (c.inferred
+        ? `<g class="ortho-inferred-badge"><rect x="${round(c.x + c.w - 134)}" y="${c.y + 10}" width="118" height="22" rx="11" fill="#fff7ed" stroke="#f59e0b" stroke-width="1"/><text x="${round(c.x + c.w - 75)}" y="${c.y + 25}" text-anchor="middle" fill="#b45309" font-size="10.5" font-weight="600" font-family="sans-serif">推测面 · 按厚度投影</text></g>`
+        : '');
+
+    const defsSvg = `<defs>` +
+      `<pattern id="orthoInferredHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="8" stroke="#94a3b8" stroke-width="1.2" stroke-opacity="0.34"/></pattern>` +
+      `<pattern id="orthoLockedHatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="8" stroke="#2f4fd8" stroke-width="1.3" stroke-opacity="0.28"/></pattern>` +
+      `<pattern id="orthoSelectedHatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="7" stroke="#6d5ef7" stroke-width="1.5" stroke-opacity="0.34"/></pattern>` +
+      `</defs>`;
 
     const sideOffsetX = sideView === 'right' ? z.center : -z.center;
     return [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`,
+      defsSvg,
       `<rect width="${width}" height="${height}" fill="#f6f7fb"/>`,
       frameRect(cells.front),
       frameRect(cells.side),
@@ -414,6 +712,7 @@
     intervalIou,
     pairViewParts,
     analyzeSnapshot,
+    extractViewFeatures,
     buildOrthoSvg,
     exportOrthoPng
   };

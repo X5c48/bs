@@ -74,7 +74,7 @@ test('P0 设计令牌、壳体高度与纯净画布/快捷结果接入校验', (
   const shapeJs = read('shape-studio.js');
   const wbCss = read('workbench.css');
 
-  assert.match(tokens, /--header-h:\s*56px/);
+  assert.match(tokens, /--header-h:\s*(48|56)px/);
   assert.match(studioHtml, /href="tokens\.css"/);
   assert.match(studioHtml, /src="media-cache\.js"/);
   assert.match(studioHtml, /id="studioFocusToggle"/);

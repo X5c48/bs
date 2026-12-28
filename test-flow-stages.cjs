@@ -76,3 +76,23 @@ test('sigMatches 兼容旧版快照（无笔迹几何），新快照全量比较
   assert.equal(stages.sigMatches([layer],null),false);
   assert.equal(stages.sigMatches([layer],'not json'),false);
 });
+
+test('早期笔画、超过 64 笔、归一化中间点和混合模式均触发更新',()=>{
+  const layer={kind:'ink',strokes:Array.from({length:70},()=>({points:Array.from({length:53},()=>({x:.5,y:.6}))}))};
+  const before=stages.layersSig([layer]);
+  for(const i of [1,68]){
+    layer.strokes[i].points[7].y=.601;
+    assert.equal(stages.sigMatches([layer],before),false);
+    layer.strokes[i].points[7].y=.6;
+  }
+  assert.equal(stages.sigMatches([layer],before),true);
+  assert.equal(stages.sigMatches([{...layer,blendMode:'multiply'}],before),false);
+  assert.equal(stages.sigMatches([layer],stages.layersSig([layer],true)),true);
+});
+test('引导按画布、分件和机位确认状态切换',()=>{
+  assert.equal(stages.nextStep('sketch')[2],'导入图片');
+  assert.equal(stages.nextStep('sketch',{art:true})[2],'自动分件');
+  assert.equal(stages.nextStep('sketch',{art:true,draft:true,changed:true})[2],'更新底图并核对');
+  assert.equal(stages.nextStep('refine',{count:5,locked:2})[2],'去确认机位');
+  assert.equal(stages.nextStep('render',{confirmed:true})[0],'设置材质与光照');
+});

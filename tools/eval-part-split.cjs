@@ -1,6 +1,7 @@
 'use strict';
 // 部件拆分准确性离线量化评测脚本（覆盖 T1~T8 典型场景与匈牙利匹配指标）
-// 用法：node tools/eval-part-split.cjs [--json] [--strict]
+// 用法：node tools/eval-part-split.cjs [--json] [--strict] [--scales]
+const scalePartFixture = require('./scale-part-fixture.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const vectorize = require('../dist/vectorize.js');
@@ -562,9 +563,15 @@ function evaluateScenario(sc, granularity) {
 
 const scenarios = [buildT1(), buildT2(), buildT4(), buildT8Box(), buildT8Sphere()];
 const results = [];
+const scales = ARGS.has('--scales') ? [.35, .5, .75, 1, 1.5, 2, 3] : [1];
 for (const sc of scenarios) {
-  for (const gran of ['standard', 'fine']) {
-    results.push(evaluateScenario(sc, gran));
+  for (const scale of scales) {
+    const input = scale === 1 ? sc : scalePartFixture(sc, scale);
+    for (const gran of ['standard', 'fine']) {
+      const result = evaluateScenario(input, gran);
+      if (ARGS.has('--scales')) result.scale = scale;
+      results.push(result);
+    }
   }
 }
 
@@ -582,6 +589,10 @@ const summary = {
   avgMs: Number((results.reduce((s, r) => s + r.elapsedMs, 0) / results.length).toFixed(1))
 };
 
+if (ARGS.has('--scales')) {
+  summary.exactCount = results.filter(r => r.countErr === 0).length;
+  summary.total = results.length;
+}
 if (JSON_OUT) {
   console.log(JSON.stringify({ summary, results }, null, 2));
 } else {
@@ -589,6 +600,7 @@ if (JSON_OUT) {
   console.log('场景 | 粒度 | GT/Pred | mIoU | BF1@4 | HD95 | OverSplit | Miss | InsetRec | Sliver | ms');
   console.log('---|---|---|---|---|---|---|---|---|---|---');
   for (const r of results) {
+    if (r.scale) process.stdout.write(r.scale + '× ');
     console.log(
       `${r.id} | ${r.granularity} | ${r.gtCount}/${r.predCount} | ${r.mIoU.toFixed(3)} | ${r.bf1.toFixed(3)} | ${r.hd95}px | ${(r.overSplitRate * 100).toFixed(1)}% | ${(r.missRate * 100).toFixed(1)}% | ${(r.insetRecall * 100).toFixed(0)}% | ${(r.sliverRate * 100).toFixed(1)}% | ${r.elapsedMs}`
     );

@@ -1,15 +1,29 @@
 (() => {
   'use strict';
-  const origin='http://127.0.0.1:8882';
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID !== 'function' && typeof crypto.getRandomValues === 'function') {
+    crypto.randomUUID = () => {
+      const b = crypto.getRandomValues(new Uint8Array(16));
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+      return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+    };
+  }
+  const isHttpPage = typeof window !== 'undefined' && window.location
+    && (window.location.protocol === 'http:' || window.location.protocol === 'https:');
+  const isRemoteHost = isHttpPage && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname);
+  const useSameOriginProxy = isHttpPage && window.location.port !== '8882';
+  const origin = useSameOriginProxy ? window.location.origin : 'http://127.0.0.1:8882';
+  const apiPrefix = useSameOriginProxy ? '/api/image-api/' : origin + '/api/';
 
   async function request(route,body,{signal,image=false}={}){
-    const options={cache:'no-store',signal};
+    const options={cache:'no-store',signal,...(useSameOriginProxy?{credentials:'same-origin'}:{})};
     if(body!==undefined) Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     let response;
-    try { response=await fetch(origin+'/api/'+route,options); }
+    try { response=await fetch(apiPrefix+route,options); }
     catch(error){
       signal?.throwIfAborted();
-      throw new Error('无法连接物映后台，请启动「启动出图后台.cmd」。');
+      throw new Error(isRemoteHost?'无法连接物映出图后台，请确认分享端已启动物映。':'无法连接物映后台，请启动「启动出图后台.cmd」。');
     }
     if(!response.ok){
       if(response.status===404&&route==='image-profiles') throw new Error('后台还未加载当前版本，请重新启动出图后台。');
@@ -28,7 +42,7 @@
   async function getProfile(id,options){
     const profiles=await list(options);
     const profile=profiles.find(item=>item.id===id);
-    if(!profile?.edit||!profile.ready) throw new Error('请在「后台管理」选择已配置密钥的图片编辑接口。');
+    if(!profile?.edit||!profile.ready) throw new Error('请在「设置」选择已配置密钥的图片编辑接口。');
     return profile;
   }
 

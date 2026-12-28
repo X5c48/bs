@@ -59,26 +59,48 @@
   // Interpolate inverse displacements on a bounded grid, then sample the source with bilinear filtering.
   function warp(data,w,h,{moved,fixed}){
     if(!moved.length||w<2||h<2)return data;
-    const points=moved.concat(fixed);
+    const points=moved.concat(fixed),pn=points.length;
+    const px=new Float64Array(pn),py=new Float64Array(pn),pdx=new Float64Array(pn),pdy=new Float64Array(pn);
+    for(let k=0;k<pn;k++){const p=points[k];px[k]=p.x;py[k]=p.y;pdx[k]=p.dx;pdy[k]=p.dy;}
     const step=Math.max(3,Math.ceil(Math.max(w,h)/150)),cols=Math.ceil(w/step)+1,rows=Math.ceil(h/step)+1;
     const mx=new Float32Array(cols*rows),my=new Float32Array(cols*rows);
-    const reach=Math.max(step*4,Math.min(w,h)*.16);
-    for(let j=0;j<rows;j++)for(let i=0;i<cols;i++){
-      let dx=0,dy=0,sum=1/reach**4;
-      for(const p of points){
-        const weight=1/((p.x-i*step)**2+(p.y-j*step)**2+1)**2;
-        dx+=p.dx*weight;dy+=p.dy*weight;sum+=weight;
+    const reach=Math.max(step*4,Math.min(w,h)*.16),baseW=1/(reach*reach*reach*reach);
+    for(let j=0;j<rows;j++){
+      const gy=j*step,rowOff=j*cols;
+      for(let i=0;i<cols;i++){
+        const gx=i*step;
+        let dx=0,dy=0,sum=baseW;
+        for(let k=0;k<pn;k++){
+          const ux=px[k]-gx,uy=py[k]-gy,d2=ux*ux+uy*uy+1,weight=1/(d2*d2);
+          dx+=pdx[k]*weight;dy+=pdy[k]*weight;sum+=weight;
+        }
+        mx[rowOff+i]=dx/sum;my[rowOff+i]=dy/sum;
       }
-      mx[j*cols+i]=dx/sum;my[j*cols+i]=dy/sum;
     }
     const out=new Uint8ClampedArray(data.length);
-    const mix=(v,i,s,t,n,c)=>((1-s)*v[i]+s*v[i+c])*(1-t)+((1-s)*v[i+n]+s*v[i+n+c])*t;
-    for(let y=0;y<h;y++)for(let x=0;x<w;x++){
-      const i=Math.floor(y/step)*cols+Math.floor(x/step),s=x%step/step,t=y%step/step;
-      const u=Math.min(w-1,Math.max(0,x+mix(mx,i,s,t,cols,1)));
-      const v=Math.min(h-1,Math.max(0,y+mix(my,i,s,t,cols,1)));
-      const l=Math.min(w-2,Math.floor(u)),r=Math.min(h-2,Math.floor(v));
-      for(let k=0;k<4;k++)out[4*(y*w+x)+k]=mix(data,4*(r*w+l)+k,u-l,v-r,4*w,4);
+    const invStep=1/step,w1=w-1,h1=h-1,w2=w-2,h2=h-2,stride=w<<2;
+    const gxIdx=new Int32Array(w),sxFrac=new Float32Array(w);
+    for(let x=0;x<w;x++){const gi=(x*invStep)|0;gxIdx[x]=gi;sxFrac[x]=(x-gi*step)*invStep;}
+    for(let y=0;y<h;y++){
+      const gj=(y*invStep)|0,t=(y-gj*step)*invStep,omt=1-t;
+      const gRow0=gj*cols,gRow1=gRow0+cols,outRow=y*stride;
+      for(let x=0;x<w;x++){
+        const gi=gxIdx[x],s=sxFrac[x],oms=1-s;
+        const idx0=gRow0+gi,idx1=gRow1+gi;
+        const mDx=(oms*mx[idx0]+s*mx[idx0+1])*omt+(oms*mx[idx1]+s*mx[idx1+1])*t;
+        const mDy=(oms*my[idx0]+s*my[idx0+1])*omt+(oms*my[idx1]+s*my[idx1+1])*t;
+        let u=x+mDx;if(u<0)u=0;else if(u>w1)u=w1;
+        let v=y+mDy;if(v<0)v=0;else if(v>h1)v=h1;
+        const l=u<w2?(u|0):w2,r=v<h2?(v|0):h2;
+        const fu=u-l,omfu=1-fu,fv=v-r,omfv=1-fv;
+        const w00=omfu*omfv,w10=fu*omfv,w01=omfu*fv,w11=fu*fv;
+        const p00=r*stride+(l<<2),p10=p00+4,p01=p00+stride,p11=p01+4;
+        const o=outRow+(x<<2);
+        out[o  ]=data[p00  ]*w00+data[p10  ]*w10+data[p01  ]*w01+data[p11  ]*w11;
+        out[o+1]=data[p00+1]*w00+data[p10+1]*w10+data[p01+1]*w01+data[p11+1]*w11;
+        out[o+2]=data[p00+2]*w00+data[p10+2]*w10+data[p01+2]*w01+data[p11+2]*w11;
+        out[o+3]=data[p00+3]*w00+data[p10+3]*w10+data[p01+3]*w01+data[p11+3]*w11;
+      }
     }
     return out;
   }

@@ -159,30 +159,38 @@ def infer_foreground_mask(rgb_np, mask_data_url=None):
 _DIRS = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
 
 
-def trace_outer_contour(mask_bool):
-    ys, xs = np.where(mask_bool)
-    if len(xs) < 16:
+def _mask_bbox(mask_bool):
+    rows = np.flatnonzero(mask_bool.any(axis=1))
+    if rows.size == 0:
         return None
-    x0, x1 = int(xs.min()), int(xs.max())
-    y0, y1 = int(ys.min()), int(ys.max())
-    crop = np.pad(mask_bool[y0 : y1 + 1, x0 : x1 + 1], 1, mode="constant", constant_values=False)
+    cols = np.flatnonzero(mask_bool.any(axis=0))
+    return int(cols[0]), int(cols[-1]), int(rows[0]), int(rows[-1])
+
+
+def _trace_crop_contour(sub_mask, x0, y0):
+    ch_raw, cw_raw = sub_mask.shape
+    crop = np.pad(sub_mask, 1, mode="constant", constant_values=False)
     ch, cw = crop.shape
-    # Start at topmost-leftmost foreground pixel
+    # Python list-of-lists indexing avoids per-step NumPy scalar boxing overhead (~6x faster).
+    grid = crop.tolist()
     sy = 1
-    row_xs = np.where(crop[sy])[0]
-    sx = int(row_xs[0])
+    row1 = grid[sy]
+    sx = row1.index(True)
     pts = [(sx, sy)]
     cx, cy = sx, sy
     back = 6  # came from above
     max_steps = (cw + ch) * 6 + 64
+    dirs = _DIRS
     for _ in range(max_steps):
         found = False
+        b1 = back + 1
         for k in range(8):
-            d = (back + 1 + k) % 8
-            nx, ny = cx + _DIRS[d][0], cy + _DIRS[d][1]
-            if crop[ny, nx]:
+            d = (b1 + k) & 7
+            dx, dy = dirs[d]
+            nx, ny = cx + dx, cy + dy
+            if grid[ny][nx]:
                 cx, cy = nx, ny
-                back = (d + 4) % 8
+                back = (d + 4) & 7
                 found = True
                 break
         if not found:
@@ -192,16 +200,29 @@ def trace_outer_contour(mask_bool):
         pts.append((cx, cy))
     if len(pts) < 3:
         return None
-    # Convert back to full image coordinates
-    return [(float(px - 1 + x0), float(py - 1 + y0)) for px, py in pts]
+    ox = x0 - 1
+    oy = y0 - 1
+    return [(float(px + ox), float(py + oy)) for px, py in pts]
+
+
+def trace_outer_contour(mask_bool):
+    if int(mask_bool.sum()) < 16:
+        return None
+    bb = _mask_bbox(mask_bool)
+    if bb is None:
+        return None
+    x0, x1, y0, y1 = bb
+    return _trace_crop_contour(mask_bool[y0 : y1 + 1, x0 : x1 + 1], x0, y0)
 
 
 def rdp_simplify(pts, eps):
-    if len(pts) <= 4:
-        return pts
-    # Iterative RDP to avoid recursion limits on large contours
     n = len(pts)
-    keep = [False] * n
+    if n <= 4:
+        return pts
+    arr = np.asarray(pts, dtype=np.float64)
+    xs = arr[:, 0]
+    ys = arr[:, 1]
+    keep = np.zeros(n, dtype=bool)
     keep[0] = True
     keep[-1] = True
     stack = [(0, n - 1)]
@@ -209,26 +230,23 @@ def rdp_simplify(pts, eps):
         a, b = stack.pop()
         if b - a <= 1:
             continue
-        ax, ay = pts[a]
-        bx, by = pts[b]
+        ax, ay = xs[a], ys[a]
+        bx, by = xs[b], ys[b]
         dx, dy = bx - ax, by - ay
         denom = (dx * dx + dy * dy) ** 0.5
-        best_i = -1
-        best_d = 0.0
-        for i in range(a + 1, b):
-            px, py = pts[i]
-            if denom < 1e-6:
-                d = ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5
-            else:
-                d = abs(dy * px - dx * py + bx * ay - by * ax) / denom
-            if d > best_d:
-                best_d = d
-                best_i = i
-        if best_d > eps and best_i > 0:
+        sx = xs[a + 1 : b]
+        sy = ys[a + 1 : b]
+        if denom < 1e-6:
+            dists = np.hypot(sx - ax, sy - ay)
+        else:
+            dists = np.abs(dy * sx - dx * sy + (bx * ay - by * ax)) / denom
+        rel_i = int(np.argmax(dists))
+        if float(dists[rel_i]) > eps:
+            best_i = a + 1 + rel_i
             keep[best_i] = True
             stack.append((a, best_i))
             stack.append((best_i, b))
-    return [pts[i] for i in range(n) if keep[i]]
+    return [pts[i] for i in np.flatnonzero(keep)]
 
 
 def islands(mask, minimum):
@@ -236,33 +254,65 @@ def islands(mask, minimum):
     if ndimage is None:
         yield mask
         return
-    labels, n = ndimage.label(mask, structure=np.ones((3, 3), dtype=bool))
+    bb = _mask_bbox(mask)
+    if bb is None:
+        return
+    x0, x1, y0, y1 = bb
+    sub = mask[y0 : y1 + 1, x0 : x1 + 1]
+    labels, n = ndimage.label(sub, structure=np.ones((3, 3), dtype=bool))
     counts = np.bincount(labels.ravel(), minlength=n + 1)
     for index in np.argsort(-counts[1:]) + 1:
         if counts[index] < minimum:
             break
-        yield labels == index
+        full = np.zeros_like(mask, dtype=bool)
+        full[y0 : y1 + 1, x0 : x1 + 1] = labels == index
+        yield full
 
 
 def mask_to_part(mask_bool, rgb_np, score=1.0):
     # Contour, centroid, material sample and area must describe the same island.
-    mask_bool = next(islands(mask_bool, 20), None)
-    if mask_bool is None:
+    bb = _mask_bbox(mask_bool)
+    if bb is None:
         return None
-    area_px = int(mask_bool.sum())
-    if area_px < 20:
-        return None
-    raw_pts = trace_outer_contour(mask_bool)
+    x0, x1, y0, y1 = bb
+    sub = mask_bool[y0 : y1 + 1, x0 : x1 + 1]
+    if ndimage is not None:
+        labels, n = ndimage.label(sub, structure=np.ones((3, 3), dtype=bool))
+        if n == 0:
+            return None
+        if n > 1:
+            counts = np.bincount(labels.ravel(), minlength=n + 1)
+            best_lbl = int(np.argmax(counts[1:])) + 1
+            area_px = int(counts[best_lbl])
+            if area_px < 20:
+                return None
+            sub = labels == best_lbl
+            sub_bb = _mask_bbox(sub)
+            if sub_bb is None:
+                return None
+            sx0, sx1, sy0, sy1 = sub_bb
+            x0, x1 = x0 + sx0, x0 + sx1
+            y0, y1 = y0 + sy0, y0 + sy1
+            sub = sub[sy0 : sy1 + 1, sx0 : sx1 + 1]
+        else:
+            area_px = int(sub.sum())
+            if area_px < 20:
+                return None
+    else:
+        area_px = int(sub.sum())
+        if area_px < 20:
+            return None
+
+    raw_pts = _trace_crop_contour(sub, x0, y0)
     if not raw_pts or len(raw_pts) < 3:
         return None
     # Subsample huge contours slightly before RDP for speed
     if len(raw_pts) > 600:
         step = max(1, len(raw_pts) // 400)
         raw_pts = raw_pts[::step]
-    peri = sum(
-        ((raw_pts[i][0] - raw_pts[i - 1][0]) ** 2 + (raw_pts[i][1] - raw_pts[i - 1][1]) ** 2) ** 0.5
-        for i in range(len(raw_pts))
-    )
+    raw_arr = np.asarray(raw_pts, dtype=np.float64)
+    diffs = raw_arr - np.roll(raw_arr, 1, axis=0)
+    peri = float(np.hypot(diffs[:, 0], diffs[:, 1]).sum())
     eps = max(0.85, min(2.5, peri * 0.0025))
     # Close loop for simplification, then drop duplicated endpoint
     simp = rdp_simplify(raw_pts + [raw_pts[0]], eps)
@@ -280,13 +330,18 @@ def mask_to_part(mask_bool, rgb_np, score=1.0):
     if bw < 3 or bh < 3:
         return None
 
-    ys_m, xs_m = np.where(mask_bool)
-    cx = float(xs_m.mean())
-    cy = float(ys_m.mean())
+    # Exact centroid via 1D marginals (avoids full-frame np.where allocation)
+    col_counts = sub.sum(axis=0, dtype=np.float64)
+    row_counts = sub.sum(axis=1, dtype=np.float64)
+    cx = float((col_counts * np.arange(x0, x1 + 1, dtype=np.float64)).sum() / area_px)
+    cy = float((row_counts * np.arange(y0, y1 + 1, dtype=np.float64)).sum() / area_px)
 
-    eroded = binary_erode_3x3(mask_bool)
-    sample_mask = eroded if int(eroded.sum()) >= 12 else mask_bool
-    pixels = rgb_np[sample_mask]
+    eroded = binary_erode_3x3(sub)
+    sample_mask = eroded if int(eroded.sum()) >= 12 else sub
+    sub_rgb = rgb_np[y0 : y1 + 1, x0 : x1 + 1]
+    pixels = sub_rgb[sample_mask]
+    if len(pixels) > 4096:
+        pixels = pixels[:: max(1, len(pixels) // 4096)]
     med = np.median(pixels, axis=0).astype(int)
     hex_color = "#{:02x}{:02x}{:02x}".format(int(med[0]), int(med[1]), int(med[2]))
 
@@ -318,6 +373,24 @@ def find_uncovered_points(fg_small, covered_small, w, h, max_pts=16):
     """Find interior centroids of uncovered foreground components (recovers thin spouts/handles/knobs)."""
     uncov = fg_small & (~covered_small)
     sh, sw = uncov.shape
+    if ndimage is not None:
+        labels, n = ndimage.label(uncov)
+        if n == 0:
+            return []
+        counts = np.bincount(labels.ravel(), minlength=n + 1)
+        order = np.argsort(-counts[1:]) + 1
+        out = []
+        sx_scale = w / float(sw)
+        sy_scale = h / float(sh)
+        for lbl in order:
+            if counts[lbl] < 10 or len(out) >= max_pts:
+                break
+            ys, xs = np.where(labels == lbl)
+            mx = float(xs.mean())
+            my = float(ys.mean())
+            best = int(np.argmin((xs - mx) ** 2 + (ys - my) ** 2))
+            out.append([float((xs[best] + 0.5) * sx_scale), float((ys[best] + 0.5) * sy_scale)])
+        return out
     seen = np.zeros_like(uncov, dtype=bool)
     comps = []
     for y in range(sh):
